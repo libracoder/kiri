@@ -836,6 +836,11 @@ pub(super) fn pick_script_file(title: &str, done: impl FnOnce(Option<std::path::
     });
 }
 
+/// New machine -> Import config (.yaml)...: AppKit's open panel for YAML configs.
+pub(super) fn pick_config_file(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    pick_script_file(title, done);
+}
+
 /// Machine Export: AppKit's save panel for choosing a `.tar` or `.tar.gz` output path.
 pub(super) fn pick_save_file(title: &str, default_name: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
     let title = title.to_owned();

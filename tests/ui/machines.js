@@ -1014,4 +1014,376 @@ t("lifecycle: clone dialog, snapshots tab, and export flow", () => {
   if (mach.exporting.has("work")) throw new Error("machineexported must clear mach.exporting");
 });
 
+t("declarative config import and post-create Settings mounts and toggles", () => {
+  kiri.on({
+    type: "machineinfo",
+    user: "ada",
+    uid: 501,
+    hostHome: "/Users/ada",
+    ownHome: "/home/ada",
+    hostDir: "/Users",
+    cpus: 8,
+    memMb: 8192,
+    diskMb: 64 * 1024,
+    arch: "aarch64",
+    wsl: false,
+  });
+  kiri.on({
+    type: "lists",
+    containers: [
+      {
+        Id: "mc1",
+        Names: ["/machine-dev"],
+        Image: "ubuntu:24.04",
+        State: "running",
+        Status: "Up 2m",
+        Ports: [],
+        Labels: {
+          "dev.kiri.machine": "dev",
+          "dev.kiri.machine.distro": "ubuntu",
+          "dev.kiri.machine.home": "local",
+          "dev.kiri.machine.mounts": JSON.stringify([{ source: "/tmp/existing", target: "/existing", ro: true }]),
+        },
+      },
+      {
+        Id: "mc2",
+        Names: ["/machine-alp"],
+        Image: "alpine:3.22",
+        State: "running",
+        Status: "Up 1m",
+        Ports: [],
+        Labels: {
+          "dev.kiri.machine": "alp",
+          "dev.kiri.machine.distro": "alpine",
+          "dev.kiri.machine.home": "local",
+        },
+      },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  show("machines");
+
+  // 1. Create dialog: Import config (.yaml) pre-fills form, maps debian:12 -> debian:bookworm,
+  // preserves auto_start/autoports, omits redundant config mounts in CLI preview, and forwards provision on create + retry.
+  newMachine("ubuntu");
+  document.getElementById("n-importcfg").click();
+  eq(sent.at(-1)?.cmd, "machinepickconfig", "Import config button triggers native picker");
+  kiri.on({
+    type: "machineconfigloaded",
+    path: "/tmp/dev.yaml",
+    fileName: "dev.yaml",
+    config: {
+      distro: "debian:12",
+      home: "local",
+      cpus: 2,
+      memory_mb: 2048,
+      auto_start: false,
+      autoports: false,
+      systemd: true,
+      docker: true,
+      ssh_agent: true,
+      mounts: [{ source: "/tmp/repo", target: "/workspace", ro: false }],
+      provision: { packages: ["git", "curl"], write_files: [], ssh_authorized_keys: ["ssh-ed25519 AAAA ada@mac"], runcmd: ["echo ok"] },
+    },
+  });
+  if (document.getElementById("r-cfg").hidden) throw new Error("config file row must appear after import");
+  if (!document.getElementById("s-cfg").textContent.includes("2 pkg")) throw new Error("config summary missing packages count");
+  if (!document.getElementById("n-docker").checked || !document.getElementById("n-sshagent").checked || !document.getElementById("n-sys").checked) {
+    throw new Error("imported toggles must populate Create dialog");
+  }
+  const previewCmd = document.querySelector("#n-cmd code").textContent;
+  if (!previewCmd.includes("--config /tmp/dev.yaml")) {
+    throw new Error("CLI command preview must show --config path");
+  }
+  if (previewCmd.includes("--mount /tmp/repo:/workspace")) {
+    throw new Error(`CLI preview must not duplicate mounts already in --config: ${previewCmd}`);
+  }
+  // Switching to host home with ssh_authorized_keys must block Create until home: local is selected.
+  if (!WIN) {
+    document.getElementById("n-home").value = "host";
+    document.getElementById("n-home").dispatchEvent(new Event("change", { bubbles: true }));
+    if (!document.getElementById("n-go").disabled) throw new Error("ssh_authorized_keys with host home must disable Create");
+    document.getElementById("n-home").value = "local";
+    document.getElementById("n-home").dispatchEvent(new Event("change", { bubbles: true }));
+    if (document.getElementById("n-go").disabled) throw new Error("Create must re-enable once home: local is chosen");
+  }
+  document.getElementById("n-name").value = "cfg-box";
+  document.getElementById("n-name").dispatchEvent(new Event("input", { bubbles: true }));
+  document.getElementById("n-go").click();
+  const createReq = sent.findLast((x) => x.cmd === "machinecreate");
+  eq(createReq?.value?.name, "cfg-box", "machinecreate name from imported config");
+  eq(createReq?.value?.image, "debian:bookworm", "debian:12 must map to debian:bookworm, not default trixie");
+  eq(createReq?.value?.auto, false, "machinecreate must preserve auto_start: false");
+  eq(createReq?.value?.autoports, false, "machinecreate must preserve autoports: false");
+  eq(createReq?.value?.provision?.packages?.length, 2, "machinecreate passes provision packages");
+
+  // Retry after a provisioning failure must forward provision payload to machinesetup.
+  kiri.on({
+    type: "lists",
+    containers: [
+      ...ui.containers,
+      {
+        Id: "mc-cfg",
+        Names: ["/machine-cfg-box"],
+        Image: "debian:bookworm",
+        State: "running",
+        Status: "Up 1s",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "cfg-box", "dev.kiri.machine.distro": "debian", "dev.kiri.machine.home": "local" },
+      },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  kiri.on({ type: "machinefail", name: "cfg-box", status: "Provisioning failed", what: "cfg-box started, but provisioning failed", why: "apt failed", kind: "setup" });
+  openMachine("cfg-box", "overview");
+  document.querySelector('[data-m="retry"][data-n="cfg-box"]')?.click();
+  const retryReq = sent.findLast((x) => x.cmd === "machinesetup");
+  eq(retryReq?.value?.name, "cfg-box", "retry sends machinesetup for cfg-box");
+  eq(retryReq?.value?.provision?.packages?.length, 2, "retry must forward provision spec");
+
+  // Unlisted distro tag (e.g. ubuntu:20.04) falls back to custom image so tag is never dropped.
+  // Also test re-importing a second config resets stale toggles/folder/mount DOM cache,
+  // arch: linux/amd64 and storage == have.disk are preserved, and disabling imported permissions omits --config from CLI preview.
+  newMachine("ubuntu");
+  document.getElementById("n-importcfg").click();
+  kiri.on({
+    type: "machineconfigloaded",
+    path: "/tmp/first.yaml",
+    fileName: "first.yaml",
+    config: {
+      distro: "ubuntu:20.04",
+      home: "/tmp/custom-home",
+      folder: "/Volumes/Work",
+      docker: true,
+      ssh_agent: true,
+      systemd: true,
+      mounts: [{ source: "/tmp/shared", target: "/one", ro: true }],
+    },
+  });
+  eq(document.getElementById("n-img").value, "ubuntu:20.04", "unlisted distro tag must fall back to custom image");
+  if (document.getElementById("r-extra").hidden) throw new Error("extra folder must remain visible when home is a custom folder");
+  eq(document.querySelector('[data-mtgt="0"]')?.value, "/one", "first import mount target");
+  if (!document.querySelector('[data-mro="0"]')?.checked) throw new Error("first import mount RO must be checked");
+
+  // Picking a different custom home must preserve the independent extra folder and override --home cleanly.
+  document.getElementById("n-ch").click();
+  kiri.on({ type: "machinepicked", kind: "dir", path: "/tmp/custom-home-2", fat: false });
+  if (document.getElementById("r-extra").hidden) throw new Error("changing custom home must not wipe independent extra folder");
+  if (!document.querySelector("#n-cmd code").textContent.includes("--home /tmp/custom-home-2")) {
+    throw new Error("CLI preview must reflect changed custom home");
+  }
+
+  // Disabling an imported permission or removing an imported mount must omit --config from CLI preview.
+  document.getElementById("n-docker").checked = false;
+  document.getElementById("n-docker").dispatchEvent(new Event("change", { bubbles: true }));
+  const modifiedCmd = document.querySelector("#n-cmd code").textContent;
+  if (modifiedCmd.includes("--config ")) {
+    throw new Error(`CLI preview must omit --config after disabling imported docker permission: ${modifiedCmd}`);
+  }
+  if (modifiedCmd.includes("--docker")) {
+    throw new Error(`CLI preview must not re-enable disabled docker: ${modifiedCmd}`);
+  }
+
+  // Re-importing a second config must reset stale toggles/folder AND refresh mount target/RO DOM for same source path.
+  // Importing cpus/memory >= host capacity must retain --config unchanged.
+  document.getElementById("n-importcfg").click();
+  kiri.on({
+    type: "machineconfigloaded",
+    path: "/tmp/second.yaml",
+    fileName: "second.yaml",
+    config: {
+      distro: "ubuntu:24.04",
+      home: "local",
+      cpus: 16,
+      memory_mb: 16384,
+      arch: "linux/amd64",
+      storage_mb: 64 * 1024,
+      mounts: [{ source: "/tmp/shared", target: "/two", ro: false }],
+      provision: { packages: ["jq"], write_files: [], ssh_authorized_keys: [], runcmd: [] },
+    },
+  });
+  if (!document.querySelector("#n-cmd code").textContent.includes("--config /tmp/second.yaml")) {
+    throw new Error("unchanged import with cpus/memory >= host capacity must retain --config");
+  }
+  if (document.getElementById("n-docker").checked || document.getElementById("n-sshagent").checked || document.getElementById("n-sys").checked) {
+    throw new Error("re-importing a second config must clear stale toggles from first config");
+  }
+  if (!document.getElementById("r-extra").hidden) throw new Error("re-importing a second config must clear stale folder");
+  eq(document.querySelector('[data-mtgt="0"]')?.value, "/two", "re-import must refresh mount target DOM even for identical source");
+  if (document.querySelector('[data-mro="0"]')?.checked) throw new Error("re-import must refresh mount RO checkbox DOM");
+  // Switching from imported home: local back to own home (host on Unix) emits explicit --home host while keeping --config.
+  if (!WIN) {
+    document.getElementById("n-home").value = "host";
+    document.getElementById("n-home").dispatchEvent(new Event("change", { bubbles: true }));
+    const hostHomeCmd = document.querySelector("#n-cmd code").textContent;
+    if (!hostHomeCmd.includes("--config /tmp/second.yaml") || !hostHomeCmd.includes("--home host")) {
+      throw new Error(`switching to own home must emit explicit --home host while keeping --config: ${hostHomeCmd}`);
+    }
+    document.getElementById("n-home").value = "local";
+    document.getElementById("n-home").dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  document.getElementById("n-name").value = "cfg-box-2";
+  document.getElementById("n-name").dispatchEvent(new Event("input", { bubbles: true }));
+  document.getElementById("n-go").click();
+  const createReq2 = sent.findLast((x) => x.cmd === "machinecreate");
+  eq(createReq2?.value?.intel, true, "arch: linux/amd64 must set intel=true");
+  eq(createReq2?.value?.storagemb, 64 * 1024, "storage_mb equal to host disk must remain pinned, not dropped to null");
+
+  // Clearing the disk input and blurring must preserve storagePinned (invalid entry restores pinned value).
+  newMachine("ubuntu");
+  document.getElementById("n-importcfg").click();
+  kiri.on({
+    type: "machineconfigloaded",
+    path: "/tmp/pinned.yaml",
+    fileName: "pinned.yaml",
+    config: { distro: "ubuntu:24.04", home: "local", storage_mb: 64 * 1024 },
+  });
+  const diskInp = document.querySelector('[data-k="disk"] input');
+  diskInp.value = "";
+  diskInp.dispatchEvent(new Event("input", { bubbles: true }));
+  diskInp.dispatchEvent(new Event("blur", { bubbles: true }));
+  if (!document.querySelector("#n-cmd code").textContent.includes("--config /tmp/pinned.yaml") || !document.querySelector("#n-cmd code").textContent.includes("--storage 64g")) {
+    throw new Error("blurring an empty/invalid disk entry must preserve storagePinned and --config");
+  }
+  // Typing the host disk maximum clears storagePinned consistently with the stepper.
+  diskInp.value = "64";
+  diskInp.dispatchEvent(new Event("input", { bubbles: true }));
+  diskInp.dispatchEvent(new Event("blur", { bubbles: true }));
+  if (document.querySelector("#n-cmd code").textContent.includes("--storage ")) {
+    throw new Error("typing host disk max must clear pinned --storage");
+  }
+  document.getElementById("n-name").value = "cfg-box-3";
+  document.getElementById("n-name").dispatchEvent(new Event("input", { bubbles: true }));
+  document.getElementById("n-go").click();
+  const createReq3 = sent.findLast((x) => x.cmd === "machinecreate");
+  eq(createReq3?.value?.storagemb, null, "typing host disk max must submit storagemb=null");
+
+  // 1b. Settings extra-mount validation uses m.drive (dev.kiri.machine.folder) even when home is a custom folder.
+  kiri.on({
+    type: "lists",
+    containers: [
+      ...ui.containers,
+      {
+        Id: "mc-drv",
+        Names: ["/machine-drv"],
+        Image: "ubuntu:24.04",
+        State: "running",
+        Status: "Up 1m",
+        Ports: [],
+        Labels: {
+          "dev.kiri.machine": "drv",
+          "dev.kiri.machine.distro": "ubuntu",
+          "dev.kiri.machine.home": "/tmp/custom-home",
+          "dev.kiri.machine.folder": "/Volumes/Work",
+        },
+      },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  openMachine("drv", "settings");
+  kiri.on({
+    type: "inspect",
+    id: "mc-drv",
+    info: {
+      Id: "mc-drv",
+      Name: "/machine-drv",
+      Config: { Labels: { "dev.kiri.machine": "drv", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "/tmp/custom-home", "dev.kiri.machine.folder": "/Volumes/Work" } },
+      HostConfig: {},
+      State: { Running: true },
+    },
+  });
+  document.getElementById("ms-addmount").click();
+  kiri.on({ type: "machinepicked", kind: "dir", path: "/tmp/Work", fat: false });
+  eq(document.querySelector('[data-msmtgt="0"]')?.value, "/mnt/Work-2", "Settings addmount must deduplicate against m.drive (/mnt/Work)");
+  const tgtInp = document.querySelector('[data-msmtgt="0"]');
+  tgtInp.value = "/mnt/Work";
+  tgtInp.dispatchEvent(new Event("input", { bubbles: true }));
+  if (!document.getElementById("ms-save").disabled) throw new Error("Settings Save must disable when extra mount collides with m.drive");
+
+  // 2. Post-create Settings: Alpine disables systemd toggle.
+  openMachine("alp", "settings");
+  kiri.on({
+    type: "inspect",
+    id: "mc2",
+    info: {
+      Id: "mc2",
+      Name: "/machine-alp",
+      Config: { Labels: { "dev.kiri.machine": "alp", "dev.kiri.machine.distro": "alpine", "dev.kiri.machine.home": "local" } },
+      HostConfig: {},
+      State: { Running: true },
+    },
+  });
+  if (!document.getElementById("ms-sys")?.disabled) throw new Error("Alpine Settings must disable systemd toggle");
+
+  // 3. Post-create Settings: adding a mount and toggling docker switches save note and locks during recreate-in-place.
+  openMachine("dev", "settings");
+  kiri.on({
+    type: "inspect",
+    id: "mc1",
+    info: {
+      Id: "mc1",
+      Name: "/machine-dev",
+      Config: {
+        Labels: {
+          "dev.kiri.machine": "dev",
+          "dev.kiri.machine.distro": "ubuntu",
+          "dev.kiri.machine.home": "local",
+          "dev.kiri.machine.mounts": JSON.stringify([{ source: "/tmp/existing", target: "/existing", ro: true }]),
+        },
+      },
+      HostConfig: {},
+      State: { Running: true },
+    },
+  });
+  if (!document.getElementById("ms-note").textContent.includes("without restarting")) {
+    throw new Error("initial Settings note should indicate live update");
+  }
+  document.getElementById("ms-addmount").click();
+  eq(sent.at(-1)?.cmd, "machinepickfolder", "Settings Add folder opens native folder picker");
+  kiri.on({ type: "machinepicked", kind: "dir", path: "/tmp/extra", fat: false });
+  const dockerBox = document.getElementById("ms-docker");
+  dockerBox.checked = true;
+  dockerBox.dispatchEvent(new Event("change", { bubbles: true }));
+  if (!document.getElementById("ms-note").textContent.includes("Restarts this machine in place")) {
+    throw new Error("structural edit must warn that machine restarts in place");
+  }
+  if (document.getElementById("ms-save").disabled) throw new Error("Save button must enable after structural edit");
+  document.getElementById("ms-save").click();
+  const updReq = sent.findLast((x) => x.cmd === "machineupdate");
+  eq(updReq?.value?.docker, true, "machineupdate carries docker toggle");
+  eq(updReq?.value?.mounts?.length, 2, "machineupdate carries updated mounts list");
+  if (!mach.restoring.has("dev")) throw new Error("structural machineupdate must lock machine during recreate");
+  if (document.querySelector('.dacts [data-m="delete"]')) throw new Error("Delete must stay hidden during structural machineupdate");
+
+  // Completing structural update transitions openId and clears lock once lists delivers mc3.
+  kiri.on({ type: "machineupdated", oldName: "dev", name: "dev", newId: "mc3" });
+  if (!mach.restoring.has("dev")) throw new Error("lock must stay until lists delivers newId");
+  kiri.on({
+    type: "lists",
+    containers: [
+      {
+        Id: "mc3",
+        Names: ["/machine-dev"],
+        Image: "kiri-machine-base/dev:update-1",
+        State: "running",
+        Status: "Up 1s",
+        Ports: [],
+        Labels: {
+          "dev.kiri.machine": "dev",
+          "dev.kiri.machine.distro": "ubuntu",
+          "dev.kiri.machine.home": "local",
+          "dev.kiri.machine.docker": "1",
+          "dev.kiri.machine.mounts": JSON.stringify([
+            { source: "/tmp/existing", target: "/existing", ro: true },
+            { source: "/tmp/extra", target: "/extra", ro: false },
+          ]),
+        },
+      },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  if (mach.restoring.has("dev")) throw new Error("lock must clear once lists delivers mc3");
+  eq(mach.openId, "mc3", "openId tracks replacement container after structural machineupdate");
+});
+
 report(R);

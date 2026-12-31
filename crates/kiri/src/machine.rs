@@ -111,7 +111,7 @@ fn ok(r: io::Result<client::Response>) -> io::Result<client::Response> {
     if r.ok() { Ok(r) } else { Err(io::Error::other(r.error())) }
 }
 
-pub(crate) const USAGE: &str = "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start NAME | stop NAME | restart NAME | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | clone SRC DST [--home host|local|DIR] [--cpus N] [--memory SIZE] [--storage SIZE] | snapshot <create NAME SNAP [--force]|list NAME [--json]|restore NAME SNAP|rm NAME SNAP> | export NAME OUT.tar[.gz] | import NAME IN.tar[.gz|.zst] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)] | ssh-config [--enable|--disable|--status] | delete NAME";
+pub(crate) const USAGE: &str = "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--config|--cloud-init FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start NAME | stop NAME | restart NAME | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--mount HOST:GUEST[:ro|rw]]... [--unmount GUEST]... [--systemd on|off] [--docker on|off] [--ssh-agent on|off] [--rename NEW] | clone SRC DST [--home host|local|DIR] [--cpus N] [--memory SIZE] [--storage SIZE] | snapshot <create NAME SNAP [--force]|list NAME [--json]|restore NAME SNAP|rm NAME SNAP> | export NAME OUT.tar[.gz] | import NAME IN.tar[.gz|.zst] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)] | ssh-config [--enable|--disable|--status] | delete NAME";
 
 /// Where a machine's user home directory lives.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -199,6 +199,7 @@ pub(crate) struct CreateOptions {
     pub auto_start: bool,
     pub autoports_off: bool,
     pub explicit_image: bool,
+    pub provision: Option<crate::machine_config::ProvisionSpec>,
 }
 
 /// Optional overrides for `kiri machine clone SRC DST`.
@@ -229,7 +230,8 @@ pub(crate) struct SnapshotInfo {
     pub reference: String,
 }
 
-/// Options for live-updating a machine (without a restart).
+/// Options for updating a machine (live when only limits/auto/rename change,
+/// or rootfs-preserving recreate-in-place when mounts or toggles change).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct UpdateOptions {
     pub rename: Option<String>,
@@ -241,6 +243,21 @@ pub(crate) struct UpdateOptions {
     pub storage_mb: Option<u64>,
     pub auto_start: Option<bool>,
     pub autoports: Option<bool>,
+    pub mounts_add: Vec<ExtraMount>,
+    pub mounts_remove: Vec<String>,
+    pub systemd: Option<bool>,
+    pub docker: Option<bool>,
+    pub ssh_agent: Option<bool>,
+}
+
+impl UpdateOptions {
+    pub(crate) fn has_structural_request(&self) -> bool {
+        !self.mounts_add.is_empty()
+            || !self.mounts_remove.is_empty()
+            || self.systemd.is_some()
+            || self.docker.is_some()
+            || self.ssh_agent.is_some()
+    }
 }
 
 /// True when `args` asks for `kiri machine`'s own help rather than passing
@@ -399,7 +416,7 @@ fn valid_ssh_user(u: &str) -> bool {
         && u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-fn is_wsl_env() -> bool {
+pub(crate) fn is_wsl_env() -> bool {
     std::env::var_os("WSL_DISTRO_NAME").is_some() || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
 }
 
@@ -564,7 +581,18 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
     let mut name: Option<String> = None;
     let mut distro: Option<String> = None;
     let mut image: Option<String> = None;
-    let mut opts = CreateOptions { auto_start: true, ..CreateOptions::default() };
+    let mut config_path: Option<String> = None;
+    let mut cli_home: Option<HomeMode> = None;
+    let mut cli_folder: Option<String> = None;
+    let mut cli_mounts: Vec<ExtraMount> = Vec::new();
+    let mut cli_cpus: Option<f64> = None;
+    let mut cli_memory_mb: Option<u64> = None;
+    let mut cli_storage_mb: Option<u64> = None;
+    let mut cli_arch: Option<String> = None;
+    let mut cli_setup: Option<String> = None;
+    let mut cli_systemd = false;
+    let mut cli_docker = false;
+    let mut cli_ssh_agent = false;
     let mut i = 1;
     while i < args.len() {
         let a = args[i].as_str();
@@ -582,11 +610,15 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
             Ok(v.to_owned())
         };
         if a == "--systemd" {
-            opts.systemd = true;
+            cli_systemd = true;
         } else if a == "--docker" {
-            opts.docker = true;
+            cli_docker = true;
         } else if a == "--ssh-agent" {
-            opts.ssh_agent = true;
+            cli_ssh_agent = true;
+        } else if a == "--config" || a == "--cloud-init" {
+            config_path = Some(next_val(a, &mut i)?);
+        } else if let Some(v) = a.strip_prefix("--config=").or_else(|| a.strip_prefix("--cloud-init=")) {
+            config_path = Some(eq_val("--config", v)?);
         } else if a == "--distro" {
             distro = Some(next_val("--distro", &mut i)?);
         } else if let Some(v) = a.strip_prefix("--distro=") {
@@ -596,37 +628,37 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
         } else if let Some(v) = a.strip_prefix("--image=") {
             image = Some(eq_val("--image", v)?);
         } else if a == "--home" {
-            opts.home = parse_home_mode(&next_val("--home", &mut i)?)?;
+            cli_home = Some(parse_home_mode(&next_val("--home", &mut i)?)?);
         } else if let Some(v) = a.strip_prefix("--home=") {
-            opts.home = parse_home_mode(&eq_val("--home", v)?)?;
+            cli_home = Some(parse_home_mode(&eq_val("--home", v)?)?);
         } else if a == "--folder" {
-            opts.folder = Some(next_val("--folder", &mut i)?);
+            cli_folder = Some(next_val("--folder", &mut i)?);
         } else if let Some(v) = a.strip_prefix("--folder=") {
-            opts.folder = Some(eq_val("--folder", v)?);
+            cli_folder = Some(eq_val("--folder", v)?);
         } else if a == "--mount" {
-            opts.mounts.push(parse_mount_spec(&next_val("--mount", &mut i)?)?);
+            cli_mounts.push(parse_mount_spec(&next_val("--mount", &mut i)?)?);
         } else if let Some(v) = a.strip_prefix("--mount=") {
-            opts.mounts.push(parse_mount_spec(&eq_val("--mount", v)?)?);
+            cli_mounts.push(parse_mount_spec(&eq_val("--mount", v)?)?);
         } else if a == "--cpus" {
-            opts.cpus = Some(parse_cpus(&next_val("--cpus", &mut i)?)?);
+            cli_cpus = Some(parse_cpus(&next_val("--cpus", &mut i)?)?);
         } else if let Some(v) = a.strip_prefix("--cpus=") {
-            opts.cpus = Some(parse_cpus(&eq_val("--cpus", v)?)?);
+            cli_cpus = Some(parse_cpus(&eq_val("--cpus", v)?)?);
         } else if a == "--memory" {
-            opts.memory_mb = Some(parse_memory_mb(&next_val("--memory", &mut i)?)?);
+            cli_memory_mb = Some(parse_memory_mb(&next_val("--memory", &mut i)?)?);
         } else if let Some(v) = a.strip_prefix("--memory=") {
-            opts.memory_mb = Some(parse_memory_mb(&eq_val("--memory", v)?)?);
+            cli_memory_mb = Some(parse_memory_mb(&eq_val("--memory", v)?)?);
         } else if a == "--storage" {
-            opts.storage_mb = Some(parse_storage_mb(&next_val("--storage", &mut i)?)?);
+            cli_storage_mb = Some(parse_storage_mb(&next_val("--storage", &mut i)?)?);
         } else if let Some(v) = a.strip_prefix("--storage=") {
-            opts.storage_mb = Some(parse_storage_mb(&eq_val("--storage", v)?)?);
+            cli_storage_mb = Some(parse_storage_mb(&eq_val("--storage", v)?)?);
         } else if a == "--arch" {
-            opts.arch = Some(next_val("--arch", &mut i)?);
+            cli_arch = Some(next_val("--arch", &mut i)?);
         } else if let Some(v) = a.strip_prefix("--arch=") {
-            opts.arch = Some(eq_val("--arch", v)?);
+            cli_arch = Some(eq_val("--arch", v)?);
         } else if a == "--setup" {
-            opts.setup = Some(next_val("--setup", &mut i)?);
+            cli_setup = Some(next_val("--setup", &mut i)?);
         } else if let Some(v) = a.strip_prefix("--setup=") {
-            opts.setup = Some(eq_val("--setup", v)?);
+            cli_setup = Some(eq_val("--setup", v)?);
         } else if a.starts_with('-') {
             return Err(io::Error::other(format!("unknown option {a:?}\n{USAGE}")));
         } else if name.is_none() {
@@ -640,7 +672,106 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
         return Err(io::Error::other(format!("use either --distro or --image, not both\n{USAGE}")));
     }
     let name = name.ok_or_else(|| io::Error::other("name a machine"))?;
-    let pick = if let Some(ref d) = distro {
+    let mut opts = CreateOptions { auto_start: true, ..CreateOptions::default() };
+    let mut cfg_distro: Option<String> = None;
+    let mut cfg_image: Option<String> = None;
+    if let Some(ref cp) = config_path {
+        let cfg = crate::machine_config::load_config_file(Path::new(cp))?;
+        cfg_distro = cfg.distro;
+        cfg_image = cfg.image;
+        if let Some(h) = cfg.home {
+            opts.home = match h {
+                crate::machine_config::ConfigHome::Host => HomeMode::Host,
+                crate::machine_config::ConfigHome::Local => HomeMode::Local,
+                crate::machine_config::ConfigHome::Folder(p) => HomeMode::Folder(p),
+            };
+        }
+        opts.folder = cfg.folder;
+        opts.mounts = cfg
+            .mounts
+            .into_iter()
+            .map(|m| ExtraMount { source: m.source, target: m.target, read_only: m.read_only })
+            .collect();
+        opts.cpus = cfg.cpus;
+        opts.memory_mb = cfg.memory_mb;
+        opts.storage_mb = cfg.storage_mb;
+        opts.arch = cfg.arch;
+        if let Some(auto) = cfg.auto_start {
+            opts.auto_start = auto;
+        }
+        if let Some(ap) = cfg.autoports {
+            opts.autoports_off = !ap;
+        }
+        opts.systemd = cfg.systemd.unwrap_or(false);
+        opts.docker = cfg.docker.unwrap_or(false);
+        opts.ssh_agent = cfg.ssh_agent.unwrap_or(false);
+        if !cfg.provision.is_empty() {
+            opts.provision = Some(cfg.provision);
+        }
+    }
+    // Explicit CLI flags override config file defaults; CLI --mount overrides
+    // matching config targets and appends new ones (duplicate CLI targets still error).
+    if let Some(h) = cli_home {
+        opts.home = h;
+    }
+    if let Some(f) = cli_folder {
+        opts.folder = Some(f);
+    }
+    let mut cli_targets = std::collections::BTreeSet::new();
+    for cm in cli_mounts {
+        let norm = normalize_mount_target(&cm.target, false)?;
+        if !cli_targets.insert(norm.clone()) {
+            return Err(io::Error::other(format!("duplicate mount target: {norm:?}")));
+        }
+        if let Some(existing) = opts
+            .mounts
+            .iter_mut()
+            .find(|m| normalize_mount_target(&m.target, false).ok().as_deref() == Some(norm.as_str()))
+        {
+            *existing = cm;
+        } else {
+            opts.mounts.push(cm);
+        }
+    }
+    if let Some(c) = cli_cpus {
+        opts.cpus = Some(c);
+    }
+    if let Some(m) = cli_memory_mb {
+        opts.memory_mb = Some(m);
+    }
+    if let Some(s) = cli_storage_mb {
+        opts.storage_mb = Some(s);
+    }
+    if let Some(a) = cli_arch {
+        opts.arch = Some(a);
+    }
+    if let Some(s) = cli_setup {
+        opts.setup = Some(s);
+    }
+    if cli_systemd {
+        opts.systemd = true;
+    }
+    if cli_docker {
+        opts.docker = true;
+    }
+    if cli_ssh_agent {
+        opts.ssh_agent = true;
+    }
+    let eff_distro = if distro.is_some() {
+        distro
+    } else if image.is_some() {
+        None
+    } else {
+        cfg_distro
+    };
+    let eff_image = if image.is_some() {
+        image
+    } else if eff_distro.is_some() {
+        None
+    } else {
+        cfg_image
+    };
+    let pick = if let Some(ref d) = eff_distro {
         let base = d.split(':').next().unwrap_or(d);
         if !DISTROS.iter().any(|(k, _)| *k == base) {
             let choices = DISTROS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join("|");
@@ -648,7 +779,7 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
         }
         opts.distro = Some(base.to_owned());
         d.clone()
-    } else if let Some(ref img) = image {
+    } else if let Some(ref img) = eff_image {
         opts.distro = Some("custom".to_owned());
         opts.explicit_image = true;
         img.clone()
@@ -698,6 +829,29 @@ fn parse_update_args(args: &[String]) -> io::Result<(String, UpdateOptions)> {
             opts.rename = Some(next_val("--rename", &mut i)?);
         } else if let Some(v) = a.strip_prefix("--rename=") {
             opts.rename = Some(v.to_owned());
+        } else if a == "--mount" {
+            opts.mounts_add.push(parse_mount_spec(&next_val("--mount", &mut i)?)?);
+        } else if let Some(v) = a.strip_prefix("--mount=") {
+            opts.mounts_add.push(parse_mount_spec(v)?);
+        } else if a == "--unmount" {
+            opts.mounts_remove.push(normalize_mount_target(&next_val("--unmount", &mut i)?, false)?);
+        } else if let Some(v) = a.strip_prefix("--unmount=") {
+            opts.mounts_remove.push(normalize_mount_target(v, false)?);
+        } else if a == "--systemd" {
+            let v = next_val("--systemd", &mut i)?;
+            opts.systemd = Some(parse_bool_flag(&v)?);
+        } else if let Some(v) = a.strip_prefix("--systemd=") {
+            opts.systemd = Some(parse_bool_flag(v)?);
+        } else if a == "--docker" {
+            let v = next_val("--docker", &mut i)?;
+            opts.docker = Some(parse_bool_flag(&v)?);
+        } else if let Some(v) = a.strip_prefix("--docker=") {
+            opts.docker = Some(parse_bool_flag(v)?);
+        } else if a == "--ssh-agent" {
+            let v = next_val("--ssh-agent", &mut i)?;
+            opts.ssh_agent = Some(parse_bool_flag(&v)?);
+        } else if let Some(v) = a.strip_prefix("--ssh-agent=") {
+            opts.ssh_agent = Some(parse_bool_flag(v)?);
         } else if a.starts_with('-') {
             return Err(io::Error::other(format!("unknown flag {a}\n{USAGE}")));
         } else if name.is_none() {
@@ -1626,6 +1780,8 @@ if [ "$wantsshagent" = "1" ]; then
   mkdir -p /etc/profile.d
   printf 'if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -S /run/host-services/ssh-auth.sock ]; then export SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock; fi\n' > /etc/profile.d/kiri-ssh-agent.sh
   chmod 644 /etc/profile.d/kiri-ssh-agent.sh
+else
+  rm -f /etc/profile.d/kiri-ssh-agent.sh
 fi
 if ! command -v sudo >/dev/null 2>&1; then
   (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo || apk add -q sudo || dnf -y -q install sudo || pacman -Sy --noconfirm sudo || zypper -n -q in sudo) >/dev/null 2>&1 || true
@@ -1855,6 +2011,7 @@ pub(crate) fn opts_from_inspect(info: &serde_json::Value) -> CreateOptions {
         auto_start,
         autoports_off: labels[LABEL_AUTOPORTS].as_str() == Some("off"),
         explicit_image: false,
+        provision: None,
     }
 }
 
@@ -1899,7 +2056,7 @@ where
 /// Converts a Windows drive path (`C:\Users\ada` or `\\?\C:\Users\ada`) to a
 /// WSL `/mnt/<drive>/...` path when running inside WSL so machines created from
 /// the Windows desktop UI can be cloned or restored from the Windows CLI.
-fn maybe_win_path_to_wsl(raw: &str, wsl: bool) -> String {
+pub(crate) fn maybe_win_path_to_wsl(raw: &str, wsl: bool) -> String {
     if !wsl {
         return raw.to_owned();
     }
@@ -1923,6 +2080,16 @@ fn validate_and_resolve_create_opts(opts: &CreateOptions, user: &str, pick: &str
     let image = parse_machine_image(pick);
     if resolved_opts.systemd && (resolved_opts.distro.as_deref() == Some("alpine") || image.from_image == "alpine") {
         return Err(io::Error::other("Alpine does not support systemd; create without --systemd or choose another distro"));
+    }
+    if resolved_opts
+        .provision
+        .as_ref()
+        .is_some_and(|p| !p.ssh_authorized_keys.is_empty())
+        && resolved_opts.home != HomeMode::Local
+    {
+        return Err(io::Error::other(
+            "ssh_authorized_keys requires --home local (or home: local in config) so host ~/.ssh/authorized_keys is not modified",
+        ));
     }
     if let HomeMode::Folder(ref dir) = opts.home {
         let mapped = maybe_win_path_to_wsl(dir, wsl);
@@ -1975,6 +2142,27 @@ fn validate_and_resolve_create_opts(opts: &CreateOptions, user: &str, pick: &str
             m.source = maybe_win_path_to_wsl(&m.source, wsl);
         }
         validate_extra_mounts(&resolved_opts.mounts, &occupied, resolved_opts.systemd)?;
+        if resolved_opts
+            .provision
+            .as_ref()
+            .is_some_and(|p| !p.ssh_authorized_keys.is_empty())
+        {
+            let home_norm = target_home.trim_end_matches('/');
+            let ssh_dir = format!("{home_norm}/.ssh");
+            let ssh_prefix = format!("{ssh_dir}/");
+            for m in &resolved_opts.mounts {
+                let norm = normalize_mount_target(&m.target, resolved_opts.systemd)?;
+                let ancestor_prefix = format!("{norm}/");
+                if norm == ssh_dir
+                    || norm.starts_with(&ssh_prefix)
+                    || home_norm.starts_with(&ancestor_prefix)
+                {
+                    return Err(io::Error::other(format!(
+                        "cannot mount host path onto {norm:?} while ssh_authorized_keys is configured"
+                    )));
+                }
+            }
+        }
         for m in &mut resolved_opts.mounts {
             let p = Path::new(&m.source);
             if !p.exists() {
@@ -2103,6 +2291,12 @@ fn create(name: &str, pick: &str, opts: &CreateOptions) -> io::Result<()> {
             return Err(e);
         }
     };
+    if let Some(ref prov) = opts.provision
+        && !prov.is_empty()
+    {
+        let allow_ssh_keys = matches!(opts.home, HomeMode::Local);
+        crate::machine_config::apply_provision_with(&cid, prov, uid, allow_ssh_keys, client::exec, |step| println!("{step}"))?;
+    }
     if let Some(ref setup) = opts.setup
         && !setup.trim().is_empty()
     {
@@ -2212,6 +2406,7 @@ if head -n1 "$f" | grep -q '^#!'; then "$f"; else sh "$f"; fi"#;
 
 /// Resolves a machine name to its immutable container ID after validating the
 /// name syntax and confirming the container carries `dev.kiri.machine == name`.
+#[cfg(test)]
 pub(crate) fn resolve_machine_id_with<Req>(name: &str, mut req: Req) -> io::Result<String>
 where
     Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
@@ -2229,10 +2424,6 @@ where
         return Err(io::Error::other(format!("could not resolve container ID for machine {name}")));
     }
     Ok(id.to_owned())
-}
-
-pub(crate) fn resolve_machine_id(name: &str) -> io::Result<String> {
-    resolve_machine_id_with(name, client::request)
 }
 
 pub(crate) fn update_body_for(opts: &UpdateOptions) -> serde_json::Value {
@@ -2256,24 +2447,185 @@ pub(crate) fn update_body_for(opts: &UpdateOptions) -> serde_json::Value {
 }
 
 fn update(name: &str, opts: &UpdateOptions) -> io::Result<()> {
-    let id = resolve_machine_id(name)?;
+    let (u, uid, gid) = user();
+    let res = update_machine_with(name, opts, (&u, uid, gid), client::request, client::exec);
+    let _ = sync_ssh_config_if_enabled();
+    let (_cid, recreated) = res?;
+    if recreated {
+        let final_name = opts.rename.as_deref().unwrap_or(name);
+        println!("updated machine {final_name} (recreated in place, keeping root filesystem)");
+    }
+    Ok(())
+}
+
+/// Applies `UpdateOptions` to `name`. Uses the live `/kiri/machines/{id}/settings`
+/// fast path when only limits/auto/rename change; commits and swaps in place with
+/// verified rollback when mounts or systemd/docker/ssh-agent toggles change.
+/// Returns `(container_id, recreated)`.
+pub(crate) fn update_machine_with<Req, Exec>(
+    name: &str,
+    opts: &UpdateOptions,
+    (user, uid, gid): (&str, u32, u32),
+    mut req: Req,
+    exec: Exec,
+) -> io::Result<(String, bool)>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+    Exec: FnMut(&str, &[&str]) -> io::Result<(i64, String)>,
+{
+    validate_machine_name(name)?;
     if let Some(ref new_name) = opts.rename
         && !valid_name(new_name)
     {
         return Err(io::Error::other("a machine name is letters, digits and dashes"));
     }
+    let (old_id, old_info) = inspect_machine_with(name, &mut req)?;
+
+    if opts.has_structural_request() {
+        let cur_opts = opts_from_inspect(&old_info);
+        let mut next_opts = cur_opts.clone();
+        for raw_target in &opts.mounts_remove {
+            let norm = normalize_mount_target(raw_target, false)?;
+            let before = next_opts.mounts.len();
+            next_opts.mounts.retain(|m| normalize_mount_target(&m.target, false).ok().as_deref() != Some(norm.as_str()));
+            if next_opts.mounts.len() == before {
+                return Err(io::Error::other(format!("mount target {norm:?} is not configured on machine {name}")));
+            }
+        }
+        for add in &opts.mounts_add {
+            let norm = normalize_mount_target(&add.target, false)?;
+            if let Some(existing) = next_opts
+                .mounts
+                .iter_mut()
+                .find(|m| normalize_mount_target(&m.target, false).ok().as_deref() == Some(norm.as_str()))
+            {
+                *existing = add.clone();
+            } else {
+                next_opts.mounts.push(add.clone());
+            }
+        }
+        if let Some(v) = opts.systemd {
+            next_opts.systemd = v;
+        }
+        if let Some(v) = opts.docker {
+            next_opts.docker = v;
+        }
+        if let Some(v) = opts.ssh_agent {
+            next_opts.ssh_agent = v;
+        }
+
+        let structural_changed = next_opts.mounts != cur_opts.mounts
+            || next_opts.systemd != cur_opts.systemd
+            || next_opts.docker != cur_opts.docker
+            || next_opts.ssh_agent != cur_opts.ssh_agent;
+
+        if structural_changed {
+            if let Some(c) = opts.cpus {
+                next_opts.cpus = c;
+            }
+            if let Some(m) = opts.memory_mb {
+                next_opts.memory_mb = m;
+            }
+            if let Some(req_mb) = opts.storage_mb {
+                match cur_opts.storage_mb {
+                    None => {
+                        return Err(io::Error::other(
+                            "cannot add a storage limit to a shared-disk machine; storage limits are set when the machine is created",
+                        ));
+                    }
+                    Some(cur_mb) if req_mb < cur_mb => {
+                        return Err(io::Error::other(format!(
+                            "storage limit can only be increased (currently {cur_mb} MiB)"
+                        )));
+                    }
+                    Some(_) => next_opts.storage_mb = Some(req_mb),
+                }
+            }
+            if let Some(a) = opts.auto_start {
+                next_opts.auto_start = a;
+            }
+            if let Some(ap) = opts.autoports {
+                next_opts.autoports_off = !ap;
+            }
+            if let Some(ref new_name) = opts.rename
+                && new_name != name
+            {
+                ensure_machine_not_exists(new_name, &mut req)?;
+            }
+
+            let b_repo = base_repo(name);
+            let b_tag = format!("update-{}", unique_tag_suffix());
+            let new_base_ref = format!("{b_repo}:{b_tag}");
+            let _ = validate_and_resolve_create_opts(&next_opts, user, &new_base_ref)?;
+
+            // Stop the running machine BEFORE committing so services flush all
+            // in-memory state cleanly to disk and no shutdown writes are lost.
+            let was_running = old_info["State"]["Running"].as_bool() == Some(true);
+            let restart_old_note = |req: &mut Req| -> String {
+                if !was_running {
+                    return String::new();
+                }
+                match req("POST", &format!("/containers/{}/start", urlish(&old_id)), None) {
+                    Ok(sr) if sr.ok() || sr.status == 304 => " (previous machine kept running)".to_owned(),
+                    Ok(sr) => format!(" (previous machine could not be restarted: {}; run `kiri machine start {name}`)", sr.error()),
+                    Err(se) => format!(" (previous machine could not be restarted: {se}; run `kiri machine start {name}`)"),
+                }
+            };
+            if was_running {
+                match req("POST", &format!("/containers/{}/stop", urlish(&old_id)), None) {
+                    Ok(r) if r.ok() || r.status == 304 => {}
+                    Ok(r) => {
+                        let note = restart_old_note(&mut req);
+                        return Err(io::Error::other(format!("{}{note}", r.error())));
+                    }
+                    Err(e) => {
+                        let note = restart_old_note(&mut req);
+                        return Err(io::Error::other(format!("{e}{note}")));
+                    }
+                }
+            }
+            let commit_path = format!(
+                "/commit?container={}&repo={}&tag={}&pause=0",
+                urlish(&old_id),
+                urlish(&b_repo),
+                urlish(&b_tag),
+            );
+            if let Err(e) = ok(req("POST", &commit_path, Some(&json!({})))) {
+                let note = restart_old_note(&mut req);
+                return Err(io::Error::other(format!("{e}{note}")));
+            }
+            let new_cid = swap_machine_in_place_with(
+                name,
+                &old_id,
+                &old_info,
+                &new_base_ref,
+                &next_opts,
+                (user, uid, gid),
+                true,
+                &mut req,
+                exec,
+            )?;
+            if let Some(ref new_name) = opts.rename
+                && new_name != name
+            {
+                ok(req("POST", &format!("/containers/{}/rename?name={}", urlish(&new_cid), urlish(&container(new_name))), None))?;
+                let _ = transfer_machine_images_with(name, new_name, &mut req);
+            }
+            return Ok((new_cid, true));
+        }
+    }
+
     let body = update_body_for(opts);
     if !body.as_object().is_none_or(|m| m.is_empty()) {
-        ok(client::request("POST", &format!("/kiri/machines/{}/settings", urlish(&id)), Some(&body)))?;
+        ok(req("POST", &format!("/kiri/machines/{}/settings", urlish(&old_id)), Some(&body)))?;
     }
     if let Some(ref new_name) = opts.rename
         && new_name != name
     {
-        ok(client::request("POST", &format!("/containers/{}/rename?name={}", urlish(&id), urlish(&container(new_name))), None))?;
-        let _ = transfer_machine_images_with(name, new_name, client::request);
-        let _ = sync_ssh_config_if_enabled();
+        ok(req("POST", &format!("/containers/{}/rename?name={}", urlish(&old_id), urlish(&container(new_name))), None))?;
+        let _ = transfer_machine_images_with(name, new_name, &mut req);
     }
-    Ok(())
+    Ok((old_id, false))
 }
 
 /// Transfers snapshot and managed base image tags when a machine is renamed
@@ -2553,6 +2905,135 @@ where
     }
 }
 
+/// Safely swaps an existing machine container for a newly created replacement
+/// backed by `new_base_ref`, preserving user-defined networks and running/stopped
+/// state, and attempting verified rollback on any failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn swap_machine_in_place_with<Req, Exec>(
+    name: &str,
+    old_id: &str,
+    old_info: &serde_json::Value,
+    new_base_ref: &str,
+    next_opts: &CreateOptions,
+    (user, uid, gid): (&str, u32, u32),
+    already_stopped: bool,
+    req: &mut Req,
+    exec: Exec,
+) -> io::Result<String>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+    Exec: FnMut(&str, &[&str]) -> io::Result<(i64, String)>,
+{
+    let was_running = old_info["State"]["Running"].as_bool() == Some(true);
+    let old_image = old_info["Config"]["Image"].as_str().unwrap_or_default().to_owned();
+    let user_nets = user_networks_from_inspect(old_info, old_id);
+    let b_repo = base_repo(name);
+
+    // Stop the existing machine cleanly before swapping it out (if not already stopped).
+    let restart_note = |old_id: &str, name: &str, req: &mut Req| -> String {
+        if !was_running {
+            return String::new();
+        }
+        match req("POST", &format!("/containers/{}/start", urlish(old_id)), None) {
+            Ok(sr) if sr.ok() || sr.status == 304 => " (previous machine kept running)".to_owned(),
+            Ok(sr) => format!(" (previous machine could not be restarted: {}; run `kiri machine start {name}`)", sr.error()),
+            Err(se) => format!(" (previous machine could not be restarted: {se}; run `kiri machine start {name}`)"),
+        }
+    };
+    if !already_stopped {
+        let stop = req("POST", &format!("/containers/{}/stop", urlish(old_id)), None);
+        match stop {
+            Ok(r) if r.ok() || r.status == 304 => {}
+            Ok(r) => {
+                let note = restart_note(old_id, name, req);
+                let _ = req("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+                return Err(io::Error::other(format!("{}{note}", r.error())));
+            }
+            Err(e) => {
+                let note = restart_note(old_id, name, req);
+                let _ = req("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+                return Err(io::Error::other(format!("{e}{note}")));
+            }
+        }
+    }
+
+    // Rename old container into a temporary valid machine-* name so `dev.kiri.machine`
+    // stays intact if we need to roll back.
+    let rb_name = format!("rb-{}", unique_tag_suffix());
+    if let Err(e) = ok(req("POST", &format!("/containers/{}/rename?name={}", urlish(old_id), urlish(&container(&rb_name))), None)) {
+        let note = restart_note(old_id, name, req);
+        let _ = req("DELETE", &format!("/images/{}", urlish(new_base_ref)), None);
+        return Err(io::Error::other(format!("{e}{note}")));
+    }
+
+    let boot_token = format!("kiri-boot-{}", unique_tag_suffix());
+    let new_cid = match create_with_boot_token(name, new_base_ref, next_opts, (user, uid, gid), Some(&boot_token), &mut *req, exec, |_| {}) {
+        Ok((_, cid)) => cid,
+        Err(e) => {
+            let note = rollback_restore_note(old_id, name, &rb_name, was_running, new_base_ref, req);
+            return Err(io::Error::other(format!("{e}{note}")));
+        }
+    };
+
+    // Reattach any user-defined networks the machine belonged to before swap;
+    // fail and roll back rather than silently dropping network connectivity.
+    for (net_name, aliases) in &user_nets {
+        let mut payload = json!({"Container": new_cid});
+        if !aliases.is_empty() {
+            payload["EndpointConfig"] = json!({"Aliases": aliases});
+        }
+        let conn = req("POST", &format!("/networks/{}/connect", urlish(net_name)), Some(&payload));
+        let conn_err = match conn {
+            Ok(r) if r.ok() => None,
+            Ok(r) => Some(r.error()),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(err_msg) = conn_err {
+            let _ = req("DELETE", &format!("/containers/{}?force=1", urlish(&new_cid)), None);
+            let note = rollback_restore_note(old_id, name, &rb_name, was_running, new_base_ref, req);
+            return Err(io::Error::other(format!("could not reconnect network {net_name}: {err_msg}{note}")));
+        }
+    }
+
+    // Preserve previous stopped state once init/readiness succeeded; fail and
+    // roll back if the replacement cannot be stopped cleanly.
+    if !was_running {
+        match req("POST", &format!("/containers/{}/stop", urlish(&new_cid)), None) {
+            Ok(r) if r.ok() || r.status == 304 => {}
+            Ok(r) => {
+                let _ = req("DELETE", &format!("/containers/{}?force=1", urlish(&new_cid)), None);
+                let note = rollback_restore_note(old_id, name, &rb_name, was_running, new_base_ref, req);
+                return Err(io::Error::other(format!("could not stop replaced machine: {}{note}", r.error())));
+            }
+            Err(e) => {
+                let _ = req("DELETE", &format!("/containers/{}?force=1", urlish(&new_cid)), None);
+                let note = rollback_restore_note(old_id, name, &rb_name, was_running, new_base_ref, req);
+                return Err(io::Error::other(format!("could not stop replaced machine: {e}{note}")));
+            }
+        }
+    }
+
+    // Delete the replaced container without `?v=1` so anonymous volumes stay intact,
+    // then clean up old managed base tags (including any transferred across a rename).
+    let _ = req("DELETE", &format!("/containers/{}", urlish(old_id)), None);
+    if old_image.starts_with(BASE_REPO_PREFIX) && old_image != new_base_ref {
+        let _ = req("DELETE", &format!("/images/{}", urlish(&old_image)), None);
+    }
+    let cur_base_prefix = format!("{b_repo}:");
+    if let Ok(r) = req("GET", "/images/json", None)
+        && r.ok()
+    {
+        for img in r.json().as_array().into_iter().flatten() {
+            for rtag in img["RepoTags"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+                if rtag.starts_with(&cur_base_prefix) && rtag != new_base_ref {
+                    let _ = req("DELETE", &format!("/images/{}", urlish(rtag)), None);
+                }
+            }
+        }
+    }
+    Ok(new_cid)
+}
+
 pub(crate) fn snapshot_restore_with<Req, Exec>(
     name: &str,
     snap: &str,
@@ -2567,9 +3048,6 @@ where
     validate_machine_name(name)?;
     validate_snapshot_name(snap)?;
     let (old_id, old_info) = inspect_machine_with(name, &mut req)?;
-    let was_running = old_info["State"]["Running"].as_bool() == Some(true);
-    let old_image = old_info["Config"]["Image"].as_str().unwrap_or_default().to_owned();
-    let user_nets = user_networks_from_inspect(&old_info, &old_id);
     let opts = opts_from_inspect(&old_info);
 
     // Verify snapshot exists and belongs to this machine before touching the container.
@@ -2593,107 +3071,7 @@ where
     let _ = validate_and_resolve_create_opts(&opts, user, &new_base_ref)?;
     ok(req("POST", &format!("/images/{}/tag?repo={}&tag={}", urlish(&snap_ref), urlish(&b_repo), urlish(&b_tag)), None))?;
 
-    // Stop the existing machine cleanly before swapping it out.
-    let restart_note = |old_id: &str, name: &str, req: &mut Req| -> String {
-        if !was_running {
-            return String::new();
-        }
-        match req("POST", &format!("/containers/{}/start", urlish(old_id)), None) {
-            Ok(sr) if sr.ok() || sr.status == 304 => " (previous machine kept running)".to_owned(),
-            Ok(sr) => format!(" (previous machine could not be restarted: {}; run `kiri machine start {name}`)", sr.error()),
-            Err(se) => format!(" (previous machine could not be restarted: {se}; run `kiri machine start {name}`)"),
-        }
-    };
-    let stop = req("POST", &format!("/containers/{}/stop", urlish(&old_id)), None);
-    match stop {
-        Ok(r) if r.ok() || r.status == 304 => {}
-        Ok(r) => {
-            let note = restart_note(&old_id, name, &mut req);
-            let _ = req("DELETE", &format!("/images/{}", urlish(&new_base_ref)), None);
-            return Err(io::Error::other(format!("{}{note}", r.error())));
-        }
-        Err(e) => {
-            let note = restart_note(&old_id, name, &mut req);
-            let _ = req("DELETE", &format!("/images/{}", urlish(&new_base_ref)), None);
-            return Err(io::Error::other(format!("{e}{note}")));
-        }
-    }
-
-    // Rename old container into a temporary valid machine-* name so `dev.kiri.machine`
-    // stays intact if we need to roll back.
-    let rb_name = format!("rb-{}", unique_tag_suffix());
-    if let Err(e) = ok(req("POST", &format!("/containers/{}/rename?name={}", urlish(&old_id), urlish(&container(&rb_name))), None)) {
-        let note = restart_note(&old_id, name, &mut req);
-        let _ = req("DELETE", &format!("/images/{}", urlish(&new_base_ref)), None);
-        return Err(io::Error::other(format!("{e}{note}")));
-    }
-
-    let boot_token = format!("kiri-boot-{}", unique_tag_suffix());
-    let new_cid = match create_with_boot_token(name, &new_base_ref, &opts, (user, uid, gid), Some(&boot_token), &mut req, exec, |_| {}) {
-        Ok((_, cid)) => cid,
-        Err(e) => {
-            let note = rollback_restore_note(&old_id, name, &rb_name, was_running, &new_base_ref, &mut req);
-            return Err(io::Error::other(format!("{e}{note}")));
-        }
-    };
-
-    // Reattach any user-defined networks the machine belonged to before restore;
-    // fail and roll back rather than silently dropping network connectivity.
-    for (net_name, aliases) in &user_nets {
-        let mut payload = json!({"Container": new_cid});
-        if !aliases.is_empty() {
-            payload["EndpointConfig"] = json!({"Aliases": aliases});
-        }
-        let conn = req("POST", &format!("/networks/{}/connect", urlish(net_name)), Some(&payload));
-        let conn_err = match conn {
-            Ok(r) if r.ok() => None,
-            Ok(r) => Some(r.error()),
-            Err(e) => Some(e.to_string()),
-        };
-        if let Some(err_msg) = conn_err {
-            let _ = req("DELETE", &format!("/containers/{}?force=1", urlish(&new_cid)), None);
-            let note = rollback_restore_note(&old_id, name, &rb_name, was_running, &new_base_ref, &mut req);
-            return Err(io::Error::other(format!("could not reconnect network {net_name}: {err_msg}{note}")));
-        }
-    }
-
-    // Preserve previous stopped state once init/readiness succeeded; fail and
-    // roll back if the replacement cannot be stopped cleanly.
-    if !was_running {
-        match req("POST", &format!("/containers/{}/stop", urlish(&new_cid)), None) {
-            Ok(r) if r.ok() || r.status == 304 => {}
-            Ok(r) => {
-                let _ = req("DELETE", &format!("/containers/{}?force=1", urlish(&new_cid)), None);
-                let note = rollback_restore_note(&old_id, name, &rb_name, was_running, &new_base_ref, &mut req);
-                return Err(io::Error::other(format!("could not stop restored machine: {}{note}", r.error())));
-            }
-            Err(e) => {
-                let _ = req("DELETE", &format!("/containers/{}?force=1", urlish(&new_cid)), None);
-                let note = rollback_restore_note(&old_id, name, &rb_name, was_running, &new_base_ref, &mut req);
-                return Err(io::Error::other(format!("could not stop restored machine: {e}{note}")));
-            }
-        }
-    }
-
-    // Delete the replaced container without `?v=1` so anonymous volumes stay intact,
-    // then clean up old managed base tags (including any transferred across a rename).
-    let _ = req("DELETE", &format!("/containers/{}", urlish(&old_id)), None);
-    if old_image.starts_with(BASE_REPO_PREFIX) && old_image != new_base_ref {
-        let _ = req("DELETE", &format!("/images/{}", urlish(&old_image)), None);
-    }
-    let cur_base_prefix = format!("{b_repo}:");
-    if let Ok(r) = req("GET", "/images/json", None)
-        && r.ok()
-    {
-        for img in r.json().as_array().into_iter().flatten() {
-            for rtag in img["RepoTags"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
-                if rtag.starts_with(&cur_base_prefix) && rtag != new_base_ref {
-                    let _ = req("DELETE", &format!("/images/{}", urlish(rtag)), None);
-                }
-            }
-        }
-    }
-    Ok(new_cid)
+    swap_machine_in_place_with(name, &old_id, &old_info, &new_base_ref, &opts, (user, uid, gid), false, &mut req, exec)
 }
 
 fn format_human_size(bytes: u64) -> String {
@@ -4903,6 +5281,7 @@ mod tests {
             auto_start: false,
             autoports_off: true,
             explicit_image: false,
+            provision: None,
         };
         let created_body = create_body_for("work", "ubuntu:24.04", "ada", 501, 20, &orig_opts);
         let inspect_json = json!({
@@ -5200,6 +5579,258 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".kiri-export-"))
             .collect();
         assert!(leftover.is_empty(), "failed export must remove temp file: {leftover:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn machine_config_flag_and_post_create_update_lifecycle() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let dir = std::env::temp_dir().join(format!("kiri-machine-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_a = dir.join("src-a");
+        let src_b = dir.join("src-b");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::create_dir_all(&src_b).unwrap();
+        let cfg_path = dir.join("dev.yaml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "distro: debian\nhome: local\ncpus: 2\nmemory: 2g\nsystemd: true\ndocker: true\nssh_agent: true\nmounts:\n  - {}:/work:ro\npackages:\n  - git\nwrite_files:\n  - path: /etc/motd\n    content: hi\n",
+                src_a.display()
+            ),
+        )
+        .unwrap();
+
+        // 1. `--config` loads defaults and explicit CLI flags override / append cleanly.
+        let (name, pick, opts) = parse_create_args(&s(&[
+            "create",
+            "dev",
+            "--config",
+            &cfg_path.to_string_lossy(),
+            "--cpus",
+            "4",
+            "--mount",
+            &format!("{}:/extra:rw", src_b.display()),
+        ]))
+        .unwrap();
+        assert_eq!(name, "dev");
+        assert_eq!(pick, "debian");
+        assert_eq!(opts.home, HomeMode::Local);
+        assert_eq!(opts.cpus, Some(4.0));
+        assert_eq!(opts.memory_mb, Some(2048));
+        assert!(opts.systemd && opts.docker && opts.ssh_agent);
+        assert_eq!(opts.mounts.len(), 2);
+        assert_eq!(opts.mounts[0].target, "/work");
+        assert!(opts.mounts[0].read_only);
+        assert_eq!(opts.mounts[1].target, "/extra");
+        assert!(!opts.mounts[1].read_only);
+        assert_eq!(opts.provision.as_ref().unwrap().packages, vec!["git"]);
+
+        // `--cloud-init=` alias also works and CLI `--image` overrides config `distro`.
+        let (_, pick2, opts2) = parse_create_args(&s(&[
+            "create",
+            "dev2",
+            &format!("--cloud-init={}", cfg_path.display()),
+            "--image",
+            "alpine:3.22",
+        ]))
+        .unwrap();
+        assert_eq!(pick2, "alpine:3.22");
+        assert!(opts2.explicit_image);
+
+        // 2. `parse_update_args` supports mounts + toggles.
+        let (un, uo) = parse_update_args(&s(&[
+            "update",
+            "dev",
+            "--mount",
+            &format!("{}:/work:rw", src_a.display()),
+            "--unmount",
+            "/extra",
+            "--systemd=off",
+            "--docker",
+            "on",
+            "--ssh-agent",
+            "off",
+            "--cpus",
+            "3",
+            "--rename",
+            "dev-next",
+        ]))
+        .unwrap();
+        assert_eq!(un, "dev");
+        assert!(uo.has_structural_request());
+        assert_eq!(uo.mounts_add.len(), 1);
+        assert_eq!(uo.mounts_remove, vec!["/extra"]);
+        assert_eq!(uo.systemd, Some(false));
+        assert_eq!(uo.docker, Some(true));
+        assert_eq!(uo.ssh_agent, Some(false));
+        assert_eq!(uo.cpus, Some(Some(3.0)));
+        assert_eq!(uo.rename.as_deref(), Some("dev-next"));
+
+        // 3. `update_machine_with` fast live path (no commit/recreate when only live or no-op structural flags).
+        let base_inspect = json!({
+            "Id": "cid-old",
+            "Config": {
+                "Image": "ubuntu:24.04",
+                "Labels": {
+                    LABEL: "dev",
+                    LABEL_DISTRO: "ubuntu",
+                    LABEL_HOME: "local",
+                    LABEL_DOCKER: "1",
+                    LABEL_MOUNTS: serde_json::to_string(&[json!({"source": src_a.to_string_lossy(), "target": "/work", "ro": true})]).unwrap(),
+                }
+            },
+            "HostConfig": { "NanoCpus": 2_000_000_000i64, "RestartPolicy": { "Name": "unless-stopped" } },
+            "State": { "Running": true },
+            "NetworkSettings": { "Networks": { "appnet": { "Aliases": ["dev-alias", "cid-old"] } } }
+        });
+        let mut live_calls: Vec<String> = Vec::new();
+        let (cid_live, recreated) = update_machine_with(
+            "dev",
+            &UpdateOptions { cpus: Some(Some(4.0)), docker: Some(true), ..UpdateOptions::default() },
+            ("ada", 1000, 1000),
+            |m, p, _| {
+                live_calls.push(format!("{m} {p}"));
+                if m == "GET" && p == "/containers/machine-dev/json" {
+                    Ok(client::Response { status: 200, body: serde_json::to_vec(&base_inspect).unwrap() })
+                } else {
+                    Ok(client::Response { status: 200, body: b"{}".to_vec() })
+                }
+            },
+            |_, _| Ok((0, String::new())),
+        )
+        .unwrap();
+        assert_eq!(cid_live, "cid-old");
+        assert!(!recreated, "no-op structural flag must not trigger recreate");
+        assert!(live_calls.iter().any(|c| c.contains("/kiri/machines/cid-old/settings")));
+        assert!(!live_calls.iter().any(|c| c.contains("/commit")));
+
+        // 4. `update_machine_with` structural update (mount add + unmount + toggle + rename + network reconnect).
+        let mut struct_calls: Vec<String> = Vec::new();
+        let mut created_body: Option<serde_json::Value> = None;
+        let (cid_new, recreated2) = update_machine_with(
+            "dev",
+            &UpdateOptions {
+                mounts_add: vec![ExtraMount { source: src_b.to_string_lossy().into_owned(), target: "/data".to_owned(), read_only: false }],
+                mounts_remove: vec!["/work".to_owned()],
+                docker: Some(false),
+                ssh_agent: Some(true),
+                rename: Some("dev2".to_owned()),
+                ..UpdateOptions::default()
+            },
+            ("ada", 1000, 1000),
+            |m, p, body| {
+                struct_calls.push(format!("{m} {p}"));
+                if m == "GET" && p == "/containers/machine-dev/json" {
+                    Ok(client::Response { status: 200, body: serde_json::to_vec(&base_inspect).unwrap() })
+                } else if m == "GET" && p == "/containers/machine-dev2/json" {
+                    Ok(client::Response { status: 404, body: b"{}".to_vec() })
+                } else if m == "POST" && p.starts_with("/containers/create?") {
+                    created_body = body.cloned();
+                    Ok(client::Response { status: 201, body: br#"{"Id":"cid-new"}"#.to_vec() })
+                } else if m == "GET" && p == "/images/json" {
+                    Ok(client::Response { status: 200, body: b"[]".to_vec() })
+                } else {
+                    Ok(client::Response { status: 200, body: b"{}".to_vec() })
+                }
+            },
+            |_, _| Ok((0, String::new())),
+        )
+        .unwrap();
+        assert_eq!(cid_new, "cid-new");
+        assert!(recreated2);
+        let stop_idx = struct_calls.iter().position(|c| c == "POST /containers/cid-old/stop").expect("must stop before commit");
+        let commit_idx = struct_calls.iter().position(|c| c.starts_with("POST /commit?container=cid-old")).expect("must commit");
+        assert!(stop_idx < commit_idx, "stop must happen before commit so shutdown-flushed data is preserved: {struct_calls:?}");
+        assert!(struct_calls.iter().any(|c| c == "POST /networks/appnet/connect"));
+        assert!(struct_calls.iter().any(|c| c == "POST /containers/cid-new/rename?name=machine-dev2"));
+        let cb = created_body.expect("replacement container body");
+        assert_eq!(cb["Labels"][LABEL_SSH_AGENT], "1");
+        assert!(cb["Labels"].get(LABEL_DOCKER).is_none());
+        let saved_mounts = cb["Labels"][LABEL_MOUNTS].as_str().unwrap();
+        assert!(saved_mounts.contains("/data") && !saved_mounts.contains("/work"), "{saved_mounts}");
+
+        // 4b. Commit failure after stopping restarts the previously running machine.
+        let mut fail_calls: Vec<String> = Vec::new();
+        let commit_err = update_machine_with(
+            "dev",
+            &UpdateOptions { ssh_agent: Some(true), ..UpdateOptions::default() },
+            ("ada", 1000, 1000),
+            |m, p, _| {
+                fail_calls.push(format!("{m} {p}"));
+                if m == "GET" && p == "/containers/machine-dev/json" {
+                    Ok(client::Response { status: 200, body: serde_json::to_vec(&base_inspect).unwrap() })
+                } else if m == "POST" && p.starts_with("/commit?") {
+                    Ok(client::Response { status: 500, body: br#"{"message":"disk full"}"#.to_vec() })
+                } else {
+                    Ok(client::Response { status: 200, body: b"{}".to_vec() })
+                }
+            },
+            |_, _| Ok((0, String::new())),
+        )
+        .unwrap_err();
+        assert!(commit_err.to_string().contains("kept running"), "{commit_err}");
+        assert!(fail_calls.iter().any(|c| c == "POST /containers/cid-old/start"), "{fail_calls:?}");
+
+        // 4c. CLI --mount overrides a matching config mount target, and ssh_authorized_keys requires home: local.
+        let (_, _, opts_override) = parse_create_args(&s(&[
+            "create",
+            "dev",
+            "--config",
+            &cfg_path.to_string_lossy(),
+            "--mount",
+            &format!("{}:/work:rw", src_b.display()),
+        ]))
+        .unwrap();
+        assert_eq!(opts_override.mounts.len(), 1);
+        assert!(!opts_override.mounts[0].read_only);
+        assert_eq!(opts_override.mounts[0].source, src_b.to_string_lossy());
+
+        let mut ssh_host_opts = CreateOptions {
+            home: HomeMode::Host,
+            provision: Some(crate::machine_config::ProvisionSpec {
+                ssh_authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey ada@mac".to_owned()],
+                ..Default::default()
+            }),
+            ..CreateOptions::default()
+        };
+        assert!(validate_and_resolve_create_opts(&ssh_host_opts, "ada", "ubuntu:24.04").is_err());
+        ssh_host_opts.home = HomeMode::Local;
+        assert!(validate_and_resolve_create_opts(&ssh_host_opts, "ada", "ubuntu:24.04").is_ok());
+
+        // Mounting an ancestor of local home (e.g. /home or /var/home) or ~/.ssh must also be rejected when ssh_authorized_keys is set.
+        let local_home_path = local_home("ada");
+        let parent_dir = Path::new(&local_home_path).parent().unwrap().to_string_lossy().into_owned();
+        for bad_target in [parent_dir, format!("{local_home_path}/.ssh"), format!("{local_home_path}/.ssh/authorized_keys")] {
+            let mut bad_mount_opts = ssh_host_opts.clone();
+            bad_mount_opts.mounts = vec![ExtraMount {
+                source: src_a.to_string_lossy().into_owned(),
+                target: bad_target.clone(),
+                read_only: false,
+            }];
+            assert!(
+                validate_and_resolve_create_opts(&bad_mount_opts, "ada", "ubuntu:24.04").is_err(),
+                "must reject mount onto {bad_target} when ssh_authorized_keys is configured"
+            );
+        }
+
+        // 5. Unknown `--unmount` target fails cleanly before touching the container.
+        let unmount_err = update_machine_with(
+            "dev",
+            &UpdateOptions { mounts_remove: vec!["/nonexistent".to_owned()], ..UpdateOptions::default() },
+            ("ada", 1000, 1000),
+            |m, p, _| {
+                if m == "GET" && p == "/containers/machine-dev/json" {
+                    Ok(client::Response { status: 200, body: serde_json::to_vec(&base_inspect).unwrap() })
+                } else {
+                    panic!("unexpected request {m} {p}");
+                }
+            },
+            |_, _| Ok((0, String::new())),
+        )
+        .unwrap_err();
+        assert!(unmount_err.to_string().contains("not configured"), "{unmount_err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2618,6 +2618,11 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             &[("Shell scripts".to_owned(), "*.sh".to_owned()), ("All files".to_owned(), "*.*".to_owned())],
             |path| machines::picked_script(path, emit),
         ),
+        "machinepickconfig" => crate::app::pick_file(
+            "Import machine config",
+            &[("YAML config".to_owned(), "*.yaml;*.yml".to_owned()), ("All files".to_owned(), "*.*".to_owned())],
+            |path| machines::picked_config(path, emit),
+        ),
         "machinepicksave" => {
             let def = machines::sanitize_export_filename(c.value["defaultName"].as_str().unwrap_or("machine.tar.gz"));
             crate::app::pick_save_file(

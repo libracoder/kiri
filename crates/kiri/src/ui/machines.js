@@ -295,7 +295,7 @@ function mFromContainer(c) {
   const acting = ui.acting.get(c.Id);
   const deleting = mach.deleting.has(c.Id);
   const restoringEntry = mach.restoring.get(name);
-  const restoringBusy = restoringEntry ? `Restoring ${restoringEntry.snap}…` : "";
+  const restoringBusy = restoringEntry ? (restoringEntry.label || `Restoring ${restoringEntry.snap}…`) : "";
   const busy = pending?.busy
     || restoringBusy
     || (deleting
@@ -1247,12 +1247,60 @@ function mWireLimits(root, changed) {
   };
 }
 
+function mValidateMounts(mounts, opts) {
+  const seen = new Set();
+  const reserved = new Set(["/", "/proc", "/sys", "/dev", "/run", "/var/run", "/etc"]);
+  const occupied = new Set();
+  const home = opts?.home || (WIN ? "local" : "host");
+  const drive = opts?.drive || "";
+  const systemd = !!opts?.systemd;
+  const sshKeys = !!opts?.sshKeys;
+  const guestHome = home === "host" && !WIN ? mach.info.hostHome : mach.info.ownHome;
+  const homeNorm = guestHome ? guestHome.replace(/\/+$/, "") : "";
+  const sshDir = homeNorm ? `${homeNorm}/.ssh` : "";
+  if (guestHome) occupied.add(guestHome);
+  if ((home === "host" || home === "local") && !WIN && mach.info.hostDir) {
+    occupied.add(mach.info.user === "root" ? mach.info.hostDir : mach.info.hostHome);
+  }
+  if (drive) occupied.add(mExtraTarget(drive));
+  for (const m of mounts || []) {
+    const src = String(m.source || "").trim();
+    const srcTrim = src.replace(/\/+$/, "");
+    const isBadHostRoot = !src
+      || !srcTrim
+      || srcTrim === "/."
+      || /^(?:\\\\\?\\)?[A-Za-z]:(?:[\\/]*|[\\/]users[\\/]*)$/i.test(src)
+      || ((WIN || mach.info.wsl) && /^\/mnt(?:\/[A-Za-z](?:\/users)?)?$/i.test(srcTrim));
+    if (isBadHostRoot) return "Cannot mount host or drive root";
+    const t = String(m.target || "").trim();
+    if (!t.startsWith("/") || t.includes(":") || t.split("/").includes("..")) return "Mount path inside the machine must be absolute and cannot use '..' or ':'";
+    const norm = "/" + t.split("/").filter((s) => s && s !== ".").join("/");
+    if (
+      reserved.has(norm)
+      || norm.startsWith("/proc/")
+      || norm.startsWith("/sys/")
+      || norm.startsWith("/dev/")
+      || norm.startsWith("/run/")
+      || norm.startsWith("/var/run/")
+    ) return `${norm} is reserved by the machine`;
+    if (systemd && norm === "/tmp") return "/tmp conflicts with systemd tmpfs";
+    if (sshKeys && sshDir && (norm === sshDir || norm.startsWith(`${sshDir}/`) || homeNorm.startsWith(`${norm}/`))) {
+      return `Cannot mount onto ${norm} when ssh_authorized_keys is configured`;
+    }
+    if (occupied.has(norm)) return `${norm} collides with an existing machine folder`;
+    if (seen.has(norm)) return `Duplicate mount target ${norm}`;
+    seen.add(norm);
+  }
+  return "";
+}
+
 function mSettingsTab(m) {
   if (!m.id) return `<p class="muted">Settings are available once the machine is created.</p>`;
   if (m.busy || mach.restoring.has(m.name)) return `<p class="muted">Wait for the current operation to finish before changing settings.</p>`;
   if (!m.info) return `<p class="muted">Loading settings…</p>`;
   const row = (l, c, n = "") => `<div class="mset"><label>${l}</label><div>${c}${n ? `<small>${n}</small>` : ""}</div></div>`;
   const autoports = mach.ports.get(m.id)?.auto ?? m.autoports;
+  const isAlpine = m.distro === "alpine";
   const storageRow = m.storagemb
     ? row("Storage", mLimBox("disk", m.storagemb, m.storagemb), "Can only be increased. Applies immediately, without restarting.")
     : row("Storage", "Shared disk", "Uses all available Kiri disk space. Set when the machine was made.");
@@ -1265,13 +1313,24 @@ function mSettingsTab(m) {
     ${row("Ports", `<label class="toggle"><input type="checkbox" id="ms-ports"${autoports === false ? "" : " checked"}> Open its servers on localhost</label>`, "Loopback only. Never exposed on your network.")}
     ${row("SSH & VS Code", `<label class="toggle"><input type="checkbox" id="ms-ssh"${mach.ssh.enabled ? " checked" : ""}> Allow <span class="mono">ssh ${esc(m.name)}.kiri-machine</span> and Open in VS Code</label>`, "Uses Kiri's own key through a ProxyCommand, opening no SSH port.")}
     ${row("Home folder", `<span class="mono">${esc(mHomeOf(m))}</span>`, m.home === "host" && !WIN ? `<span class="mred">Shared with this ${mComputer()}. Deleting files here deletes them on your ${mComputer()}.</span> Set when the machine was made.` : "Set when the machine was made.")}
-    <div class="mset"><span></span><div class="mset-save"><button class="btn primary" id="ms-save" disabled>Save</button><small>Applies immediately, without restarting the machine.</small></div></div>
+    ${row("Extra mounts", `<button type="button" class="btn" id="ms-addmount">Add folder…</button><div class="nm-mounts" id="ms-mounts" hidden></div>`, `<span id="ms-merr" class="mred"></span>`)}
+    ${row("SSH agent", `<label class="toggle"><input type="checkbox" id="ms-sshagent"${m.sshAgent ? " checked" : ""}> Share host SSH keys with git and ssh inside the machine</label>`)}
+    ${row("Docker access", `<label class="toggle"><input type="checkbox" id="ms-docker"${m.docker ? " checked" : ""}> Mount <span class="mono">/var/run/docker.sock</span> inside the machine</label>`, "Grants control of host containers.")}
+    ${row("Background services", `<label class="toggle"><input type="checkbox" id="ms-sys"${m.systemd && !isAlpine ? " checked" : ""}${isAlpine ? " disabled" : ""}> Run systemd inside the machine</label>`, isAlpine ? "Alpine doesn't use systemd." : "Uses elevated privileges.")}
+    <div class="mset"><span></span><div class="mset-save"><button class="btn primary" id="ms-save" disabled>Save</button><small id="ms-note">Applies immediately, without restarting the machine.</small></div></div>
   </form>`;
 }
 
 function mSettingsReady(m) {
   const f = $("mset");
   if (!f) return;
+  const cloneMounts = (arr) => (Array.isArray(arr) ? arr : []).map((x) => ({
+    source: String(x.source || ""),
+    target: String(x.target || ""),
+    ro: !!x.ro,
+  }));
+  const origMounts = cloneMounts(m.mounts);
+  const mounts = cloneMounts(m.mounts);
   const orig = {
     name: m.name,
     cpus: m.cpus || "",
@@ -1279,8 +1338,29 @@ function mSettingsReady(m) {
     storagemb: m.storagemb || "",
     auto: m.auto !== false,
     autoports: (mach.ports.get(m.id)?.auto ?? m.autoports) !== false,
+    systemd: !!m.systemd,
+    docker: !!m.docker,
+    sshAgent: !!m.sshAgent,
+    mountsJson: JSON.stringify(origMounts),
   };
   let lim;
+  const drawMounts = () => {
+    const box = $("ms-mounts");
+    if (!box) return;
+    box.hidden = !mounts.length;
+    const keyStr = JSON.stringify(mounts.map((x) => x.source));
+    if (box.dataset.mkey !== keyStr) {
+      box.dataset.mkey = keyStr;
+      box.innerHTML = mounts
+        .map((x, idx) => `<div class="nm-mrow" data-msidx="${idx}"><span class="nm-path" title="${esc(x.source)}"><bdi>${esc(x.source)}</bdi></span><span class="muted">→</span><input class="field nm-mtgt" data-msmtgt="${idx}" aria-label="Mount path inside machine" value="${esc(x.target)}" autocomplete="off" spellcheck="false"><label class="nm-mro"><input type="checkbox" data-msmro="${idx}"${x.ro ? " checked" : ""}> RO</label><button type="button" class="btn" data-msmrm="${idx}" aria-label="Remove mount">×</button></div>`)
+        .join("");
+    }
+  };
+  const structuralDirty = () =>
+    $("ms-sys").checked !== orig.systemd
+    || $("ms-docker").checked !== orig.docker
+    || $("ms-sshagent").checked !== orig.sshAgent
+    || JSON.stringify(mounts) !== orig.mountsJson;
   const dirty = () => {
     if (!lim) return false;
     return $("ms-name").value.trim() !== orig.name
@@ -1288,17 +1368,61 @@ function mSettingsReady(m) {
       || (lim.get("mem") || "") !== orig.memmb
       || (orig.storagemb ? (lim.get("disk") || "") !== orig.storagemb : false)
       || $("ms-auto").checked !== orig.auto
-      || $("ms-ports").checked !== orig.autoports;
+      || $("ms-ports").checked !== orig.autoports
+      || structuralDirty();
   };
   const ok = () => {
     if (!lim) return;
+    drawMounts();
     const n = $("ms-name").value.trim();
     const e = mBadName(n, m.name);
     $("ms-err").textContent = e;
-    $("ms-save").disabled = !!m.busy || mach.restoring.has(m.name) || !!e || lim.bad() || !dirty();
+    const mErr = mValidateMounts(mounts, {
+      home: m.home === "host" || m.home === "local" ? m.home : "folder",
+      drive: m.drive || "",
+      systemd: $("ms-sys").checked,
+    });
+    $("ms-merr").textContent = mErr;
+    const noteEl = $("ms-note");
+    if (noteEl) {
+      noteEl.textContent = structuralDirty()
+        ? "Restarts this machine in place while keeping all installed packages and files."
+        : "Applies immediately, without restarting the machine.";
+    }
+    $("ms-save").disabled = !!m.busy || mach.restoring.has(m.name) || !!e || !!mErr || lim.bad() || !dirty();
   };
   lim = mWireLimits(f, ok);
-  f.addEventListener("input", ok);
+  drawMounts();
+  f.addEventListener("click", (ev) => {
+    if (ev.target.closest("#ms-addmount")) {
+      mPick("dir", (d) => {
+        if (!d) return;
+        const base = mExtraTarget(d);
+        const extraTgt = m.drive ? mExtraTarget(m.drive) : "";
+        let target = base, n = 2;
+        while (target === extraTgt || mounts.some((x) => x.target === target)) target = `${base}-${n++}`;
+        mounts.push({ source: d, target, ro: false });
+        ok();
+      });
+      return;
+    }
+    const rm = ev.target.closest("[data-msmrm]");
+    if (rm) {
+      const idx = Number(rm.dataset.msmrm);
+      if (idx >= 0 && idx < mounts.length) {
+        mounts.splice(idx, 1);
+        ok();
+      }
+    }
+  });
+  f.addEventListener("input", (ev) => {
+    const inp = ev.target.closest("[data-msmtgt]");
+    if (inp) {
+      const idx = Number(inp.dataset.msmtgt);
+      if (mounts[idx]) mounts[idx].target = inp.value.trim();
+    }
+    ok();
+  });
   f.addEventListener("change", (ev) => {
     if (ev.target?.id === "ms-ssh") {
       if (ev.target.checked) {
@@ -1309,13 +1433,23 @@ function mSettingsReady(m) {
       }
       return;
     }
+    const ro = ev.target.closest("[data-msmro]");
+    if (ro) {
+      const idx = Number(ro.dataset.msmro);
+      if (mounts[idx]) mounts[idx].ro = ro.checked;
+    }
     ok();
   });
   f.addEventListener("submit", (e) => {
     e.preventDefault();
     if (m.busy || mach.restoring.has(m.name)) return;
     const n = $("ms-name").value.trim();
-    if (mBadName(n, m.name) || lim.bad() || !dirty()) return;
+    const mErr = mValidateMounts(mounts, {
+      home: m.home === "host" || m.home === "local" ? m.home : "folder",
+      drive: m.drive || "",
+      systemd: $("ms-sys").checked,
+    });
+    if (mBadName(n, m.name) || mErr || lim.bad() || !dirty()) return;
     $("ms-save").disabled = true;
     const payload = { id: m.id, oldName: m.name, name: n };
     const nextCpu = lim.get("cpu") || "";
@@ -1323,11 +1457,25 @@ function mSettingsReady(m) {
     const nextDisk = orig.storagemb ? (lim.get("disk") || "") : "";
     const nextAuto = $("ms-auto").checked;
     const nextPorts = $("ms-ports").checked;
+    const isStructural = structuralDirty();
     if (nextCpu !== orig.cpus) payload.cpus = nextCpu || null;
     if (nextMem !== orig.memmb) payload.memmb = nextMem || null;
     if (orig.storagemb && nextDisk !== orig.storagemb) payload.storagemb = nextDisk;
     if (nextAuto !== orig.auto) payload.auto = nextAuto;
     if (nextPorts !== orig.autoports) payload.autoports = nextPorts;
+    if (isStructural) {
+      payload.mounts = mounts.map((x) => ({ source: x.source, target: x.target, ro: !!x.ro }));
+      payload.systemd = $("ms-sys").checked;
+      payload.docker = $("ms-docker").checked;
+      payload.sshAgent = $("ms-sshagent").checked;
+      mach.restoring.set(m.name, {
+        oldId: m.id,
+        snap: "",
+        label: "Applying settings…",
+        placeholder: { ...m, busy: "Applying settings…", fail: null },
+      });
+      render();
+    }
     mach._lastAutoports = nextPorts !== orig.autoports ? nextPorts : undefined;
     send("machineupdate", { value: payload });
   });
@@ -1446,7 +1594,14 @@ function mRetry(m) {
     p.busy = "Setting up…";
     mach.pending.set(m.name, p);
     mRedraw();
-    send("machinesetup", { value: { name: m.name, recipe: req.recipe || "", setupScript: req.setupScript || "" } });
+    send("machinesetup", {
+      value: {
+        name: m.name,
+        recipe: req.recipe || "",
+        setupScript: req.setupScript || "",
+        provision: req.provision || null,
+      },
+    });
   } else if (req && !m.id) {
     mach.pending.delete(m.name);
     mStartCreate(req);
@@ -1508,6 +1663,10 @@ function mPick(kind, fn, defaultName = "") {
     send("machinepicksave", { value: { defaultName: defaultName || "machine.tar.gz" } });
     return;
   }
+  if (kind === "config") {
+    send("machinepickconfig");
+    return;
+  }
   send(kind === "dir" ? "machinepickfolder" : kind === "script" ? "machinepickscript" : "machinepickfile");
 }
 
@@ -1556,6 +1715,15 @@ function newMachine(first) {
     intel: false,
     recipe: "",
     setupScript: "",
+    configPath: "",
+    configFile: "",
+    configMounts: [],
+    configOrig: null,
+    configImportSeq: 0,
+    storagePinned: false,
+    provision: null,
+    autoStart: true,
+    autoports: true,
     cpu: have.cpu,
     mem: have.mem,
     mu: have.mem < 1024 ? "MB" : "GB",
@@ -1587,12 +1755,13 @@ function newMachine(first) {
     + row("disk", "Storage", step("disk", "Storage"), false, "status")
     + row("rec", "Start with", `<span class="nm-ri" id="n-ri"></span><select id="n-rec" aria-label="Start with">${M_RECIPES.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}</select>`)
     + row("script", "Script", `<span class="nm-path" id="p-script"><bdi></bdi></span><button type="button" class="btn" id="n-chrec">Change</button>`, true)
+    + row("cfg", "Config file", `<span class="nm-path" id="p-cfg"><bdi></bdi></span><button type="button" class="btn" id="n-clrcfg">Clear</button>`, true)
     + row("sshagent", "SSH agent", sw("n-sshagent", "SSH agent forwarding"))
     + row("docker", "Docker access", sw("n-docker", "Docker access"))
     + row("sys", "Background services", sw("n-sys", "Background services"))
     + (mIsIntelHost() ? "" : row("intel", "Intel machine", sw("n-intel", "Intel machine")));
   const stage = `<div class="nm-stage">
-    <div class="nm-stage-h"><h3>New machine</h3></div>
+    <div class="nm-stage-h"><h3>New machine</h3><button type="button" class="btn" id="n-importcfg">Import config…</button></div>
     <div class="nm-showcase">
       <div class="nm-emblem" id="nm-h-logo"></div>
       <div class="nm-hero-id">
@@ -1713,49 +1882,18 @@ function newMachine(first) {
     );
     path("dir", f.home === "folder" ? f.folder : "");
     note("dir", f.fat ? `Can't keep Linux permissions.<br>${link("n-extra", "Use as an extra folder")}` : "", "warn");
-    path("extra", f.home !== "folder" ? f.drive : "");
-    const badMounts = (() => {
-      const seen = new Set();
-      const reserved = new Set(["/", "/proc", "/sys", "/dev", "/run", "/var/run", "/etc"]);
-      const occupied = new Set();
-      const guestHome = f.home === "host" && !WIN ? mach.info.hostHome : mach.info.ownHome;
-      if (guestHome) occupied.add(guestHome);
-      if ((f.home === "host" || f.home === "local") && !WIN && mach.info.hostDir) {
-        occupied.add(mach.info.user === "root" ? mach.info.hostDir : mach.info.hostHome);
-      }
-      if (f.home !== "folder" && f.drive) occupied.add(mExtraTarget(f.drive));
-      for (const m of f.mounts) {
-        const src = String(m.source || "").trim();
-        const srcTrim = src.replace(/\/+$/, "");
-        const isBadHostRoot = !src
-          || !srcTrim
-          || srcTrim === "/."
-          || /^(?:\\\\\?\\)?[A-Za-z]:(?:[\\/]*|[\\/]users[\\/]*)$/i.test(src)
-          || ((WIN || mach.info.wsl) && /^\/mnt(?:\/[A-Za-z](?:\/users)?)?$/i.test(srcTrim));
-        if (isBadHostRoot) return "Cannot mount host or drive root";
-        const t = String(m.target || "").trim();
-        if (!t.startsWith("/") || t.includes(":") || t.split("/").includes("..")) return "Mount path inside the machine must be absolute and cannot use '..' or ':'";
-        const norm = "/" + t.split("/").filter((s) => s && s !== ".").join("/");
-        if (
-          reserved.has(norm)
-          || norm.startsWith("/proc/")
-          || norm.startsWith("/sys/")
-          || norm.startsWith("/dev/")
-          || norm.startsWith("/run/")
-          || norm.startsWith("/var/run/")
-        ) return `${norm} is reserved by the machine`;
-        if (f.systemd && norm === "/tmp") return "/tmp conflicts with systemd tmpfs";
-        if (occupied.has(norm)) return `${norm} collides with an existing machine folder`;
-        if (seen.has(norm)) return `Duplicate mount target ${norm}`;
-        seen.add(norm);
-      }
-      return "";
-    })();
+    path("extra", f.drive);
+    const badMounts = mValidateMounts(f.mounts, {
+      home: f.home,
+      drive: f.drive,
+      systemd: f.systemd,
+      sshKeys: Boolean(f.provision?.ssh_authorized_keys?.length),
+    });
     note("mounts", badMounts ? esc(badMounts) : f.mounts.length ? `${f.mounts.length} ${f.mounts.length === 1 ? "folder" : "folders"} mounted into the machine` : "Mount extra host folders at custom paths", badMounts ? "bad" : "");
     const mBox = q("#n-mounts");
     if (mBox) {
       mBox.hidden = !f.mounts.length;
-      const keyStr = JSON.stringify(f.mounts.map((m) => m.source));
+      const keyStr = `${f.configImportSeq}:${JSON.stringify(f.mounts.map((m) => m.source))}`;
       if (mBox.dataset.mkey !== keyStr) {
         mBox.dataset.mkey = keyStr;
         mBox.innerHTML = f.mounts
@@ -1772,12 +1910,31 @@ function newMachine(first) {
       b.querySelector('[data-by="1"]').disabled = f[k] >= have[k];
       const all = k === "cpu" ? have.cpu : mMemSay(have[k]);
       const okNote = k === "disk"
-        ? (f[k] >= have[k] ? `Shared, up to ${all}` : `Of ${all} (grows as used)`)
+        ? (f[k] >= have[k] && !f.storagePinned ? `Shared, up to ${all}` : `Of ${all} (grows as used)`)
         : (f[k] >= have[k] ? `All ${all}` : `Of ${all}`);
       note(k, badLim[k] || okNote, badLim[k] ? "bad" : "");
     }
     q("#n-rec").value = f.recipe; q("#n-ri").innerHTML = mRecIcon(f.recipe);
     path("script", f.recipe === "file" ? f.setupScript : "");
+    path("cfg", f.configFile || "");
+    const badSshKeys = Boolean(f.provision?.ssh_authorized_keys?.length && f.home !== "local");
+    if (f.configFile) {
+      if (badSshKeys) {
+        note("cfg", "SSH authorized keys require its own home folder (home: local)", "bad");
+      } else {
+        const p = f.provision || {};
+        const parts = [];
+        if (p.packages?.length) parts.push(`${p.packages.length} pkg`);
+        if (p.write_files?.length) parts.push(`${p.write_files.length} file`);
+        if (p.ssh_authorized_keys?.length) parts.push(`${p.ssh_authorized_keys.length} key`);
+        if (p.runcmd?.length) parts.push(`${p.runcmd.length} cmd`);
+        if (!f.autoStart) parts.push("auto-start off");
+        if (!f.autoports) parts.push("auto-ports off");
+        note("cfg", parts.length ? `Config: ${parts.join(", ")}` : "Loaded machine settings from YAML");
+      }
+    } else {
+      note("cfg", "");
+    }
     q("#n-sshagent").checked = f.sshAgent;
     note("sshagent", "Share your host SSH keys with git and ssh inside the machine");
     q("#n-docker").checked = f.docker;
@@ -1790,15 +1947,36 @@ function newMachine(first) {
       it.disabled = only; it.checked = only || f.intel;
       note("intel", only ? `${mNameOf(f.distro)} is Intel only. Slower on this ${comp}` : `Slower on this ${comp}`);
     }
-    const h = f.home === own ? "" : ` --home ${f.home === "folder" ? mShQuote(f.folder) : f.home}`;
     const setupFlag = f.recipe === "file"
       ? (f.setupScript ? ` --setup ${mShQuote(f.setupScript)}` : " --setup setup.sh")
       : f.recipe ? ` --setup ${f.recipe}` : "";
-    const mountFlags = f.mounts.map((m) => ` --mount ${mShQuote(`${m.source}:${m.target}${m.ro ? ":ro" : ""}`)}`).join("");
-    const c = `kiri machine create ${f.name || "NAME"} ${cu ? `--image ${mShQuote(f.image || "IMAGE")}` : `--distro ${f.distro}${f.ver === M_DEFAULT_TAG[f.distro] ? "" : ":" + f.ver}`}${h}${f.drive ? ` --folder ${mShQuote(f.drive)}` : ""}${mountFlags}${f.docker ? " --docker" : ""}${f.sshAgent ? " --ssh-agent" : ""}${f.systemd ? " --systemd" : ""}${only || f.intel ? " --arch amd64" : ""}${f.cpu < have.cpu ? ` --cpus ${+f.cpu.toFixed(2)}` : ""}${f.mem < have.mem ? ` --memory ${mMemFlag(f.mem)}` : ""}${f.disk < have.disk ? ` --storage ${mMemFlag(f.disk)}` : ""}${setupFlag}`;
+    const sameMount = (a, b) => a.source === b.source && a.target === b.target && !!a.ro === !!b.ro;
+    const orig = f.configOrig;
+    const cfgStillValid = Boolean(
+      f.configPath
+      && orig
+      && !(orig.docker && !f.docker)
+      && !(orig.sshAgent && !f.sshAgent)
+      && !(orig.systemd && !f.systemd)
+      && !(orig.intel && !(only || f.intel))
+      && !(orig.drive && f.drive !== orig.drive)
+      && !(orig.cpus != null && orig.cpus < have.cpu && f.cpu >= have.cpu)
+      && !(orig.mem != null && orig.mem < have.mem && f.mem >= have.mem)
+      && !(orig.disk != null && f.disk >= have.disk && !f.storagePinned)
+      && f.configMounts.every((cm) => f.mounts.some((m) => m.target === cm.target))
+    );
+    const homeNeedsFlag = f.home !== own || (cfgStillValid && Boolean(orig.home) && orig.home !== own);
+    const h = homeNeedsFlag ? ` --home ${f.home === "folder" ? mShQuote(f.folder) : f.home}` : "";
+    const cliMounts = cfgStillValid
+      ? f.mounts.filter((m) => !f.configMounts.some((cm) => sameMount(m, cm)))
+      : f.mounts;
+    const mountFlags = cliMounts.map((m) => ` --mount ${mShQuote(`${m.source}:${m.target}${m.ro ? ":ro" : ""}`)}`).join("");
+    const cfgFlag = cfgStillValid ? ` --config ${mShQuote(f.configPath)}` : "";
+    const wantStorage = f.disk < have.disk || f.storagePinned;
+    const c = `kiri machine create ${f.name || "NAME"} ${cu ? `--image ${mShQuote(f.image || "IMAGE")}` : `--distro ${f.distro}${f.ver === M_DEFAULT_TAG[f.distro] ? "" : ":" + f.ver}`}${cfgFlag}${h}${f.drive ? ` --folder ${mShQuote(f.drive)}` : ""}${mountFlags}${f.docker ? " --docker" : ""}${f.sshAgent ? " --ssh-agent" : ""}${f.systemd ? " --systemd" : ""}${only || f.intel ? " --arch amd64" : ""}${f.cpu < have.cpu ? ` --cpus ${+f.cpu.toFixed(2)}` : ""}${f.mem < have.mem ? ` --memory ${mMemFlag(f.mem)}` : ""}${wantStorage ? ` --storage ${mMemFlag(f.disk)}` : ""}${setupFlag}`;
     q("#n-cmd code").textContent = c; q("#n-cmd span").innerHTML = copyBtn(c, "command");
     q("#n-size").textContent = cu ? "" : ui.images.some((x) => (x.RepoTags || []).includes(img())) ? "Already downloaded" : `${mMbSay(v.mb)} to download`;
-    const hasErr = !!bad || !!badLim.cpu || !!badLim.mem || !!badLim.disk || !!badMounts;
+    const hasErr = !!bad || !!badLim.cpu || !!badLim.mem || !!badLim.disk || !!badMounts || badSshKeys;
     const hasWarn = f.home === "folder" && (!f.folder || f.fat);
     const blocked = hasErr || (cu && !f.image) || hasWarn || (f.recipe === "file" && !f.setupScript);
     q("#n-go").disabled = blocked;
@@ -1810,6 +1988,7 @@ function newMachine(first) {
     if (k === "disk") {
       f.disk = mDiskStep(f.disk, d, M_LOW.disk, have.disk);
       f.du = f.disk < 1024 ? "MB" : "GB";
+      if (f.disk >= have.disk) f.storagePinned = false;
     } else {
       const st = k === "cpu" ? 0.5 : (f.mem + d < 1024 ? 128 : 512), n = f[k] / st;
       f[k] = Math.min(have[k], Math.max(M_LOW[k], (d > 0 ? Math.floor(n + 1e-6) + 1 : Math.ceil(n - 1e-6) - 1) * st));
@@ -1821,7 +2000,7 @@ function newMachine(first) {
   const pickDir = () => {
     const was = f.home;
     mPick("dir", (d, fat) => {
-      if (d) Object.assign(f, { home: "folder", folder: d, fat: !!fat, drive: "" });
+      if (d) Object.assign(f, { home: "folder", folder: d, fat: !!fat });
       else if (!f.folder) f.home = was;
       draw();
     });
@@ -1844,13 +2023,111 @@ function newMachine(first) {
     if (at("#n-cmdb")) { const x = q("#n-cmd"); x.hidden = !x.hidden; q("#n-cmdb").setAttribute("aria-expanded", !x.hidden); return; }
     if (at("#n-ch")) return pickDir();
     if (at("#n-chrec")) return pickRec();
+    if (at("#n-clrcfg")) { f.configPath = ""; f.configFile = ""; f.configMounts = []; f.configOrig = null; f.storagePinned = false; f.provision = null; f.autoStart = true; f.autoports = true; return draw(); }
+    if (at("#n-importcfg")) {
+      return mPick("config", (ev) => {
+        if (!ev || ev.cancelled) return;
+        if (ev.error) { toast("error", ev.error); return; }
+        const cfg = ev.config || {};
+        // Reset all config-populated fields before applying the new YAML so
+        // values from a previous import never leak into the new one.
+        setOs("ubuntu");
+        f.image = q("#n-img").value = "";
+        f.home = own;
+        f.folder = "";
+        f.fat = false;
+        f.drive = "";
+        f.mounts = [];
+        f.configMounts = [];
+        f.cpu = have.cpu;
+        f.mem = have.mem;
+        f.mu = have.mem < 1024 ? "MB" : "GB";
+        f.disk = have.disk;
+        f.du = have.disk < 1024 ? "MB" : "GB";
+        f.storagePinned = false;
+        f.systemd = false;
+        f.docker = false;
+        f.sshAgent = false;
+        f.intel = false;
+        f.autoStart = true;
+        f.autoports = true;
+        f.provision = null;
+
+        f.configPath = ev.path || "";
+        f.configFile = ev.fileName || "machine.yaml";
+        f.autoStart = cfg.auto_start != null ? !!cfg.auto_start : true;
+        f.autoports = cfg.autoports != null ? !!cfg.autoports : true;
+        if (cfg.distro) {
+          const rawDistro = String(cfg.distro);
+          const colon = rawDistro.indexOf(":");
+          const base = colon >= 0 ? rawDistro.slice(0, colon) : rawDistro;
+          const tag = colon >= 0 ? rawDistro.slice(colon + 1) : "";
+          if (M_KINDS.includes(base) && base !== "custom") {
+            if (!tag) {
+              setOs(base);
+            } else {
+              const matched = M_VERS[base]?.find((x) => x[0] === tag || x[1] === tag || x[1].split(" ")[0] === tag);
+              if (matched) {
+                setOs(base);
+                f.ver = matched[0];
+              } else {
+                setOs("custom");
+                f.image = q("#n-img").value = rawDistro;
+              }
+            }
+          } else {
+            setOs("custom");
+            f.image = q("#n-img").value = rawDistro;
+          }
+        } else if (cfg.image) {
+          setOs("custom");
+          f.image = q("#n-img").value = String(cfg.image);
+        }
+        if (cfg.home === "host" && !WIN) { f.home = "host"; f.folder = ""; f.fat = false; }
+        else if (cfg.home === "local") { f.home = "local"; f.folder = ""; f.fat = false; }
+        else if (cfg.home && cfg.home !== "host") { f.home = "folder"; f.folder = String(cfg.home); f.fat = false; }
+        if (cfg.folder) f.drive = String(cfg.folder);
+        if (Array.isArray(cfg.mounts)) {
+          f.mounts = cfg.mounts.map((m) => ({ source: String(m.source || ""), target: String(m.target || ""), ro: !!m.ro }));
+          f.configMounts = f.mounts.map((m) => ({ ...m }));
+        }
+        if (cfg.cpus != null) f.cpu = Math.min(have.cpu, Math.max(M_LOW.cpu, Number(cfg.cpus)));
+        if (cfg.memory_mb != null) { f.mem = Math.min(have.mem, Math.max(M_LOW.mem, Number(cfg.memory_mb))); f.mu = f.mem < 1024 ? "MB" : "GB"; }
+        if (cfg.storage_mb != null) {
+          f.disk = Math.min(have.disk, Math.max(M_LOW.disk, Number(cfg.storage_mb)));
+          f.du = f.disk < 1024 ? "MB" : "GB";
+          f.storagePinned = true;
+        }
+        if (cfg.systemd != null) f.systemd = !!cfg.systemd;
+        if (cfg.docker != null) f.docker = !!cfg.docker;
+        if (cfg.ssh_agent != null) f.sshAgent = !!cfg.ssh_agent;
+        if (cfg.arch) {
+          const normArch = String(cfg.arch).trim().replace(/^linux\//, "");
+          if (normArch === "amd64" || normArch === "x86_64") f.intel = true;
+        }
+        f.provision = cfg.provision || null;
+        f.configOrig = {
+          home: cfg.home ? (cfg.home === "host" ? "host" : cfg.home === "local" ? "local" : "folder") : "",
+          drive: f.drive,
+          docker: f.docker,
+          sshAgent: f.sshAgent,
+          systemd: f.systemd,
+          intel: f.intel,
+          cpus: cfg.cpus != null ? f.cpu : null,
+          mem: cfg.memory_mb != null ? f.mem : null,
+          disk: cfg.storage_mb != null ? f.disk : null,
+        };
+        f.configImportSeq += 1;
+        draw();
+      });
+    }
     if (at("#n-extra")) { Object.assign(f, { home: "local", drive: f.folder, folder: "", fat: false }); return draw(); }
     if (at("#n-noextra")) { f.drive = ""; return draw(); }
     if (at("#n-addmount")) {
       return mPick("dir", (d) => {
         if (d) {
           const base = mExtraTarget(d);
-          const extraTgt = f.home !== "folder" && f.drive ? mExtraTarget(f.drive) : "";
+          const extraTgt = f.drive ? mExtraTarget(f.drive) : "";
           let target = base, n = 2;
           while (target === extraTgt || f.mounts.some((x) => x.target === target)) target = `${base}-${n++}`;
           f.mounts.push({ source: d, target, ro: false });
@@ -1919,7 +2196,10 @@ function newMachine(first) {
       const { n, u } = parse(), bad = why(n);
       clearTimeout(wait[k]); delete badLim[k];
       if (u) f[uk] = u;
-      if (!bad) f[k] = n;
+      if (!bad) {
+        f[k] = n;
+        if (k === "disk") f.storagePinned = false;
+      }
       draw();
       if (bad) { q("#n-go").disabled = true; wait[k] = setTimeout(() => { badLim[k] = bad; draw(); }, 900); }
     });
@@ -1930,6 +2210,7 @@ function newMachine(first) {
       if (why(n)) {
         if (!isNaN(n)) f[k] = Math.min(have[k], Math.max(M_LOW[k], n));
         if (k === "mem" || k === "disk") f[uk] = f[k] < 1024 ? "MB" : "GB";
+        if (k === "disk" && !isNaN(n) && f.disk >= have.disk) f.storagePinned = false;
       } else if (u) {
         f[uk] = u;
       }
@@ -1977,11 +2258,13 @@ function newMachine(first) {
       intel,
       cpus: f.cpu < have.cpu ? f.cpu : null,
       memmb: f.mem < have.mem ? f.mem : null,
-      storagemb: f.disk < have.disk ? Math.round(f.disk) : null,
+      storagemb: (f.disk < have.disk || f.storagePinned) ? Math.round(f.disk) : null,
       recipe: f.recipe,
       setupScript: f.setupScript,
+      provision: f.provision,
       image: img(),
-      auto: true,
+      auto: f.autoStart,
+      autoports: f.autoports,
     };
     close();
     mStartCreate(req);
@@ -2042,14 +2325,60 @@ function machinesOn(e) {
       break;
     case "machineupdated":
       if (e.error) {
+        if (e.oldName) {
+          if (e.newId) {
+            const curR = mach.restoring.get(e.oldName);
+            const targetName = e.name || e.oldName;
+            if (ui.containers.some((c) => c.Id === e.newId)) {
+              mach.restoring.delete(e.oldName);
+            } else if (curR) {
+              curR.newId = e.newId;
+              if (targetName !== e.oldName) {
+                mach.restoring.set(targetName, curR);
+                mach.restoring.delete(e.oldName);
+              }
+            }
+            if (mach.open === e.oldName) {
+              mach.open = targetName;
+              mach.openId = e.newId;
+              if (ui.detail && ui.detail.id !== e.newId) closeDetail();
+            }
+          } else {
+            mach.restoring.delete(e.oldName);
+          }
+        }
         toast("error", e.error);
         const btnEl = $("ms-save");
         if (btnEl) btnEl.disabled = false;
+        if (ui.view === "machines") render();
       } else {
-        if (mach.open === e.oldName && e.name) mach.open = e.name;
-        if (e.oldName && e.name && e.oldName !== e.name && mach.snapshots.has(e.oldName)) {
-          mach.snapshots.set(e.name, mach.snapshots.get(e.oldName));
+        const nextName = e.name || e.oldName;
+        if (e.oldName && nextName && e.oldName !== nextName && mach.snapshots.has(e.oldName)) {
+          mach.snapshots.set(nextName, mach.snapshots.get(e.oldName));
           mach.snapshots.delete(e.oldName);
+        }
+        if (e.oldName) {
+          const curR = mach.restoring.get(e.oldName);
+          if (e.newId) {
+            if (ui.containers.some((c) => c.Id === e.newId)) {
+              mach.restoring.delete(e.oldName);
+            } else if (curR) {
+              curR.newId = e.newId;
+              if (nextName !== e.oldName) {
+                mach.restoring.set(nextName, curR);
+                mach.restoring.delete(e.oldName);
+              }
+            }
+          } else {
+            mach.restoring.delete(e.oldName);
+          }
+        }
+        if (mach.open === e.oldName && nextName) {
+          mach.open = nextName;
+          if (e.newId) {
+            mach.openId = e.newId;
+            if (ui.detail && ui.detail.id !== e.newId) closeDetail();
+          }
         }
         if (ui.detail?.id) {
           if (mach._lastAutoports !== undefined) {
@@ -2064,9 +2393,17 @@ function machinesOn(e) {
         }
         mach._lastAutoports = undefined;
         toast("ok", "Saved");
-        if (ui.view === "machines") mRedraw();
+        if (ui.view === "machines") render();
       }
       break;
+    case "machineconfigloaded": {
+      const cb = mach.pickCb;
+      if (cb && cb.kind === "config") {
+        mach.pickCb = null;
+        cb.fn(e);
+      }
+      break;
+    }
     case "machinepicked": {
       const cb = mach.pickCb;
       if (cb && cb.kind === e.kind) {

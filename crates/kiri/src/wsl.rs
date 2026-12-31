@@ -882,7 +882,7 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
             "usage: kiri k8s start [--use] | stop | status [--json] | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
         ),
         "machine" => Some(
-            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start NAME | stop NAME | restart NAME | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--rename NEW] | clone SRC DST [--home host|local|DIR] [--cpus N] [--memory SIZE] [--storage SIZE] | snapshot <create NAME SNAP [--force]|list NAME [--json]|restore NAME SNAP|rm NAME SNAP> | export NAME OUT.tar[.gz] | import NAME IN.tar[.gz|.zst] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)] | ssh-config [--enable|--disable|--status] | delete NAME",
+            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--config|--cloud-init FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start NAME | stop NAME | restart NAME | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--mount HOST:GUEST[:ro|rw]]... [--unmount GUEST]... [--systemd on|off] [--docker on|off] [--ssh-agent on|off] [--rename NEW] | clone SRC DST [--home host|local|DIR] [--cpus N] [--memory SIZE] [--storage SIZE] | snapshot <create NAME SNAP [--force]|list NAME [--json]|restore NAME SNAP|rm NAME SNAP> | export NAME OUT.tar[.gz] | import NAME IN.tar[.gz|.zst] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)] | ssh-config [--enable|--disable|--status] | delete NAME",
         ),
         "diag" => Some(
             "usage: kiri diag logs [-f] [--ui|--engine|--cli] [--errors] [--op ID] [-n N]\n       kiri diag report [--out PATH] [--send]",
@@ -2033,16 +2033,16 @@ fn translate_mount_spec(val: &str, cwd: &str, engine_distro: Option<&str>) -> Op
     if host_part.is_empty() {
         return None;
     }
-    // Strip `\\?\` extended-length prefix before converting drive path to WSL.
-    let clean_host = host_part.strip_prefix(r"\\?\").unwrap_or(host_part);
-    let wsl_host = win_to_wsl_path(clean_host, cwd, engine_distro)?;
+    // `win_to_wsl_path` handles both `\\?\C:\...` drive paths and rejects
+    // `\\?\UNC\server\share\...` extended UNC paths without turning them relative.
+    let wsl_host = win_to_wsl_path(host_part, cwd, engine_distro)?;
     Some(format!("{wsl_host}{guest_part}{mode_suffix}"))
 }
 
-/// Rejects forbidden Windows drive/system roots in translated `kiri machine create|import --mount` args.
+/// Rejects forbidden Windows drive/system roots in translated `kiri machine create|import|update --mount` args.
 fn validate_translated_machine_mounts(args: &[String]) -> io::Result<()> {
     if args.first().map(String::as_str) != Some("machine")
-        || !matches!(args.get(1).map(String::as_str), Some("create" | "import"))
+        || !matches!(args.get(1).map(String::as_str), Some("create" | "import" | "update"))
     {
         return Ok(());
     }
@@ -2053,6 +2053,11 @@ fn validate_translated_machine_mounts(args: &[String]) -> io::Result<()> {
         };
         if let Some(split_at) = rest.rfind(":/") {
             let host = &rest[..split_at];
+            if host.starts_with(r"\\") || host.starts_with("//") {
+                return Err(io::Error::other(format!(
+                    "mount source {host:?} cannot be translated into WSL (use a local drive path such as C:\\...)"
+                )));
+            }
             if is_forbidden_windows_root(host) {
                 return Err(io::Error::other(format!("refusing to mount Windows drive or system root {host:?} into a machine")));
             }
@@ -2079,22 +2084,34 @@ fn validate_translated_machine_mounts(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// Rejects archive arguments in `kiri machine export` and `kiri machine import`
+/// Rejects archive and config path arguments in `kiri machine export|import|create`
 /// that `win_to_wsl_path` cannot translate into a WSL path (such as UNC shares
 /// `\\nas\share\...` or bare filenames invoked from a UNC working directory) so
-/// WSL never silently writes into an unintended directory.
+/// WSL never silently reads/writes an unintended directory.
 fn validate_machine_archive_paths(raw_args: &[String], cwd: &str, engine_distro: Option<&str>) -> io::Result<()> {
     if raw_args.first().map(String::as_str) != Some("machine") {
         return Ok(());
     }
     let verb = raw_args.get(1).map(String::as_str).unwrap_or("");
-    if !matches!(verb, "export" | "import") {
+    if !matches!(verb, "export" | "import" | "create") {
         return Ok(());
     }
     let takes_value = |flag: &str| {
         matches!(
             flag,
-            "--distro" | "--image" | "-i" | "--home" | "--folder" | "--mount" | "--cpus" | "--memory" | "--storage" | "--arch" | "--setup"
+            "--distro"
+                | "--image"
+                | "-i"
+                | "--home"
+                | "--folder"
+                | "--mount"
+                | "--cpus"
+                | "--memory"
+                | "--storage"
+                | "--arch"
+                | "--setup"
+                | "--config"
+                | "--cloud-init"
         )
     };
     let mut i = 2;
@@ -2103,6 +2120,29 @@ fn validate_machine_archive_paths(raw_args: &[String], cwd: &str, engine_distro:
         let a = raw_args[i].as_str();
         if a == "--" {
             break;
+        }
+        if verb == "create" {
+            if matches!(a, "--config" | "--cloud-init") {
+                if let Some(v) = raw_args.get(i + 1)
+                    && !v.starts_with('-')
+                {
+                    if win_to_wsl_path(v, cwd, engine_distro).is_none() {
+                        return Err(io::Error::other(format!(
+                            "config path {v:?} cannot be translated into WSL (use a local drive path such as C:\\...)"
+                        )));
+                    }
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(v) = a.strip_prefix("--config=").or_else(|| a.strip_prefix("--cloud-init=")) {
+                if !v.is_empty() && win_to_wsl_path(v, cwd, engine_distro).is_none() {
+                    return Err(io::Error::other(format!(
+                        "config path {v:?} cannot be translated into WSL (use a local drive path such as C:\\...)"
+                    )));
+                }
+                i += 1;
+                continue;
+            }
         }
         if takes_value(a) {
             if raw_args.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
@@ -2116,7 +2156,7 @@ fn validate_machine_archive_paths(raw_args: &[String], cwd: &str, engine_distro:
             i += 1;
             continue;
         }
-        if pos == 1 && win_to_wsl_path(a, cwd, engine_distro).is_none() {
+        if matches!(verb, "export" | "import") && pos == 1 && win_to_wsl_path(a, cwd, engine_distro).is_none() {
             return Err(io::Error::other(format!(
                 "archive path {a:?} cannot be translated into WSL (use a local drive path such as C:\\...)"
             )));
@@ -2127,10 +2167,10 @@ fn validate_machine_archive_paths(raw_args: &[String], cwd: &str, engine_distro:
     Ok(())
 }
 
-/// Translates Windows host paths in `kiri machine create|clone|export|import`
-/// flags (`--image`/`-i`, `--home`, `--folder`, `--mount`, `--setup`) and
-/// archive file positionals (`export NAME OUT`, `import NAME IN`) into WSL
-/// `/mnt/...` paths while preserving registry refs (`ubuntu:24.04`) and
+/// Translates Windows host paths in `kiri machine create|update|clone|export|import`
+/// flags (`--image`/`-i`, `--home`, `--folder`, `--mount`, `--setup`, `--config`,
+/// `--cloud-init`) and archive file positionals (`export NAME OUT`, `import NAME IN`)
+/// into WSL `/mnt/...` paths while preserving registry refs (`ubuntu:24.04`) and
 /// keywords (`host`, `local`, `node`, `python`, `rust`).
 pub(crate) fn translate_machine_args(args: &[String], cwd: &str, engine_distro: Option<&str>) -> Vec<String> {
     let mut out = args.to_vec();
@@ -2138,7 +2178,7 @@ pub(crate) fn translate_machine_args(args: &[String], cwd: &str, engine_distro: 
         return out;
     }
     let Some(verb) = out.get(1).cloned() else { return out };
-    if !matches!(verb.as_str(), "create" | "clone" | "export" | "import") {
+    if !matches!(verb.as_str(), "create" | "clone" | "export" | "import" | "update") {
         return out;
     }
     let looks_like_image_path = |v: &str| {
@@ -2161,7 +2201,7 @@ pub(crate) fn translate_machine_args(args: &[String], cwd: &str, engine_distro: 
         }
         match flag {
             "--home" => !matches!(val, "host" | "local"),
-            "--folder" => true,
+            "--folder" | "--config" | "--cloud-init" => true,
             "--setup" => !matches!(val, "node" | "python" | "rust"),
             "--image" | "-i" => looks_like_image_path(val),
             _ => false,
@@ -2170,7 +2210,26 @@ pub(crate) fn translate_machine_args(args: &[String], cwd: &str, engine_distro: 
     let takes_value = |flag: &str| {
         matches!(
             flag,
-            "--distro" | "--image" | "-i" | "--home" | "--folder" | "--mount" | "--cpus" | "--memory" | "--storage" | "--arch" | "--setup"
+            "--distro"
+                | "--image"
+                | "-i"
+                | "--home"
+                | "--folder"
+                | "--mount"
+                | "--unmount"
+                | "--cpus"
+                | "--memory"
+                | "--storage"
+                | "--arch"
+                | "--setup"
+                | "--config"
+                | "--cloud-init"
+                | "--auto"
+                | "--autoports"
+                | "--systemd"
+                | "--docker"
+                | "--ssh-agent"
+                | "--rename"
         )
     };
     let mut i = 2;
@@ -2180,7 +2239,7 @@ pub(crate) fn translate_machine_args(args: &[String], cwd: &str, engine_distro: 
         if arg == "--" {
             break;
         }
-        if arg == "--mount" && matches!(verb.as_str(), "create" | "import") {
+        if arg == "--mount" && matches!(verb.as_str(), "create" | "import" | "update") {
             if let Some(val) = out.get(i + 1).cloned()
                 && !val.starts_with('-')
             {
@@ -2191,12 +2250,12 @@ pub(crate) fn translate_machine_args(args: &[String], cwd: &str, engine_distro: 
                 continue;
             }
         } else if let Some(val) = arg.strip_prefix("--mount=")
-            && matches!(verb.as_str(), "create" | "import")
+            && matches!(verb.as_str(), "create" | "import" | "update")
         {
             if let Some(translated) = translate_mount_spec(val, cwd, engine_distro) {
                 out[i] = format!("--mount={translated}");
             }
-        } else if matches!(arg.as_str(), "--home" | "--folder" | "--setup" | "--image" | "-i") {
+        } else if matches!(arg.as_str(), "--home" | "--folder" | "--setup" | "--image" | "-i" | "--config" | "--cloud-init") {
             if let Some(val) = out.get(i + 1).cloned()
                 && !val.starts_with('-')
             {
@@ -2209,7 +2268,7 @@ pub(crate) fn translate_machine_args(args: &[String], cwd: &str, engine_distro: 
                 continue;
             }
         } else if let Some((flag, val)) = arg.split_once('=')
-            && matches!(flag, "--home" | "--folder" | "--setup" | "--image" | "-i")
+            && matches!(flag, "--home" | "--folder" | "--setup" | "--image" | "-i" | "--config" | "--cloud-init")
             && should_translate(flag, val)
             && let Some(wsl_path) = win_to_wsl_path(val, cwd, engine_distro)
         {
@@ -2291,12 +2350,14 @@ pub fn run(args: &[String]) -> io::Result<()> {
         .args(wsl_command_args(&distro, &forwarded))
         .status()
         .map_err(|e| io::Error::other(format!("could not run wsl.exe ({e})")))?;
-    if status.success()
-        && args.first().map(String::as_str) == Some("machine")
-        && matches!(
-            args.get(1).map(String::as_str),
-            Some("create" | "delete" | "rm" | "update" | "start" | "restart" | "clone" | "import" | "snapshot")
-        )
+    let verb = args.get(1).map(String::as_str);
+    if args.first().map(String::as_str) == Some("machine")
+        && (verb == Some("update")
+            || (status.success()
+                && matches!(
+                    verb,
+                    Some("create" | "delete" | "rm" | "start" | "restart" | "clone" | "import" | "snapshot")
+                )))
     {
         let _ = sync_windows_ssh_config_if_enabled();
     }
@@ -3054,6 +3115,21 @@ mod tests {
             ])
         );
 
+        // Plain and extended UNC mount sources fail cleanly across create, import, and update.
+        for verb in ["create", "import", "update"] {
+            for bad_unc in [r"\\server\share\dir:/workspace", r"\\?\UNC\server\share\dir:/workspace"] {
+                let args = super::translate_machine_args(
+                    &s(&["machine", verb, "dev", "--mount", bad_unc]),
+                    cwd,
+                    Some("kiri"),
+                );
+                assert!(
+                    super::validate_translated_machine_mounts(&args).is_err(),
+                    "UNC {verb} --mount {bad_unc} must be rejected: {args:?}"
+                );
+            }
+        }
+
         // Keywords and container registry image references stay untouched.
         let keep = s(&[
             "machine",
@@ -3627,11 +3703,40 @@ mod tests {
             super::translate_machine_args(&s(&["machine", "clone", "dev", "dev2", "--home", "--cpus", "2"]), r"C:\Users\ada", Some("kiri")),
             s(&["machine", "clone", "dev", "dev2", "--home", "--cpus", "2"])
         );
-        // Untranslatable UNC paths (and bare filenames invoked from a UNC CWD) for export/import must be refused.
+        // Untranslatable UNC paths (and bare filenames invoked from a UNC CWD) for export/import/create --config must be refused.
         assert!(super::validate_machine_archive_paths(&s(&["machine", "export", "dev", r"\\nas\backup\dev.tar.gz"]), r"C:\Users\ada", Some("kiri")).is_err());
         assert!(super::validate_machine_archive_paths(&s(&["machine", "export", "dev", r".\dev.tar.gz"]), r"\\nas\share", Some("kiri")).is_err());
         assert!(super::validate_machine_archive_paths(&s(&["machine", "export", "dev", "dev.tar.gz"]), r"\\nas\share", Some("kiri")).is_err());
         assert!(super::validate_machine_archive_paths(&s(&["machine", "export", "dev", "dev.tar.gz"]), r"C:\Users\ada", Some("kiri")).is_ok());
+        assert!(super::validate_machine_archive_paths(&s(&["machine", "create", "dev", "--config", r"\\nas\share\dev.yaml"]), r"C:\Users\ada", Some("kiri")).is_err());
+        assert!(super::validate_machine_archive_paths(&s(&["machine", "create", "dev", "--cloud-init=dev.yaml"]), r"\\nas\share", Some("kiri")).is_err());
+        assert!(super::validate_machine_archive_paths(&s(&["machine", "create", "dev", "--config", r"C:\Users\ada\dev.yaml"]), r"C:\Users\ada", Some("kiri")).is_ok());
+
+        // `--config` / `--cloud-init` and `update --mount` path translation + root guards.
+        assert_eq!(
+            super::translate_machine_args(&s(&["machine", "create", "dev", "--config", r"C:\Users\ada\dev.yaml"]), r"C:\Users\ada", Some("kiri")),
+            s(&["machine", "create", "dev", "--config", "/mnt/c/Users/ada/dev.yaml"])
+        );
+        assert_eq!(
+            super::translate_machine_args(&s(&["machine", "create", "dev", r"--cloud-init=.\dev.yaml"]), r"C:\Users\ada\proj", Some("kiri")),
+            s(&["machine", "create", "dev", "--cloud-init=/mnt/c/Users/ada/proj/dev.yaml"])
+        );
+        let upd = super::translate_machine_args(
+            &s(&["machine", "update", "dev", "--mount", r"C:\Users\ada\work:/work:ro", "--unmount", "/old", "--docker", "on"]),
+            r"C:\Users\ada",
+            Some("kiri"),
+        );
+        assert_eq!(
+            upd,
+            s(&["machine", "update", "dev", "--mount", "/mnt/c/Users/ada/work:/work:ro", "--unmount", "/old", "--docker", "on"])
+        );
+        assert!(super::validate_translated_machine_mounts(&upd).is_ok());
+        let bad_upd = super::translate_machine_args(
+            &s(&["machine", "update", "dev", "--mount", r"C:\:/work"]),
+            r"C:\Users\ada",
+            Some("kiri"),
+        );
+        assert!(super::validate_translated_machine_mounts(&bad_upd).is_err());
     }
 
     #[cfg(windows)]

@@ -46,6 +46,9 @@ mod relay;
 #[cfg(windows)]
 #[path = "../../kiri/src/hostrelay.rs"]
 mod hostrelay;
+#[cfg(windows)]
+#[path = "../../kiri/src/machine_config.rs"]
+mod machine_config;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 #[path = "../../kiri/src/dockerctx.rs"]

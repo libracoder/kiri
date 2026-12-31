@@ -100,6 +100,8 @@ mod kubeconfig;
 #[cfg(unix)]
 mod machine;
 #[cfg(unix)]
+mod machine_config;
+#[cfg(unix)]
 mod sandbox;
 // `kiri node enable | disable`: a Linux host as a Kubernetes node.
 #[cfg(any(unix, windows))]

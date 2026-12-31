@@ -727,6 +727,27 @@ pub(super) fn pick_script_file(title: &str, done: impl FnOnce(Option<std::path::
     });
 }
 
+/// New machine -> Import config (.yaml)...: GTK's file chooser for YAML configs.
+pub(super) fn pick_config_file(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    glib::MainContext::default().invoke(move || {
+        let parent = WINDOW.with(|v| v.borrow().clone());
+        let dialog = gtk::FileChooserNative::new(Some(&title), parent.as_ref(), gtk::FileChooserAction::Open, None, None);
+        let yaml = gtk::FileFilter::new();
+        yaml.set_name(Some("Machine config (*.yaml, *.yml)"));
+        yaml.add_pattern("*.yaml");
+        yaml.add_pattern("*.yml");
+        let all = gtk::FileFilter::new();
+        all.set_name(Some("All files"));
+        all.add_pattern("*");
+        dialog.add_filter(yaml);
+        dialog.add_filter(all);
+        let picked = if dialog.run() == gtk::ResponseType::Accept { dialog.filename() } else { None };
+        dialog.destroy();
+        done(picked);
+    });
+}
+
 /// Machine Export: GTK's save dialog for choosing a `.tar` or `.tar.gz` output path.
 pub(super) fn pick_save_file(title: &str, default_name: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
     let title = title.to_owned();
