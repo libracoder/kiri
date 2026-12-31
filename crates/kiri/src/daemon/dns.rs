@@ -715,6 +715,14 @@ impl DnsAnswerCache {
         }
     }
 
+    #[cfg(test)]
+    fn has_in_flight_waiter(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Leader holds 1 Arc in `in_flight` + 1 Arc in `InFlightLeader`; any
+        // coalesced waiter holds an additional Arc clone (`strong_count >= 3`).
+        inner.in_flight.values().any(|slot| Arc::strong_count(slot) >= 3)
+    }
+
     fn invalidate(&self) {
         let drained: Vec<InFlightSlot> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3580,6 +3588,11 @@ resolver #1
         let up_addr = up.local_addr().unwrap();
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits_bg = std::sync::Arc::clone(&hits);
+        let wait_cache = std::sync::Arc::new(super::DnsAnswerCache::new(super::monotonic_sleep_secs));
+        let wait_cache_bg = std::sync::Arc::clone(&wait_cache);
+        let waiter_observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter_observed_bg = std::sync::Arc::clone(&waiter_observed);
+        let (first_hit_tx, first_hit_rx) = std::sync::mpsc::channel();
         let srv = std::thread::spawn(move || {
             let mut buf = [0u8; 1024];
             let _ = up.set_read_timeout(Some(std::time::Duration::from_secs(3)));
@@ -3588,7 +3601,15 @@ resolver #1
                 let Some((_, _, _, _, q_end)) = super::parse_question_at_12(q) else { continue };
                 let c = hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 if c == 1 {
-                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    let _ = first_hit_tx.send(());
+                    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while std::time::Instant::now() < wait_deadline {
+                        if wait_cache_bg.has_in_flight_waiter() {
+                            waiter_observed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
                 }
                 let udp_cap = u16::from_be_bytes([q[q_end + 3], q[q_end + 4]]);
                 let mut r = vec![q[0], q[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 1];
@@ -3613,7 +3634,6 @@ resolver #1
         });
 
         let scutil = std::sync::Arc::new(super::ScutilDns { primary: vec![up_addr], ..Default::default() });
-        let wait_cache = std::sync::Arc::new(super::DnsAnswerCache::new(super::monotonic_sleep_secs));
         let sc1 = std::sync::Arc::clone(&scutil);
         let ca1 = std::sync::Arc::clone(&wait_cache);
         let cf1 = conf.clone();
@@ -3629,13 +3649,13 @@ resolver #1
                 false,
                 true,
                 None,
-                std::time::Duration::from_millis(50),
+                std::time::Duration::from_secs(2),
                 std::time::Duration::from_secs(2),
                 Some(&ca1),
                 |_, _| super::SystemLookup::Failed,
             )
         });
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        first_hit_rx.recv_timeout(std::time::Duration::from_secs(3)).expect("leader query should reach mock upstream");
         let r512 = super::resolve_relayed_query_policy_cached(
             &q512_live,
             &conf,
@@ -3644,12 +3664,13 @@ resolver #1
             false,
             true,
             None,
-            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(2),
             Some(&wait_cache),
             |_, _| super::SystemLookup::Failed,
         );
         let r1232 = t_leader.join().unwrap();
+        assert!(waiter_observed.load(std::sync::atomic::Ordering::SeqCst), "512-byte caller must coalesce onto the in-flight 1232-byte leader");
         assert!(r1232.len() > 512);
         assert!(r512.len() <= 512, "512-byte coalesced waiter must not receive oversized 560-byte reply");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -3660,7 +3681,7 @@ resolver #1
 
     #[test]
     fn dns_cache_coalesced_waiter_shares_single_relay_budget() {
-        use std::sync::{Arc, Barrier};
+        use std::sync::Arc;
         use std::time::{Duration, Instant};
 
         let dir = std::env::temp_dir().join(format!("kiri-dns-budget-{}", std::process::id()));
@@ -3671,54 +3692,101 @@ resolver #1
 
         // Silent UDP blackhole that never replies.
         let bh = UdpSocket::bind("127.0.0.1:0").unwrap();
+        bh.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let bh_addr = bh.local_addr().unwrap();
         let scutil = Arc::new(super::ScutilDns { primary: vec![bh_addr], ..Default::default() });
         let cache = Arc::new(super::DnsAnswerCache::new(super::monotonic_sleep_secs));
 
-        let budget = Duration::from_millis(200);
-        let barrier = Arc::new(Barrier::new(2));
-        let mut handles = Vec::new();
-        for i in 0..2u16 {
-            let b = Arc::clone(&barrier);
-            let sc = Arc::clone(&scutil);
-            let ca = Arc::clone(&cache);
-            let cf = conf.clone();
-            let rs = resolvers.clone();
-            handles.push(std::thread::spawn(move || {
-                let mut q = query("silent.example.test", 1);
-                q[0..2].copy_from_slice(&(0x8000 + i).to_be_bytes());
-                b.wait();
-                if i == 1 {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                let t0 = Instant::now();
-                let r = super::resolve_relayed_query_policy_cached(
-                    &q,
-                    &cf,
-                    &rs,
-                    &sc,
-                    false,
-                    true,
-                    None,
-                    Duration::from_millis(50),
-                    budget,
-                    Some(&ca),
-                    |_, _| {
-                        std::thread::sleep(Duration::from_millis(30));
-                        super::SystemLookup::Failed
-                    },
-                );
-                (r[3] & 0x0f, t0.elapsed())
-            }));
-        }
-        for h in handles {
-            let (rcode, elapsed) = h.join().unwrap();
-            assert_eq!(rcode, 2, "blackholed lookup should return SERVFAIL");
-            assert!(
-                elapsed < Duration::from_millis(360),
-                "coalesced waiter must share single budget, not 2x budget (elapsed {elapsed:?})"
+        // Hold the leader's in-flight slot open for up to 5s (then unblock it
+        // immediately once the waiter finishes) so even a multi-second OS
+        // scheduling stall before waiter startup cannot make the waiter outlive
+        // the leader and spuriously send a second UDP packet.
+        let leader_budget = Duration::from_secs(5);
+        let waiter_budget = Duration::from_millis(450);
+        let sc0 = Arc::clone(&scutil);
+        let ca0 = Arc::clone(&cache);
+        let cf0 = conf.clone();
+        let rs0 = resolvers.clone();
+        let t_leader = std::thread::spawn(move || {
+            let mut q = query("silent.example.test", 1);
+            q[0..2].copy_from_slice(&0x8000u16.to_be_bytes());
+            let r = super::resolve_relayed_query_policy_cached(
+                &q,
+                &cf0,
+                &rs0,
+                &sc0,
+                false,
+                true,
+                None,
+                leader_budget,
+                leader_budget,
+                Some(&ca0),
+                |_, _| super::SystemLookup::Failed,
             );
+            r[3] & 0x0f
+        });
+
+        // Wait until the leader has acquired the in-flight slot and sent its UDP query.
+        let mut pkt = [0u8; 512];
+        let (pkt_len, leader_from) = bh.recv_from(&mut pkt).expect("leader query should reach blackhole socket");
+
+        let sc1 = Arc::clone(&scutil);
+        let ca1 = Arc::clone(&cache);
+        let cf1 = conf.clone();
+        let rs1 = resolvers.clone();
+        let t_waiter = std::thread::spawn(move || {
+            let mut q = query("silent.example.test", 1);
+            q[0..2].copy_from_slice(&0x8001u16.to_be_bytes());
+            let t1 = Instant::now();
+            let r = super::resolve_relayed_query_policy_cached(
+                &q,
+                &cf1,
+                &rs1,
+                &sc1,
+                false,
+                true,
+                None,
+                waiter_budget,
+                waiter_budget,
+                Some(&ca1),
+                |_, _| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    super::SystemLookup::Failed
+                },
+            );
+            (r[3] & 0x0f, t1.elapsed())
+        });
+
+        // Confirm the waiter actually coalesced on the leader's in-flight slot.
+        let reg_deadline = Instant::now() + Duration::from_secs(2);
+        let mut registered = false;
+        while Instant::now() < reg_deadline {
+            if cache.has_in_flight_waiter() {
+                registered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
+        assert!(registered, "waiter must register on the leader's in-flight slot");
+
+        let (waiter_rcode, waiter_elapsed) = t_waiter.join().unwrap();
+        assert_eq!(waiter_rcode, 2, "waiter blackholed lookup should return SERVFAIL");
+        assert!(
+            waiter_elapsed < Duration::from_millis(850),
+            "coalesced waiter must share single 450ms budget, not 2x budget (elapsed {waiter_elapsed:?})"
+        );
+        // Because the waiter's 450ms budget expires while waiting on the 5s leader,
+        // it must not start a second upstream relay afterward.
+        bh.set_nonblocking(true).unwrap();
+        let mut extra = [0u8; 512];
+        assert!(
+            matches!(bh.recv_from(&mut extra), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "coalesced waiter must not send a second upstream UDP query after its shared budget expires"
+        );
+        // Unblock the leader immediately instead of waiting out its 5s budget.
+        let _ = bh.send_to(&super::servfail(&pkt[..pkt_len]), leader_from);
+        let leader_rcode = t_leader.join().unwrap();
+        assert_eq!(leader_rcode, 2, "leader blackholed lookup should return SERVFAIL");
         drop(bh);
         let _ = std::fs::remove_dir_all(&dir);
     }

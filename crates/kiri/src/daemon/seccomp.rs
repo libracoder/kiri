@@ -1769,15 +1769,18 @@ mod tests {
 
     /// More rules for one call than the filter has tests for are refused
     /// before libseccomp's tree is built, whose cost grows with the square
-    /// of the rules. Measured as growth: twice the rules may cost about
-    /// twice the CPU time (reading the profile), not four times.
+    /// of the rules. Measured as growth: ~4x the rules may cost about 4x the
+    /// CPU time (reading the profile), not 16x.
+    /// Both sizes stay strictly above `call::compile`'s 2048-rule guard and
+    /// below `compile_with`'s `MAX_RAW_GROUPS` (8192) cap so both exercise
+    /// the per-call guard rather than the outer group cap.
     #[test]
     fn a_call_with_many_rules_compiles_in_linear_time_or_is_refused() {
         let profile = |n: u32| {
             let rules: Vec<String> = (0..n).map(|i| arg_rule("SCMP_ACT_ERRNO", 1 + i % 50, i % 3, ["SCMP_CMP_GT", "SCMP_CMP_NE", "SCMP_CMP_LT"][i as usize % 3], i as u64 * 7, 0)).collect();
             format!(r#"{{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{}]}}"#, rules.join(","))
         };
-        let (small, large) = (profile(3000), profile(6000));
+        let (small, large) = (profile(2050), profile(8190));
         for json in [&small, &large] {
             assert!(compile_for(Arch::X86_64, json, 0).unwrap_err().contains("too large"));
         }
@@ -1790,15 +1793,15 @@ mod tests {
         // A busy machine only ever adds: measured again, the least of each
         // settles on the real growth.
         for _ in 0..9 {
-            if b < a * 3 {
+            if b < a * 8 {
                 break;
             }
             (a, b) = (a.min(cost(&small)), b.min(cost(&large)));
         }
-        eprintln!("3000 rules: {a:?}, 6000 rules: {b:?}");
-        // Linear is 2, quadratic 4: the bound sits between, with room for
-        // measurement on either side.
-        assert!(b < a * 3, "3000 rules took {a:?} of CPU time, 6000 took {b:?}: more than linear growth");
+        eprintln!("2050 rules: {a:?}, 8190 rules: {b:?}");
+        // Linear is ~4x, quadratic ~16x: the 8x bound sits squarely between them
+        // with room for measurement noise on virtualized CI runners.
+        assert!(b < a * 8, "2050 rules took {a:?} of CPU time, 8190 took {b:?}: more than linear growth");
     }
 
     #[test]
