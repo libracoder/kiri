@@ -39,6 +39,7 @@ const SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
 const HOST_BRIDGE_SOCK: &str = "/run/host-services/host-bridge.sock";
 const SNAP_REPO_PREFIX: &str = "kiri-machine-snap/";
 const BASE_REPO_PREFIX: &str = "kiri-machine-base/";
+const DISTRO_REPO_PREFIX: &str = "kiri-machine-distro/";
 
 /// `kiri machine create NAME --distro ubuntu` picks one of these.
 pub(crate) const DISTROS: [(&str, &str); 7] = [
@@ -92,6 +93,200 @@ pub(crate) fn snapshot_repo(machine: &str) -> String {
 
 pub(crate) fn base_repo(machine: &str) -> String {
     format!("{BASE_REPO_PREFIX}{}", machine_repo_slug(machine))
+}
+
+const DISTRO_BACKUP_REPO: &str = "kiri-machine-distro/backup";
+
+fn is_internal_machine_repo(from_image: &str) -> bool {
+    from_image.starts_with(DISTRO_REPO_PREFIX)
+        || from_image.starts_with(BASE_REPO_PREFIX)
+        || from_image.starts_with(SNAP_REPO_PREFIX)
+}
+
+fn is_builtin_distro_repo(from_image: &str) -> bool {
+    let bare = from_image.strip_prefix("docker.io/library/").unwrap_or(from_image);
+    DISTROS
+        .iter()
+        .any(|(_, img)| img.rsplit_once(':').map_or(*img, |(r, _)| r) == bare)
+}
+
+fn is_intel_only_repo(from_image: &str) -> bool {
+    matches!(from_image, "archlinux" | "docker.io/library/archlinux")
+}
+
+fn host_linux_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" }
+}
+
+fn effective_want_arch<'a>(from_image: &str, arch: Option<&'a str>) -> Option<&'a str> {
+    if let Some(a) = arch.filter(|a| !a.is_empty()) {
+        return Some(a.strip_prefix("linux/").unwrap_or(a));
+    }
+    if is_builtin_distro_repo(from_image) && !is_intel_only_repo(from_image) {
+        Some(host_linux_arch())
+    } else {
+        None
+    }
+}
+
+fn valid_cache_path_seg(s: &str) -> bool {
+    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let valid_sep = |sep: &str| matches!(sep, "." | "_" | "__") || (!sep.is_empty() && sep.bytes().all(|b| b == b'-'));
+    !s.is_empty()
+        && s.as_bytes().first().is_some_and(|&b| alnum(b))
+        && s.as_bytes().last().is_some_and(|&b| alnum(b))
+        && s.split(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            .filter(|sep| !sep.is_empty())
+            .all(valid_sep)
+}
+
+fn encode_ipv6_hex(ip: &str) -> String {
+    let mut out = String::with_capacity(ip.len() * 2);
+    for b in ip.bytes() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_ipv6_hex(hex: &str) -> Option<String> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    let raw = hex.as_bytes();
+    for pair in raw.chunks_exact(2) {
+        let s = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    let ip = String::from_utf8(bytes).ok()?;
+    ip.parse::<std::net::Ipv6Addr>().ok()?;
+    Some(ip)
+}
+
+/// Internal collision-free cache `(repo, tag)` under `kiri-machine-distro/` so
+/// machine base images do not clutter the user's Docker Images tab.
+///
+/// Layout:
+/// - `kiri-machine-distro/{native|arch/<arch>}/r/<repo>:<tag>` (no registry port)
+/// - `kiri-machine-distro/{native|arch/<arch>}/p/<port>/<host>/<rest>:<tag>` (registry host with `:port`)
+/// - `kiri-machine-distro/{native|arch/<arch>}/v6/<hex_ip>/<rest>:<tag>` (IPv6 registry without port)
+/// - `kiri-machine-distro/{native|arch/<arch>}/p6/<port>/<hex_ip>/<rest>:<tag>` (IPv6 registry with `:port`)
+///
+/// Because `native/` and `arch/<arch>/` are disjoint and `r/`, `p/`, `v6/`, `p6/`
+/// are disjoint, distinct image references and architectures never collide.
+pub(crate) fn distro_cache_ref(from_image: &str, tag: &str, arch: Option<&str>) -> Option<(String, String)> {
+    if from_image.is_empty()
+        || tag.is_empty()
+        || tag.starts_with("sha256:")
+        || from_image.starts_with("sha256:")
+        || from_image.starts_with(DISTRO_REPO_PREFIX)
+        || from_image.starts_with(BASE_REPO_PREFIX)
+        || from_image.starts_with(SNAP_REPO_PREFIX)
+        || from_image.chars().any(|c| c.is_ascii_uppercase() || c.is_whitespace())
+    {
+        return None;
+    }
+    let scope = match arch.filter(|a| !a.is_empty()) {
+        Some(raw) => {
+            let norm = raw.strip_prefix("linux/").unwrap_or(raw).to_ascii_lowercase();
+            if !valid_cache_path_seg(&norm) {
+                return None;
+            }
+            format!("arch/{norm}")
+        }
+        None => "native".to_owned(),
+    };
+    let mut parts = from_image.split('/');
+    let first = parts.next()?;
+    let rest: Vec<&str> = parts.collect();
+    if !rest.iter().all(|seg| valid_cache_path_seg(seg)) {
+        return None;
+    }
+    let encoded_repo = if let Some(after_open) = first.strip_prefix('[') {
+        let (ip, after) = after_open.split_once(']')?;
+        if rest.is_empty() || ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let hex = encode_ipv6_hex(ip);
+        if after.is_empty() {
+            format!("v6/{hex}/{}", rest.join("/"))
+        } else if let Some(port) = after.strip_prefix(':') {
+            if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            format!("p6/{port}/{hex}/{}", rest.join("/"))
+        } else {
+            return None;
+        }
+    } else if let Some((host, port)) = first.split_once(':') {
+        if rest.is_empty()
+            || !valid_cache_path_seg(host)
+            || port.is_empty()
+            || port.len() > 5
+            || !port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        format!("p/{port}/{host}/{}", rest.join("/"))
+    } else {
+        if !valid_cache_path_seg(first) {
+            return None;
+        }
+        if rest.is_empty() {
+            format!("r/{first}")
+        } else {
+            format!("r/{first}/{}", rest.join("/"))
+        }
+    };
+    Some((format!("{DISTRO_REPO_PREFIX}{scope}/{encoded_repo}"), tag.to_owned()))
+}
+
+/// Restores the human-readable image reference from an internal
+/// `kiri-machine-distro/` cache tag (handling both the current injective layout
+/// and legacy `kiri-machine-distro/[arch-<arch>/]` tags).
+pub(crate) fn display_machine_image(image: &str) -> String {
+    let Some(rest) = image.strip_prefix(DISTRO_REPO_PREFIX) else {
+        return image.to_owned();
+    };
+    let after_scope = if let Some(s) = rest.strip_prefix("native/") {
+        Some(s)
+    } else if let Some(s) = rest.strip_prefix("arch/") {
+        s.split_once('/').map(|(_, tail)| tail)
+    } else {
+        None
+    };
+    if let Some(body) = after_scope {
+        if let Some(plain) = body.strip_prefix("r/") {
+            return plain.to_owned();
+        }
+        if let Some(p) = body.strip_prefix("p/")
+            && let Some((port, tail)) = p.split_once('/')
+            && let Some((host, repo_and_tag)) = tail.split_once('/')
+        {
+            return format!("{host}:{port}/{repo_and_tag}");
+        }
+        if let Some(v6) = body.strip_prefix("v6/")
+            && let Some((hex, repo_and_tag)) = v6.split_once('/')
+            && let Some(ip) = decode_ipv6_hex(hex)
+        {
+            return format!("[{ip}]/{repo_and_tag}");
+        }
+        if let Some(p6) = body.strip_prefix("p6/")
+            && let Some((port, tail)) = p6.split_once('/')
+            && let Some((hex, repo_and_tag)) = tail.split_once('/')
+            && let Some(ip) = decode_ipv6_hex(hex)
+        {
+            return format!("[{ip}]:{port}/{repo_and_tag}");
+        }
+    }
+    // Legacy format fallback (`kiri-machine-distro/[arch-<arch>/]<repo>:<tag>`).
+    if let Some(after_arch) = rest.strip_prefix("arch-")
+        && let Some((_, tail)) = after_arch.split_once('/')
+    {
+        return tail.to_owned();
+    }
+    rest.to_owned()
 }
 
 pub(crate) fn snapshot_ref(machine: &str, snap: &str) -> String {
@@ -1632,38 +1827,272 @@ pub(crate) fn parse_loaded_image(body: &[u8]) -> Option<String> {
     None
 }
 
+fn image_arch_matches(probe: &client::Response, from_image: &str, arch: Option<&str>) -> bool {
+    let want_arch = effective_want_arch(from_image, arch);
+    let got_arch = probe.json()["Architecture"].as_str().map(str::to_owned);
+    !matches!((want_arch, got_arch.as_deref()), (Some(want), Some(got)) if !got.is_empty() && want != got)
+}
+
+fn pin_orig_image_backup<F>(old_id: &str, req: &mut F) -> io::Result<String>
+where
+    F: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+{
+    let backup_tag = unique_tag_suffix();
+    let backup_ref = format!("{DISTRO_BACKUP_REPO}:{backup_tag}");
+    let pin_path = format!(
+        "/images/{}/tag?repo={}&tag={}",
+        percent_encode_image_ref(old_id),
+        urlish(DISTRO_BACKUP_REPO),
+        urlish(&backup_tag)
+    );
+    let r = req("POST", &pin_path, None)?;
+    if r.ok() {
+        Ok(backup_ref)
+    } else {
+        Err(io::Error::other(format!(
+            "failed to preserve existing image before pull: {}",
+            r.error()
+        )))
+    }
+}
+
+fn restore_orig_image_backup<F>(
+    source: &str,
+    from_image: &str,
+    source_tag: &str,
+    old_id: &str,
+    backup_ref: &str,
+    cur_id: Option<&str>,
+    req: &mut F,
+) -> io::Result<()>
+where
+    F: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+{
+    if cur_id == Some(old_id) {
+        let _ = req("DELETE", &format!("/images/{}", percent_encode_image_ref(backup_ref)), None);
+        return Ok(());
+    }
+    let restore_path = format!(
+        "/images/{}/tag?repo={}&tag={}",
+        percent_encode_image_ref(backup_ref),
+        urlish(from_image),
+        urlish(source_tag)
+    );
+    match req("POST", &restore_path, None) {
+        Ok(r) if r.ok() => {
+            let _ = req("DELETE", &format!("/images/{}", percent_encode_image_ref(backup_ref)), None);
+            Ok(())
+        }
+        Ok(r) => Err(io::Error::other(format!(
+            "failed to restore existing image {source} (backup kept at {backup_ref}): {}",
+            r.error()
+        ))),
+        Err(e) => Err(io::Error::other(format!(
+            "failed to restore existing image {source} (backup kept at {backup_ref}): {e}"
+        ))),
+    }
+}
+
+fn tag_into_machine_cache<F>(
+    source: &str,
+    from_image: &str,
+    source_tag: &str,
+    cache_repo: &str,
+    cache_tag: &str,
+    arch: Option<&str>,
+    orig_raw_id: Option<&str>,
+    backup_ref: Option<&str>,
+    untag_if_new: bool,
+    req: &mut F,
+) -> io::Result<String>
+where
+    F: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+{
+    let cache_full = format!("{cache_repo}:{cache_tag}");
+    let pulled_id = if untag_if_new || backup_ref.is_some() {
+        req("GET", &format!("/images/{}/json", percent_encode_image_ref(source)), None)
+            .ok()
+            .filter(|r| r.status == 200)
+            .and_then(|r| r.json()["Id"].as_str().map(str::to_owned))
+    } else {
+        None
+    };
+    let tag_source = pulled_id.as_deref().unwrap_or(source);
+    let tag_path = format!(
+        "/images/{}/tag?repo={}&tag={}",
+        percent_encode_image_ref(tag_source),
+        urlish(cache_repo),
+        urlish(cache_tag)
+    );
+    let tag_ok = req("POST", &tag_path, None).is_ok_and(|r| r.ok());
+    let cache_ready = if tag_ok {
+        true
+    } else {
+        // A concurrent machine create may have already tagged `cache_full` and
+        // untagged `source`; reuse `cache_full` if it is now present and matches.
+        req("GET", &format!("/images/{}/json", percent_encode_image_ref(&cache_full)), None)
+            .is_ok_and(|r| r.status == 200 && image_arch_matches(&r, from_image, arch))
+    };
+
+    if let (Some(old_id), Some(bref)) = (orig_raw_id, backup_ref) {
+        // Always restore the user's pre-existing tag from the temporary backup pin,
+        // even if tagging the pulled image into the machine cache failed.
+        restore_orig_image_backup(source, from_image, source_tag, old_id, bref, pulled_id.as_deref(), req)?;
+    } else if untag_if_new && cache_ready {
+        // Only remove the temporary raw tag if post-pull inspection confirmed its ID
+        // and it still points to that same image (never untag without verified ownership).
+        let still_ours = match pulled_id.as_deref() {
+            Some(pid) => req("GET", &format!("/images/{}/json", percent_encode_image_ref(source)), None)
+                .ok()
+                .filter(|r| r.status == 200)
+                .and_then(|r| r.json()["Id"].as_str().map(|id| id == pid))
+                .unwrap_or(false),
+            None => false,
+        };
+        if still_ours {
+            let _ = req("DELETE", &format!("/images/{}", percent_encode_image_ref(source)), None);
+        }
+    }
+
+    if cache_ready {
+        Ok(cache_full)
+    } else if backup_ref.is_some() {
+        Err(io::Error::other(format!("failed to cache machine image {cache_full}")))
+    } else {
+        Ok(source.to_owned())
+    }
+}
+
 /// Ensures `image` is present in the daemon's image store for the requested
-/// architecture, matching `docker run --pull=missing`: probes `GET /images/{ref}/json`
-/// first and pulls via `POST /images/create` on `404` or architecture mismatch.
-fn ensure_machine_image_with<F, P>(image: &MachineImage, arch: Option<&str>, mut req: F, mut on_pull: P) -> io::Result<bool>
+/// architecture, storing machine-pulled images under `kiri-machine-distro/` so
+/// they do not clutter the user's Docker Images list. Returns `(resolved_ref, pulled)`.
+fn ensure_machine_image_with<F, P>(image: &MachineImage, arch: Option<&str>, mut req: F, mut on_pull: P) -> io::Result<(String, bool)>
 where
     F: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
     P: FnMut(&str),
 {
+    let cache = distro_cache_ref(&image.from_image, &image.tag, arch);
+    let cache_full = cache.as_ref().map(|(r, t)| format!("{r}:{t}"));
+    let builtin = is_builtin_distro_repo(&image.from_image);
+
+    // Check internal machine cache first for built-in distros and explicit-arch requests
+    // so repeated creates never touch or overwrite the user's own Docker tags.
+    if (builtin || arch.is_some()) && let Some(ref cf) = cache_full {
+        let probe = req("GET", &format!("/images/{}/json", percent_encode_image_ref(cf)), None)?;
+        if probe.status == 200 && image_arch_matches(&probe, &image.from_image, arch) {
+            return Ok((cf.clone(), false));
+        } else if probe.status != 200 && probe.status != 404 {
+            return Err(io::Error::other(probe.error()));
+        }
+    }
+
     let probe = req("GET", &image.inspect_path(), None)?;
+    let orig_raw_id = if probe.status == 200 {
+        probe.json()["Id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+    } else {
+        None
+    };
+    let had_raw = probe.status == 200;
     if probe.status == 200 {
-        let want_arch = arch.filter(|a| !a.is_empty()).map(|a| a.strip_prefix("linux/").unwrap_or(a));
-        let got_arch = probe.json()["Architecture"].as_str().map(str::to_owned);
-        let mismatch = match (want_arch, got_arch.as_deref()) {
-            (Some(want), Some(got)) if !got.is_empty() => want != got,
-            _ => false,
-        };
-        if !mismatch {
-            return Ok(false);
+        if image_arch_matches(&probe, &image.from_image, arch) {
+            if builtin && let Some((ref c_repo, ref c_tag)) = cache {
+                return Ok((
+                    tag_into_machine_cache(&image.full, &image.from_image, &image.tag, c_repo, c_tag, arch, None, None, false, &mut req)?,
+                    false,
+                ));
+            }
+            return Ok((image.full.clone(), false));
         }
     } else if probe.status != 404 {
         return Err(io::Error::other(probe.error()));
     }
-    on_pull(&image.full);
-    let pulled = ok(req("POST", &image.pull_path(arch), None))?;
-    if let Some(e) = String::from_utf8_lossy(&pulled.body)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find_map(|v| v["error"].as_str().map(str::to_owned))
-    {
-        return Err(io::Error::other(e));
+
+    // Internal machine images (snapshots, restored/cloned bases, distro cache) only
+    // exist locally and must never be pulled from a remote registry.
+    if is_internal_machine_repo(&image.from_image) {
+        return Err(io::Error::other(format!("machine image {} not found locally", image.full)));
     }
-    Ok(true)
+
+    // For custom images without explicit arch (or arch mismatch against raw tag),
+    // also check the internal cache before pulling from a registry.
+    if !(builtin || arch.is_some()) && let Some(ref cf) = cache_full {
+        let cprobe = req("GET", &format!("/images/{}/json", percent_encode_image_ref(cf)), None)?;
+        if cprobe.status == 200 && image_arch_matches(&cprobe, &image.from_image, arch) {
+            return Ok((cf.clone(), false));
+        } else if cprobe.status != 200 && cprobe.status != 404 {
+            return Err(io::Error::other(cprobe.error()));
+        }
+    }
+
+    // Never overwrite a pre-existing user image if we cannot store the pulled
+    // foreign-architecture image under a separate internal cache tag.
+    if cache.is_none() && orig_raw_id.is_some() {
+        return Err(io::Error::other(format!(
+            "refusing to pull {} over existing local image without a separate cache tag",
+            image.full
+        )));
+    }
+
+    // When pulling a foreign architecture over a pre-existing user tag, pin the
+    // original image under a temporary internal tag first so the image store does
+    // not garbage-collect its blobs when the pull overwrites the tag.
+    let backup_ref = if cache.is_some()
+        && let Some(ref old_id) = orig_raw_id
+    {
+        Some(pin_orig_image_backup(old_id, &mut req)?)
+    } else {
+        None
+    };
+
+    on_pull(&image.full);
+    let pull_res = ok(req("POST", &image.pull_path(arch), None)).and_then(|pulled| {
+        if let Some(e) = String::from_utf8_lossy(&pulled.body)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find_map(|v| v["error"].as_str().map(str::to_owned))
+        {
+            Err(io::Error::other(e))
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(pull_err) = pull_res {
+        if let (Some(old_id), Some(bref)) = (orig_raw_id.as_deref(), backup_ref.as_deref()) {
+            let cur_id = req("GET", &image.inspect_path(), None)
+                .ok()
+                .filter(|r| r.status == 200)
+                .and_then(|r| r.json()["Id"].as_str().map(str::to_owned));
+            if let Err(restore_err) = restore_orig_image_backup(
+                &image.full,
+                &image.from_image,
+                &image.tag,
+                old_id,
+                bref,
+                cur_id.as_deref(),
+                &mut req,
+            ) {
+                return Err(io::Error::other(format!("{pull_err}; {restore_err}")));
+            }
+        }
+        return Err(pull_err);
+    }
+    let resolved = if let Some((ref c_repo, ref c_tag)) = cache {
+        tag_into_machine_cache(
+            &image.full,
+            &image.from_image,
+            &image.tag,
+            c_repo,
+            c_tag,
+            arch,
+            orig_raw_id.as_deref(),
+            backup_ref.as_deref(),
+            !had_raw,
+            &mut req,
+        )?
+    } else {
+        image.full.clone()
+    };
+    Ok((resolved, true))
 }
 
 fn extra_mount_target(host_dir: &str) -> String {
@@ -2232,8 +2661,8 @@ where
     validate_username(user)?;
     let resolved_opts = validate_and_resolve_create_opts(opts, user, pick)?;
     let image = parse_machine_image(pick);
-    ensure_machine_image_with(&image, resolved_opts.arch.as_deref(), &mut req, on_pull)?;
-    let mut body = create_body_for(name, &image.full, user, uid, gid, &resolved_opts);
+    let (resolved_image, _) = ensure_machine_image_with(&image, resolved_opts.arch.as_deref(), &mut req, on_pull)?;
+    let mut body = create_body_for(name, &resolved_image, user, uid, gid, &resolved_opts);
     if let Some(tok) = boot_token
         && let Some(arr) = body["Cmd"].as_array_mut()
     {
@@ -3944,7 +4373,7 @@ fn list(json: bool) -> io::Result<()> {
     }
     println!("{:<16} {:<28} {}", "NAME", "IMAGE", "STATE");
     for c in rows.as_array().into_iter().flatten() {
-        println!("{:<16} {:<28} {}", c["Labels"][LABEL].as_str().unwrap_or("?"), c["Image"].as_str().unwrap_or(""), c["Status"].as_str().unwrap_or(""));
+        println!("{:<16} {:<28} {}", c["Labels"][LABEL].as_str().unwrap_or("?"), display_machine_image(c["Image"].as_str().unwrap_or("")), c["Status"].as_str().unwrap_or(""));
     }
     Ok(())
 }
@@ -3955,7 +4384,10 @@ fn list_json(rows: &serde_json::Value) -> serde_json::Value {
     rows.as_array()
         .into_iter()
         .flatten()
-        .map(|c| json!({"name": c["Labels"][LABEL], "image": c["Image"], "state": c["State"], "status": c["Status"]}))
+        .map(|c| {
+            let img = c["Image"].as_str().map(display_machine_image).unwrap_or_default();
+            json!({"name": c["Labels"][LABEL], "image": img, "state": c["State"], "status": c["Status"]})
+        })
         .collect()
 }
 
@@ -4344,16 +4776,27 @@ mod tests {
         let image = parse_machine_image("ghcr.io/org/devbox:1");
         let mut calls = Vec::new();
         let mut pulled_notices = Vec::new();
-        let pulled = ensure_machine_image_with(
+        let mut inspect_count = 0usize;
+        let (resolved, pulled) = ensure_machine_image_with(
             &image,
             None,
             |method, path, _| {
                 calls.push((method.to_owned(), path.to_owned()));
                 match (method, path) {
-                    ("GET", "/images/ghcr.io%2Forg%2Fdevbox%3A1/json") => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                    ("GET", "/images/ghcr.io%2Forg%2Fdevbox%3A1/json") => {
+                        inspect_count += 1;
+                        if inspect_count == 1 {
+                            Ok(resp(404, br#"{"message":"No such image"}"#))
+                        } else {
+                            Ok(resp(200, br#"{"Id":"sha256:pulled1"}"#))
+                        }
+                    }
+                    ("GET", "/images/kiri-machine-distro%2Fnative%2Fr%2Fghcr.io%2Forg%2Fdevbox%3A1/json") => Ok(resp(404, br#"{"message":"No such image"}"#)),
                     ("POST", "/images/create?fromImage=ghcr.io%2Forg%2Fdevbox&tag=1") => {
                         Ok(resp(200, b"{\"status\":\"Pulling from org/devbox\"}\n{\"status\":\"Status: Downloaded newer image\"}\n"))
                     }
+                    ("POST", "/images/sha256%3Apulled1/tag?repo=kiri-machine-distro%2Fnative%2Fr%2Fghcr.io%2Forg%2Fdevbox&tag=1") => Ok(resp(201, b"")),
+                    ("DELETE", "/images/ghcr.io%2Forg%2Fdevbox%3A1") => Ok(resp(200, br#"[{"Untagged":"ghcr.io/org/devbox:1"}]"#)),
                     other => panic!("unexpected call: {other:?}"),
                 }
             },
@@ -4361,14 +4804,681 @@ mod tests {
         )
         .unwrap();
         assert!(pulled);
+        assert_eq!(resolved, "kiri-machine-distro/native/r/ghcr.io/org/devbox:1");
+        assert_eq!(display_machine_image(&resolved), "ghcr.io/org/devbox:1");
         assert_eq!(pulled_notices, vec!["ghcr.io/org/devbox:1"]);
-        assert_eq!(
-            calls,
-            vec![
-                ("GET".to_owned(), "/images/ghcr.io%2Forg%2Fdevbox%3A1/json".to_owned()),
-                ("POST".to_owned(), "/images/create?fromImage=ghcr.io%2Forg%2Fdevbox&tag=1".to_owned()),
-            ]
+        assert!(calls.iter().any(|(m, p)| m == "DELETE" && p == "/images/ghcr.io%2Forg%2Fdevbox%3A1"));
+
+        // Built-in distro reuses cached kiri-machine-distro ref without pulling or touching user Images.
+        let rocky = parse_machine_image("rocky");
+        let mut rocky_calls = Vec::new();
+        let (rocky_ref, rocky_pulled) = ensure_machine_image_with(
+            &rocky,
+            Some("amd64"),
+            |method, path, _| {
+                rocky_calls.push((method.to_owned(), path.to_owned()));
+                match (method, path) {
+                    ("GET", "/images/kiri-machine-distro%2Farch%2Famd64%2Fr%2Frockylinux%3A9/json") => Ok(resp(200, br#"{"Architecture":"amd64"}"#)),
+                    other => panic!("unexpected call: {other:?}"),
+                }
+            },
+            |_| panic!("must not pull when cache hit"),
+        )
+        .unwrap();
+        assert!(!rocky_pulled);
+        assert_eq!(rocky_ref, "kiri-machine-distro/arch/amd64/r/rockylinux:9");
+        assert_eq!(display_machine_image(&rocky_ref), "rockylinux:9");
+
+        // Built-in distro with pre-existing raw Docker image tags into cache without deleting user's tag.
+        let host_arch_body = format!("{{\"Id\":\"sha256:raw1\",\"Architecture\":\"{}\"}}", host_linux_arch()).into_bytes();
+        let mut keep_calls = Vec::new();
+        let (kept_ref, kept_pulled) = ensure_machine_image_with(
+            &rocky,
+            None,
+            |method, path, _| {
+                keep_calls.push((method.to_owned(), path.to_owned()));
+                match (method, path) {
+                    ("GET", "/images/kiri-machine-distro%2Fnative%2Fr%2Frockylinux%3A9/json") => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                    ("GET", "/images/rockylinux%3A9/json") => Ok(resp(200, &host_arch_body)),
+                    ("POST", "/images/rockylinux%3A9/tag?repo=kiri-machine-distro%2Fnative%2Fr%2Frockylinux&tag=9") => Ok(resp(201, b"")),
+                    other => panic!("unexpected call: {other:?}"),
+                }
+            },
+            |_| panic!("must not pull when raw image exists"),
+        )
+        .unwrap();
+        assert!(!kept_pulled);
+        assert_eq!(kept_ref, "kiri-machine-distro/native/r/rockylinux:9");
+        assert!(!keep_calls.iter().any(|(m, _)| m == "DELETE"), "must never untag pre-existing user Docker image");
+
+        // Collision-free cache refs and lossless display round-trips.
+        let c_port = distro_cache_ref("reg.example:5000/app", "1", None).unwrap();
+        let c_dash = distro_cache_ref("reg.example-5000/app", "1", None).unwrap();
+        assert_ne!(c_port, c_dash, "registry port and dashed host must never collide");
+        assert_eq!(display_machine_image(&format!("{}:{}", c_port.0, c_port.1)), "reg.example:5000/app:1");
+        assert_eq!(display_machine_image(&format!("{}:{}", c_dash.0, c_dash.1)), "reg.example-5000/app:1");
+        assert!(kiri_image::Reference::parse(&format!("{}:{}", c_port.0, c_port.1)).is_ok());
+        assert!(kiri_image::Reference::parse(&format!("{}:{}", c_dash.0, c_dash.1)).is_ok());
+
+        let c_arch_repo = distro_cache_ref("arch-amd64/ubuntu", "1", None).unwrap();
+        let c_arch_flag = distro_cache_ref("ubuntu", "1", Some("amd64")).unwrap();
+        assert_ne!(c_arch_repo, c_arch_flag, "repo named arch-amd64/ must not collide with --arch amd64");
+        assert_eq!(display_machine_image(&format!("{}:{}", c_arch_repo.0, c_arch_repo.1)), "arch-amd64/ubuntu:1");
+        assert_eq!(display_machine_image(&format!("{}:{}", c_arch_flag.0, c_arch_flag.1)), "ubuntu:1");
+        assert_eq!(display_machine_image("kiri-machine-distro/arch-amd64/ubuntu:24.04"), "ubuntu:24.04");
+
+        // IPv6 registry hosts (with and without port) encode collision-free, parse as valid OCI
+        // references, and round-trip losslessly through display_machine_image.
+        let c_v6_port = distro_cache_ref("[::1]:5000/team/dev", "1", Some("amd64")).unwrap();
+        let c_v6_noport = distro_cache_ref("[::1]/team/dev", "1", Some("amd64")).unwrap();
+        assert_ne!(c_v6_port, c_v6_noport);
+        let v6_port_full = format!("{}:{}", c_v6_port.0, c_v6_port.1);
+        let v6_noport_full = format!("{}:{}", c_v6_noport.0, c_v6_noport.1);
+        assert!(kiri_image::Reference::parse(&v6_port_full).is_ok(), "valid OCI ref: {v6_port_full}");
+        assert!(kiri_image::Reference::parse(&v6_noport_full).is_ok(), "valid OCI ref: {v6_noport_full}");
+        assert_eq!(display_machine_image(&v6_port_full), "[::1]:5000/team/dev:1");
+        assert_eq!(display_machine_image(&v6_noport_full), "[::1]/team/dev:1");
+
+        // Fail-safe: if a pre-existing mismatched image cannot be assigned a separate cache tag
+        // (e.g. digest-pinned ref), refuse before calling POST /images/create so original blobs
+        // cannot be overwritten or lost.
+        {
+            let uncacheable = parse_machine_image(
+                "ubuntu@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            );
+            let err = ensure_machine_image_with(
+                &uncacheable,
+                Some("amd64"),
+                |method, path, _| match (method, path) {
+                    ("GET", p) if p.starts_with("/images/") && p.ends_with("/json") => {
+                        Ok(resp(200, br#"{"Id":"sha256:existing-arm64","Architecture":"arm64"}"#))
+                    }
+                    other => panic!("must refuse before pulling uncacheable mismatched image: {other:?}"),
+                },
+                |_| panic!("must not invoke on_pull"),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("without a separate cache tag"), "{err}");
+        }
+
+        // Real kiri_image::Store test for IPv6 registry `[::1]:5000/team/dev:1`: foreign-arch pull
+        // pins, restores, and preserves original config and layer blobs intact.
+        {
+            let v6_img = parse_machine_image("[::1]:5000/team/dev:1");
+            let tmp = std::env::temp_dir().join(format!("kiri-mach-v6-store-{}", unique_tag_suffix()));
+            let store = kiri_image::Store::open(&tmp).unwrap();
+            let orig_layer = store.put_blob(b"v6-user-arm64-layer").unwrap();
+            let orig_cfg = store.put_blob(br#"{"architecture":"arm64","os":"linux"}"#).unwrap();
+            store
+                .put_image(kiri_image::Image {
+                    name: "[::1]:5000/team/dev:1".to_owned(),
+                    digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333".to_owned(),
+                    index_digest: None,
+                    config_digest: orig_cfg.clone(),
+                    layers: vec![kiri_image::Layer::new(
+                        orig_layer.clone(),
+                        19,
+                        "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                    )],
+                    size: 19,
+                    platform: "linux/arm64".to_owned(),
+                    created: String::new(),
+                    pulled_at: 0,
+                    config: Default::default(),
+                    mirror: None,
+                })
+                .unwrap();
+
+            let pct_decode = |s: &str| -> String {
+                let mut out = Vec::with_capacity(s.len());
+                let b = s.as_bytes();
+                let mut i = 0;
+                while i < b.len() {
+                    if b[i] == b'%' && i + 2 < b.len() {
+                        if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                            out.push(v);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    out.push(b[i]);
+                    i += 1;
+                }
+                String::from_utf8(out).unwrap()
+            };
+
+            let (resolved, pulled) = ensure_machine_image_with(
+                &v6_img,
+                Some("amd64"),
+                |method, path, _| {
+                    if method == "GET" && path.starts_with("/images/") && path.ends_with("/json") {
+                        let name = pct_decode(&path["/images/".len()..path.len() - "/json".len()]);
+                        let found = store
+                            .images()
+                            .unwrap()
+                            .into_iter()
+                            .find(|i| i.name == name || i.config_digest == name);
+                        return match found {
+                            Some(img) => {
+                                let arch = img.platform.split('/').nth(1).unwrap_or("");
+                                Ok(resp(
+                                    200,
+                                    serde_json::json!({"Id": img.config_digest, "Architecture": arch}).to_string().as_bytes(),
+                                ))
+                            }
+                            None => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                        };
+                    }
+                    if method == "POST" && path.starts_with("/images/create?") {
+                        let amd_layer = store.put_blob(b"v6-pulled-amd64-layer").unwrap();
+                        let amd_cfg = store.put_blob(br#"{"architecture":"amd64","os":"linux"}"#).unwrap();
+                        store
+                            .put_image(kiri_image::Image {
+                                name: "[::1]:5000/team/dev:1".to_owned(),
+                                digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444".to_owned(),
+                                index_digest: None,
+                                config_digest: amd_cfg,
+                                layers: vec![kiri_image::Layer::new(
+                                    amd_layer,
+                                    21,
+                                    "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                                )],
+                                size: 21,
+                                platform: "linux/amd64".to_owned(),
+                                created: String::new(),
+                                pulled_at: 0,
+                                config: Default::default(),
+                                mirror: None,
+                            })
+                            .unwrap();
+                        return Ok(resp(200, b"{\"status\":\"ok\"}\n"));
+                    }
+                    if method == "POST" && path.contains("/tag?") {
+                        let (prefix, query) = path.split_once("/tag?").unwrap();
+                        let src = pct_decode(&prefix["/images/".len()..]);
+                        let mut repo = String::new();
+                        let mut tag = String::new();
+                        for kv in query.split('&') {
+                            if let Some((k, v)) = kv.split_once('=') {
+                                match k {
+                                    "repo" => repo = pct_decode(v),
+                                    "tag" => tag = pct_decode(v),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let found = store
+                            .images()
+                            .unwrap()
+                            .into_iter()
+                            .find(|i| i.name == src || i.config_digest == src);
+                        return match found {
+                            Some(img) => {
+                                store.put_image(img.tagged(format!("{repo}:{tag}"))).unwrap();
+                                Ok(resp(201, b""))
+                            }
+                            None => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                        };
+                    }
+                    if method == "DELETE" && path.starts_with("/images/") {
+                        let name = pct_decode(&path["/images/".len()..]);
+                        let _ = store.remove_image(&name).unwrap();
+                        return Ok(resp(200, b"[]"));
+                    }
+                    panic!("unexpected v6 store call: {method} {path}");
+                },
+                |_| {},
+            )
+            .unwrap();
+            assert!(pulled);
+            assert_eq!(resolved, v6_port_full);
+            assert_eq!(display_machine_image(&resolved), "[::1]:5000/team/dev:1");
+            let imgs = store.images().unwrap();
+            let restored = imgs.iter().find(|i| i.name == "[::1]:5000/team/dev:1").expect("user IPv6 tag must survive");
+            assert_eq!(restored.config_digest, orig_cfg);
+            assert!(store.blob_size(&orig_cfg).is_some());
+            assert!(store.blob_size(&orig_layer).is_some());
+            assert!(!imgs.iter().any(|i| i.name.starts_with("kiri-machine-distro/backup:")));
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // Arch mismatch against a pre-existing user image pins a temporary backup tag before
+        // pulling, restores the user's tag from that backup, and cleans up the backup tag.
+        let ubuntu = parse_machine_image("ubuntu:24.04");
+        let mut restore_calls = Vec::new();
+        let mut raw_inspects = 0usize;
+        let mut backup_tag_seen: Option<String> = None;
+        let (amd_ref, amd_pulled) = ensure_machine_image_with(
+            &ubuntu,
+            Some("amd64"),
+            |method, path, _| {
+                restore_calls.push((method.to_owned(), path.to_owned()));
+                if method == "POST" && path.starts_with("/images/sha256%3Auser-arm64/tag?repo=kiri-machine-distro%2Fbackup&tag=") {
+                    let t = path.split("tag=").nth(1).unwrap().to_owned();
+                    backup_tag_seen = Some(t);
+                    return Ok(resp(201, b""));
+                }
+                if let Some(ref bt) = backup_tag_seen {
+                    let enc_backup = percent_encode_image_ref(&format!("kiri-machine-distro/backup:{bt}"));
+                    if method == "POST" && path == format!("/images/{enc_backup}/tag?repo=ubuntu&tag=24.04") {
+                        return Ok(resp(201, b""));
+                    }
+                    if method == "DELETE" && path == format!("/images/{enc_backup}") {
+                        return Ok(resp(200, b"[]"));
+                    }
+                }
+                match (method, path) {
+                    ("GET", "/images/kiri-machine-distro%2Farch%2Famd64%2Fr%2Fubuntu%3A24.04/json") => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                    ("GET", "/images/ubuntu%3A24.04/json") => {
+                        raw_inspects += 1;
+                        if raw_inspects == 1 {
+                            Ok(resp(200, br#"{"Id":"sha256:user-arm64","Architecture":"arm64"}"#))
+                        } else {
+                            Ok(resp(200, br#"{"Id":"sha256:pulled-amd64","Architecture":"amd64"}"#))
+                        }
+                    }
+                    ("POST", "/images/create?fromImage=ubuntu&tag=24.04&platform=linux%2Famd64") => Ok(resp(200, b"{\"status\":\"ok\"}\n")),
+                    ("POST", "/images/sha256%3Apulled-amd64/tag?repo=kiri-machine-distro%2Farch%2Famd64%2Fr%2Fubuntu&tag=24.04") => Ok(resp(201, b"")),
+                    other => panic!("unexpected call: {other:?}"),
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(amd_pulled);
+        assert_eq!(amd_ref, "kiri-machine-distro/arch/amd64/r/ubuntu:24.04");
+        let bt = backup_tag_seen.expect("must pin user's original image under temporary backup tag before pull");
+        let enc_bt = percent_encode_image_ref(&format!("kiri-machine-distro/backup:{bt}"));
+        assert!(
+            restore_calls.iter().any(|(m, p)| m == "POST" && p == &format!("/images/{enc_bt}/tag?repo=ubuntu&tag=24.04")),
+            "must restore user's original tag from backup pin after foreign-arch pull: {restore_calls:?}"
         );
+        assert!(
+            restore_calls.iter().any(|(m, p)| m == "DELETE" && p == &format!("/images/{enc_bt}")),
+            "must clean up temporary backup tag after restore: {restore_calls:?}"
+        );
+        assert!(
+            !restore_calls.iter().any(|(m, p)| m == "DELETE" && p == "/images/ubuntu%3A24.04"),
+            "must never delete user's tag: {restore_calls:?}"
+        );
+
+        // Real kiri_image::Store test: overwriting the user's only tag on a foreign-arch
+        // pull must preserve the original image's config and layers without Store GC loss.
+        {
+            let tmp = std::env::temp_dir().join(format!("kiri-mach-store-{}", unique_tag_suffix()));
+            let store = kiri_image::Store::open(&tmp).unwrap();
+            let orig_layer = store.put_blob(b"user-arm64-layer-bytes").unwrap();
+            let orig_cfg = store.put_blob(br#"{"architecture":"arm64","os":"linux"}"#).unwrap();
+            let orig_img = kiri_image::Image {
+                name: "ubuntu:24.04".to_owned(),
+                digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
+                index_digest: None,
+                config_digest: orig_cfg.clone(),
+                layers: vec![kiri_image::Layer::new(
+                    orig_layer.clone(),
+                    22,
+                    "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                )],
+                size: 22,
+                platform: "linux/arm64".to_owned(),
+                created: String::new(),
+                pulled_at: 0,
+                config: Default::default(),
+                mirror: None,
+            };
+            store.put_image(orig_img).unwrap();
+
+            let pct_decode = |s: &str| -> String {
+                let mut out = Vec::with_capacity(s.len());
+                let b = s.as_bytes();
+                let mut i = 0;
+                while i < b.len() {
+                    if b[i] == b'%' && i + 2 < b.len() {
+                        if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                            out.push(v);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    out.push(b[i]);
+                    i += 1;
+                }
+                String::from_utf8(out).unwrap()
+            };
+
+            let (resolved, pulled) = ensure_machine_image_with(
+                &ubuntu,
+                Some("amd64"),
+                |method, path, _| {
+                    if method == "GET" && path.starts_with("/images/") && path.ends_with("/json") {
+                        let name = pct_decode(&path["/images/".len()..path.len() - "/json".len()]);
+                        let found = store
+                            .images()
+                            .unwrap()
+                            .into_iter()
+                            .find(|i| i.name == name || i.config_digest == name);
+                        return match found {
+                            Some(img) => {
+                                let arch = img.platform.split('/').nth(1).unwrap_or("");
+                                Ok(resp(
+                                    200,
+                                    serde_json::json!({"Id": img.config_digest, "Architecture": arch}).to_string().as_bytes(),
+                                ))
+                            }
+                            None => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                        };
+                    }
+                    if method == "POST" && path == "/images/create?fromImage=ubuntu&tag=24.04&platform=linux%2Famd64" {
+                        let amd_layer = store.put_blob(b"pulled-amd64-layer-bytes").unwrap();
+                        let amd_cfg = store.put_blob(br#"{"architecture":"amd64","os":"linux"}"#).unwrap();
+                        store
+                            .put_image(kiri_image::Image {
+                                name: "ubuntu:24.04".to_owned(),
+                                digest: "sha256:2222222222222222222222222222222222222222222222222222222222222222".to_owned(),
+                                index_digest: None,
+                                config_digest: amd_cfg,
+                                layers: vec![kiri_image::Layer::new(
+                                    amd_layer,
+                                    24,
+                                    "application/vnd.oci.image.layer.v1.tar".to_owned(),
+                                )],
+                                size: 24,
+                                platform: "linux/amd64".to_owned(),
+                                created: String::new(),
+                                pulled_at: 0,
+                                config: Default::default(),
+                                mirror: None,
+                            })
+                            .unwrap();
+                        return Ok(resp(200, b"{\"status\":\"ok\"}\n"));
+                    }
+                    if method == "POST" && path.contains("/tag?") {
+                        let (prefix, query) = path.split_once("/tag?").unwrap();
+                        let src = pct_decode(&prefix["/images/".len()..]);
+                        let mut repo = String::new();
+                        let mut tag = String::new();
+                        for kv in query.split('&') {
+                            if let Some((k, v)) = kv.split_once('=') {
+                                match k {
+                                    "repo" => repo = pct_decode(v),
+                                    "tag" => tag = pct_decode(v),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let found = store
+                            .images()
+                            .unwrap()
+                            .into_iter()
+                            .find(|i| i.name == src || i.config_digest == src);
+                        return match found {
+                            Some(img) => {
+                                store.put_image(img.tagged(format!("{repo}:{tag}"))).unwrap();
+                                Ok(resp(201, b""))
+                            }
+                            None => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                        };
+                    }
+                    if method == "DELETE" && path.starts_with("/images/") {
+                        let name = pct_decode(&path["/images/".len()..]);
+                        let _ = store.remove_image(&name).unwrap();
+                        return Ok(resp(200, b"[]"));
+                    }
+                    panic!("unexpected store call: {method} {path}");
+                },
+                |_| {},
+            )
+            .unwrap();
+            assert!(pulled);
+            assert_eq!(resolved, "kiri-machine-distro/arch/amd64/r/ubuntu:24.04");
+            let imgs = store.images().unwrap();
+            let restored = imgs.iter().find(|i| i.name == "ubuntu:24.04").expect("user tag must remain");
+            assert_eq!(restored.config_digest, orig_cfg, "user tag must still point to original arm64 image");
+            assert_eq!(restored.platform, "linux/arm64");
+            assert!(store.blob_size(&orig_cfg).is_some(), "original config blob must survive pull");
+            assert!(store.blob_size(&orig_layer).is_some(), "original layer blob must survive pull");
+            let cached = imgs
+                .iter()
+                .find(|i| i.name == "kiri-machine-distro/arch/amd64/r/ubuntu:24.04")
+                .expect("cached amd64 image must exist");
+            assert_eq!(cached.platform, "linux/amd64");
+            assert!(
+                !imgs.iter().any(|i| i.name.starts_with("kiri-machine-distro/backup:")),
+                "temporary backup tag must be cleaned up: {imgs:?}"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // Cache-tag failure must STILL restore the user's original tag and return an error
+        // instead of leaving the wrong architecture on the user's tag or booting it.
+        {
+            let mut backup_tag: Option<String> = None;
+            let mut restored_ok = false;
+            let mut backup_deleted = false;
+            let mut inspects = 0usize;
+            let err = ensure_machine_image_with(
+                &ubuntu,
+                Some("amd64"),
+                |method, path, _| {
+                    if method == "POST" && path.starts_with("/images/sha256%3Auser-arm64/tag?repo=kiri-machine-distro%2Fbackup&tag=") {
+                        backup_tag = Some(path.split("tag=").nth(1).unwrap().to_owned());
+                        return Ok(resp(201, b""));
+                    }
+                    if let Some(ref bt) = backup_tag {
+                        let enc_b = percent_encode_image_ref(&format!("kiri-machine-distro/backup:{bt}"));
+                        if method == "POST" && path == format!("/images/{enc_b}/tag?repo=ubuntu&tag=24.04") {
+                            restored_ok = true;
+                            return Ok(resp(201, b""));
+                        }
+                        if method == "DELETE" && path == format!("/images/{enc_b}") {
+                            backup_deleted = true;
+                            return Ok(resp(200, b"[]"));
+                        }
+                    }
+                    match (method, path) {
+                        ("GET", "/images/kiri-machine-distro%2Farch%2Famd64%2Fr%2Fubuntu%3A24.04/json") => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                        ("GET", "/images/ubuntu%3A24.04/json") => {
+                            inspects += 1;
+                            if inspects == 1 {
+                                Ok(resp(200, br#"{"Id":"sha256:user-arm64","Architecture":"arm64"}"#))
+                            } else {
+                                Ok(resp(200, br#"{"Id":"sha256:pulled-amd64","Architecture":"amd64"}"#))
+                            }
+                        }
+                        ("POST", "/images/create?fromImage=ubuntu&tag=24.04&platform=linux%2Famd64") => Ok(resp(200, b"{\"status\":\"ok\"}\n")),
+                        ("POST", "/images/sha256%3Apulled-amd64/tag?repo=kiri-machine-distro%2Farch%2Famd64%2Fr%2Fubuntu&tag=24.04") => {
+                            Ok(resp(500, br#"{"message":"disk full"}"#))
+                        }
+                        other => panic!("unexpected call: {other:?}"),
+                    }
+                },
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(restored_ok, "must restore original tag even when cache tagging fails");
+            assert!(backup_deleted, "must remove backup tag once restore succeeds");
+            assert!(err.to_string().contains("failed to cache machine image"), "{err}");
+        }
+
+        // Failed restore must report the error and keep the temporary backup tag intact.
+        {
+            let mut backup_tag: Option<String> = None;
+            let mut backup_deleted = false;
+            let mut inspects = 0usize;
+            let err = ensure_machine_image_with(
+                &ubuntu,
+                Some("amd64"),
+                |method, path, _| {
+                    if method == "POST" && path.starts_with("/images/sha256%3Auser-arm64/tag?repo=kiri-machine-distro%2Fbackup&tag=") {
+                        backup_tag = Some(path.split("tag=").nth(1).unwrap().to_owned());
+                        return Ok(resp(201, b""));
+                    }
+                    if let Some(ref bt) = backup_tag {
+                        let enc_b = percent_encode_image_ref(&format!("kiri-machine-distro/backup:{bt}"));
+                        if method == "POST" && path == format!("/images/{enc_b}/tag?repo=ubuntu&tag=24.04") {
+                            return Ok(resp(500, br#"{"message":"restore boom"}"#));
+                        }
+                        if method == "DELETE" && path == format!("/images/{enc_b}") {
+                            backup_deleted = true;
+                            return Ok(resp(200, b"[]"));
+                        }
+                    }
+                    match (method, path) {
+                        ("GET", "/images/kiri-machine-distro%2Farch%2Famd64%2Fr%2Fubuntu%3A24.04/json") => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                        ("GET", "/images/ubuntu%3A24.04/json") => {
+                            inspects += 1;
+                            if inspects == 1 {
+                                Ok(resp(200, br#"{"Id":"sha256:user-arm64","Architecture":"arm64"}"#))
+                            } else {
+                                Ok(resp(200, br#"{"Id":"sha256:pulled-amd64","Architecture":"amd64"}"#))
+                            }
+                        }
+                        ("POST", "/images/create?fromImage=ubuntu&tag=24.04&platform=linux%2Famd64") => Ok(resp(200, b"{\"status\":\"ok\"}\n")),
+                        ("POST", "/images/sha256%3Apulled-amd64/tag?repo=kiri-machine-distro%2Farch%2Famd64%2Fr%2Fubuntu&tag=24.04") => Ok(resp(201, b"")),
+                        other => panic!("unexpected call: {other:?}"),
+                    }
+                },
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(!backup_deleted, "must keep backup tag when restore fails");
+            assert!(err.to_string().contains("backup kept at kiri-machine-distro/backup:"), "{err}");
+        }
+
+        // Failed post-pull inspection (`pulled_id = None`) must NOT blindly untag `source`.
+        {
+            let mut del_called = false;
+            let mut inspects = 0usize;
+            let (resolved, pulled) = ensure_machine_image_with(
+                &image,
+                None,
+                |method, path, _| match (method, path) {
+                    ("GET", "/images/ghcr.io%2Forg%2Fdevbox%3A1/json") => {
+                        inspects += 1;
+                        if inspects == 1 {
+                            Ok(resp(404, br#"{"message":"No such image"}"#))
+                        } else {
+                            Ok(resp(500, br#"{"message":"transient inspect failure"}"#))
+                        }
+                    }
+                    ("GET", "/images/kiri-machine-distro%2Fnative%2Fr%2Fghcr.io%2Forg%2Fdevbox%3A1/json") => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                    ("POST", "/images/create?fromImage=ghcr.io%2Forg%2Fdevbox&tag=1") => Ok(resp(200, b"{\"status\":\"ok\"}\n")),
+                    ("POST", "/images/ghcr.io%2Forg%2Fdevbox%3A1/tag?repo=kiri-machine-distro%2Fnative%2Fr%2Fghcr.io%2Forg%2Fdevbox&tag=1") => Ok(resp(201, b"")),
+                    ("DELETE", _) => {
+                        del_called = true;
+                        Ok(resp(200, b"[]"))
+                    }
+                    other => panic!("unexpected call: {other:?}"),
+                },
+                |_| {},
+            )
+            .unwrap();
+            assert!(pulled);
+            assert_eq!(resolved, "kiri-machine-distro/native/r/ghcr.io/org/devbox:1");
+            assert!(!del_called, "must never untag source when post-pull inspect failed");
+        }
+
+        // Custom local images and internal machine-base images accept both arm64 and amd64
+        // when arch is None (regardless of host CPU architecture), and missing internal
+        // machine images never attempt a remote pull.
+        for fixture_arch in ["arm64", "amd64"] {
+            let local_custom = parse_machine_image("my-local-foreign:dev");
+            let body = format!("{{\"Id\":\"sha256:local-{fixture_arch}\",\"Architecture\":\"{fixture_arch}\"}}").into_bytes();
+            let (r, p) = ensure_machine_image_with(
+                &local_custom,
+                None,
+                |method, path, _| match (method, path) {
+                    ("GET", "/images/my-local-foreign%3Adev/json") => Ok(resp(200, &body)),
+                    other => panic!("unexpected call for custom local {fixture_arch}: {other:?}"),
+                },
+                |_| panic!("must not pull local custom image"),
+            )
+            .unwrap();
+            assert!(!p);
+            assert_eq!(r, "my-local-foreign:dev");
+
+            let internal_base = parse_machine_image("kiri-machine-base/dev:restore-1");
+            let (rb, pb) = ensure_machine_image_with(
+                &internal_base,
+                None,
+                |method, path, _| match (method, path) {
+                    ("GET", "/images/kiri-machine-base%2Fdev%3Arestore-1/json") => Ok(resp(200, &body)),
+                    other => panic!("unexpected call for internal base {fixture_arch}: {other:?}"),
+                },
+                |_| panic!("must not pull internal machine base"),
+            )
+            .unwrap();
+            assert!(!pb);
+            assert_eq!(rb, "kiri-machine-base/dev:restore-1");
+        }
+        let missing_internal = parse_machine_image("kiri-machine-base/dev:missing");
+        let err = ensure_machine_image_with(
+            &missing_internal,
+            None,
+            |method, path, _| match (method, path) {
+                ("GET", "/images/kiri-machine-base%2Fdev%3Amissing/json") => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                other => panic!("must not pull missing internal machine image: {other:?}"),
+            },
+            |_| panic!("must not invoke on_pull for internal machine image"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not found locally"), "{err}");
+
+        // Concurrent user retag before cleanup must prevent untagging the user's replacement image.
+        let mut retag_calls = Vec::new();
+        let mut retag_inspects = 0usize;
+        let (retag_ref, _) = ensure_machine_image_with(
+            &image,
+            None,
+            |method, path, _| {
+                retag_calls.push((method.to_owned(), path.to_owned()));
+                match (method, path) {
+                    ("GET", "/images/ghcr.io%2Forg%2Fdevbox%3A1/json") => {
+                        retag_inspects += 1;
+                        match retag_inspects {
+                            1 => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                            2 => Ok(resp(200, br#"{"Id":"sha256:pulled1"}"#)),
+                            _ => Ok(resp(200, br#"{"Id":"sha256:user-replaced"}"#)),
+                        }
+                    }
+                    ("GET", "/images/kiri-machine-distro%2Fnative%2Fr%2Fghcr.io%2Forg%2Fdevbox%3A1/json") => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                    ("POST", "/images/create?fromImage=ghcr.io%2Forg%2Fdevbox&tag=1") => Ok(resp(200, b"{\"status\":\"ok\"}\n")),
+                    ("POST", "/images/sha256%3Apulled1/tag?repo=kiri-machine-distro%2Fnative%2Fr%2Fghcr.io%2Forg%2Fdevbox&tag=1") => Ok(resp(201, b"")),
+                    other => panic!("unexpected call: {other:?}"),
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(retag_ref, "kiri-machine-distro/native/r/ghcr.io/org/devbox:1");
+        assert!(!retag_calls.iter().any(|(m, _)| m == "DELETE"), "must not delete concurrently replaced user tag");
+
+        // Concurrent machine create race: if tagging fails (404 because sibling untagged raw),
+        // re-probing the cache ref succeeds cleanly instead of falling back to deleted raw tag.
+        let mut race_cache_hits = 0usize;
+        let (race_ref, _) = ensure_machine_image_with(
+            &image,
+            None,
+            |method, path, _| match (method, path) {
+                ("GET", "/images/ghcr.io%2Forg%2Fdevbox%3A1/json") => Ok(resp(404, br#"{"message":"No such image"}"#)),
+                ("GET", "/images/kiri-machine-distro%2Fnative%2Fr%2Fghcr.io%2Forg%2Fdevbox%3A1/json") => {
+                    race_cache_hits += 1;
+                    if race_cache_hits == 1 {
+                        Ok(resp(404, br#"{"message":"No such image"}"#))
+                    } else {
+                        Ok(resp(200, &host_arch_body))
+                    }
+                }
+                ("POST", "/images/create?fromImage=ghcr.io%2Forg%2Fdevbox&tag=1") => Ok(resp(200, b"{\"status\":\"ok\"}\n")),
+                ("POST", "/images/ghcr.io%2Forg%2Fdevbox%3A1/tag?repo=kiri-machine-distro%2Fnative%2Fr%2Fghcr.io%2Forg%2Fdevbox&tag=1") => {
+                    Ok(resp(404, br#"{"message":"No such image"}"#))
+                }
+                other => panic!("unexpected call: {other:?}"),
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(race_ref, "kiri-machine-distro/native/r/ghcr.io/org/devbox:1");
 
         let err = ensure_machine_image_with(
             &image,

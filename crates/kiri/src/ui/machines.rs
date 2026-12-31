@@ -34,6 +34,7 @@ const HOST_BRIDGE_SOCK: &str = "/run/host-services/host-bridge.sock";
 const SSH_MARKER: &str = "# Added by Kiri";
 const SNAP_REPO_PREFIX: &str = "kiri-machine-snap/";
 const BASE_REPO_PREFIX: &str = "kiri-machine-base/";
+const DISTRO_REPO_PREFIX: &str = "kiri-machine-distro/";
 
 const DISTROS: [(&str, &str); 7] = [
     ("ubuntu", "ubuntu:24.04"),
@@ -116,6 +117,300 @@ fn snapshot_repo(machine: &str) -> String {
 
 fn base_repo(machine: &str) -> String {
     format!("{BASE_REPO_PREFIX}{}", machine_repo_slug(machine))
+}
+
+const DISTRO_BACKUP_REPO: &str = "kiri-machine-distro/backup";
+
+fn is_internal_machine_repo(from_image: &str) -> bool {
+    from_image.starts_with(DISTRO_REPO_PREFIX)
+        || from_image.starts_with(BASE_REPO_PREFIX)
+        || from_image.starts_with(SNAP_REPO_PREFIX)
+}
+
+fn is_builtin_distro_repo(from_image: &str) -> bool {
+    let bare = from_image.strip_prefix("docker.io/library/").unwrap_or(from_image);
+    DISTROS
+        .iter()
+        .any(|(_, img)| img.rsplit_once(':').map_or(*img, |(r, _)| r) == bare)
+}
+
+fn is_intel_only_repo(from_image: &str) -> bool {
+    matches!(from_image, "archlinux" | "docker.io/library/archlinux")
+}
+
+fn host_linux_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" }
+}
+
+fn effective_want_arch<'a>(from_image: &str, arch: Option<&'a str>) -> Option<&'a str> {
+    if let Some(a) = arch.filter(|a| !a.is_empty()) {
+        return Some(a.strip_prefix("linux/").unwrap_or(a));
+    }
+    if is_builtin_distro_repo(from_image) && !is_intel_only_repo(from_image) {
+        Some(host_linux_arch())
+    } else {
+        None
+    }
+}
+
+fn valid_cache_path_seg(s: &str) -> bool {
+    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let valid_sep = |sep: &str| matches!(sep, "." | "_" | "__") || (!sep.is_empty() && sep.bytes().all(|b| b == b'-'));
+    !s.is_empty()
+        && s.as_bytes().first().is_some_and(|&b| alnum(b))
+        && s.as_bytes().last().is_some_and(|&b| alnum(b))
+        && s.split(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            .filter(|sep| !sep.is_empty())
+            .all(valid_sep)
+}
+
+fn encode_ipv6_hex(ip: &str) -> String {
+    let mut out = String::with_capacity(ip.len() * 2);
+    for b in ip.bytes() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn distro_cache_ref(from_image: &str, tag: &str, arch: Option<&str>) -> Option<(String, String)> {
+    if from_image.is_empty()
+        || tag.is_empty()
+        || tag.starts_with("sha256:")
+        || from_image.starts_with("sha256:")
+        || from_image.starts_with(DISTRO_REPO_PREFIX)
+        || from_image.starts_with(BASE_REPO_PREFIX)
+        || from_image.starts_with(SNAP_REPO_PREFIX)
+        || from_image.chars().any(|c| c.is_ascii_uppercase() || c.is_whitespace())
+    {
+        return None;
+    }
+    let scope = match arch.filter(|a| !a.is_empty()) {
+        Some(raw) => {
+            let norm = raw.strip_prefix("linux/").unwrap_or(raw).to_ascii_lowercase();
+            if !valid_cache_path_seg(&norm) {
+                return None;
+            }
+            format!("arch/{norm}")
+        }
+        None => "native".to_owned(),
+    };
+    let mut parts = from_image.split('/');
+    let first = parts.next()?;
+    let rest: Vec<&str> = parts.collect();
+    if !rest.iter().all(|seg| valid_cache_path_seg(seg)) {
+        return None;
+    }
+    let encoded_repo = if let Some(after_open) = first.strip_prefix('[') {
+        let (ip, after) = after_open.split_once(']')?;
+        if rest.is_empty() || ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let hex = encode_ipv6_hex(ip);
+        if after.is_empty() {
+            format!("v6/{hex}/{}", rest.join("/"))
+        } else if let Some(port) = after.strip_prefix(':') {
+            if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            format!("p6/{port}/{hex}/{}", rest.join("/"))
+        } else {
+            return None;
+        }
+    } else if let Some((host, port)) = first.split_once(':') {
+        if rest.is_empty()
+            || !valid_cache_path_seg(host)
+            || port.is_empty()
+            || port.len() > 5
+            || !port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        format!("p/{port}/{host}/{}", rest.join("/"))
+    } else {
+        if !valid_cache_path_seg(first) {
+            return None;
+        }
+        if rest.is_empty() {
+            format!("r/{first}")
+        } else {
+            format!("r/{first}/{}", rest.join("/"))
+        }
+    };
+    Some((format!("{DISTRO_REPO_PREFIX}{scope}/{encoded_repo}"), tag.to_owned()))
+}
+
+fn image_arch_matches(r: &client::Response, from_image: &str, arch: Option<&str>) -> bool {
+    let want = effective_want_arch(from_image, arch);
+    let got = r.json()["Architecture"].as_str().map(str::to_owned);
+    !matches!((want, got.as_deref()), (Some(w), Some(g)) if !g.is_empty() && w != g)
+}
+
+fn pull_image_lock(key: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.entry(key.to_owned()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
+
+fn pin_orig_image_backup_with<F>(old_id: &str, req: &mut F) -> io::Result<String>
+where
+    F: FnMut(&str, &str, Option<&Value>) -> io::Result<client::Response>,
+{
+    let backup_tag = unique_tag_suffix();
+    let backup_ref = format!("{DISTRO_BACKUP_REPO}:{backup_tag}");
+    let pin_path = format!(
+        "/images/{}/tag?repo={}&tag={}",
+        urlish(old_id),
+        urlish(DISTRO_BACKUP_REPO),
+        urlish(&backup_tag)
+    );
+    let r = req("POST", &pin_path, None)?;
+    if r.ok() {
+        Ok(backup_ref)
+    } else {
+        Err(io::Error::other(format!(
+            "failed to preserve existing image before pull: {}",
+            r.error()
+        )))
+    }
+}
+
+fn restore_orig_image_backup_with<F>(
+    source: &str,
+    from_image: &str,
+    source_tag: &str,
+    old_id: &str,
+    backup_ref: &str,
+    cur_id: Option<&str>,
+    req: &mut F,
+) -> io::Result<()>
+where
+    F: FnMut(&str, &str, Option<&Value>) -> io::Result<client::Response>,
+{
+    if cur_id == Some(old_id) {
+        let _ = req("DELETE", &format!("/images/{}", urlish(backup_ref)), None);
+        return Ok(());
+    }
+    let restore_path = format!(
+        "/images/{}/tag?repo={}&tag={}",
+        urlish(backup_ref),
+        urlish(from_image),
+        urlish(source_tag)
+    );
+    match req("POST", &restore_path, None) {
+        Ok(r) if r.ok() => {
+            let _ = req("DELETE", &format!("/images/{}", urlish(backup_ref)), None);
+            Ok(())
+        }
+        Ok(r) => Err(io::Error::other(format!(
+            "failed to restore existing image {source} (backup kept at {backup_ref}): {}",
+            r.error()
+        ))),
+        Err(e) => Err(io::Error::other(format!(
+            "failed to restore existing image {source} (backup kept at {backup_ref}): {e}"
+        ))),
+    }
+}
+
+fn tag_into_machine_cache_with<F>(
+    source: &str,
+    from_image: &str,
+    source_tag: &str,
+    cache_repo: &str,
+    cache_tag: &str,
+    arch: Option<&str>,
+    orig_raw_id: Option<&str>,
+    backup_ref: Option<&str>,
+    untag_if_new: bool,
+    req: &mut F,
+) -> io::Result<String>
+where
+    F: FnMut(&str, &str, Option<&Value>) -> io::Result<client::Response>,
+{
+    let cache_full = format!("{cache_repo}:{cache_tag}");
+    let pulled_id = if untag_if_new || backup_ref.is_some() {
+        req("GET", &format!("/images/{}/json", urlish(source)), None)
+            .ok()
+            .filter(|r| r.status == 200)
+            .and_then(|r| r.json()["Id"].as_str().map(str::to_owned))
+    } else {
+        None
+    };
+    let tag_source = pulled_id.as_deref().unwrap_or(source);
+    let tag_path = format!(
+        "/images/{}/tag?repo={}&tag={}",
+        urlish(tag_source),
+        urlish(cache_repo),
+        urlish(cache_tag)
+    );
+    let tag_ok = req("POST", &tag_path, None).is_ok_and(|r| r.ok());
+    let cache_ready = if tag_ok {
+        true
+    } else {
+        req("GET", &format!("/images/{}/json", urlish(&cache_full)), None)
+            .is_ok_and(|r| r.status == 200 && image_arch_matches(&r, from_image, arch))
+    };
+
+    if let (Some(old_id), Some(bref)) = (orig_raw_id, backup_ref) {
+        restore_orig_image_backup_with(source, from_image, source_tag, old_id, bref, pulled_id.as_deref(), req)?;
+    } else if untag_if_new && cache_ready {
+        let still_ours = match pulled_id.as_deref() {
+            Some(pid) => req("GET", &format!("/images/{}/json", urlish(source)), None)
+                .ok()
+                .filter(|r| r.status == 200)
+                .and_then(|r| r.json()["Id"].as_str().map(|id| id == pid))
+                .unwrap_or(false),
+            None => false,
+        };
+        if still_ours {
+            let _ = req("DELETE", &format!("/images/{}", urlish(source)), None);
+        }
+    }
+
+    if cache_ready {
+        Ok(cache_full)
+    } else if backup_ref.is_some() {
+        Err(io::Error::other(format!("failed to cache machine image {cache_full}")))
+    } else {
+        Ok(source.to_owned())
+    }
+}
+
+fn pin_orig_image_backup(old_id: &str) -> io::Result<String> {
+    pin_orig_image_backup_with(old_id, &mut |m, p, b| client::request(m, p, b))
+}
+
+fn restore_orig_image_backup(source: &str, from_image: &str, source_tag: &str, old_id: &str, backup_ref: &str, cur_id: Option<&str>) -> io::Result<()> {
+    restore_orig_image_backup_with(source, from_image, source_tag, old_id, backup_ref, cur_id, &mut |m, p, b| {
+        client::request(m, p, b)
+    })
+}
+
+fn tag_into_machine_cache(
+    source: &str,
+    from_image: &str,
+    source_tag: &str,
+    cache_repo: &str,
+    cache_tag: &str,
+    arch: Option<&str>,
+    orig_raw_id: Option<&str>,
+    backup_ref: Option<&str>,
+    untag_if_new: bool,
+) -> io::Result<String> {
+    tag_into_machine_cache_with(
+        source,
+        from_image,
+        source_tag,
+        cache_repo,
+        cache_tag,
+        arch,
+        orig_raw_id,
+        backup_ref,
+        untag_if_new,
+        &mut |m, p, b| client::request(m, p, b),
+    )
 }
 
 fn snapshot_ref(machine: &str, snap: &str) -> String {
@@ -1298,6 +1593,21 @@ fn emit_info(emit: fn(String)) {
         .map(|b| b / (1024 * 1024))
         .filter(|&m| m >= 1024)
         .unwrap_or(65536);
+    #[cfg(windows)]
+    let disk_path = crate::storage::current_vhdx().to_string_lossy().into_owned();
+    #[cfg(not(windows))]
+    let disk_path = storage
+        .as_ref()
+        .and_then(|s| s["path"].as_str())
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            if cfg!(target_os = "macos") {
+                format!("{}/vm/data.img", p.trim_end_matches('/'))
+            } else {
+                p.to_owned()
+            }
+        })
+        .unwrap_or_default();
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
         "x86_64" => "amd64",
@@ -1311,6 +1621,7 @@ fn emit_info(emit: fn(String)) {
             "hostHome": host_home_for(&user),
             "ownHome": own_home_for(&user),
             "hostDir": homes_dir(),
+            "diskPath": disk_path,
             "wsl": is_wsl_env(),
             "arch": arch,
             "cpus": cpus,
@@ -1736,69 +2047,19 @@ fn create_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
         }
     } else {
         let (full, from_image, tag) = parse_image_ref(&pick);
-        let inspect_path = format!("/images/{}/json", urlish(&full));
-        let needs_pull = match client::request("GET", &inspect_path, None) {
-            Ok(r) if r.status == 200 => {
-                let want = arch.map(|a| a.strip_prefix("linux/").unwrap_or(a));
-                let got = r.json()["Architecture"].as_str().map(str::to_owned);
-                match (want, got.as_deref()) {
-                    (Some(w), Some(g)) if !g.is_empty() && w != g => true,
-                    _ => false,
-                }
-            }
-            Ok(r) if r.status == 404 => true,
-            Ok(r) => {
-                let msg = r.error();
-                let (s, what, why, kind) = classify_error(&msg, &name, &full);
-                emit_fail(emit, &name, s, &what, &why, kind);
-                return;
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                let (s, what, why, kind) = classify_error(&msg, &name, &full);
-                emit_fail(emit, &name, s, &what, &why, kind);
-                return;
-            }
-        };
-        if !needs_pull {
-            full
-        } else {
-            emit_progress(emit, &name, "Downloading 0%", Some(0));
-            let mut pull_path = format!("/images/create?fromImage={}&tag={}", urlish(&from_image), urlish(&tag));
-            if let Some(a) = arch {
-                pull_path.push_str(&format!("&platform={}", urlish(&format!("linux/{a}"))));
-            }
-            let mut layers: HashMap<String, (u64, u64)> = HashMap::new();
-            let mut last_pct: u32 = 0;
-            let mut pull_err: Option<String> = None;
-            let res = pull_stream(&pull_path, |ev| {
-                if let Some(e) = ev["error"].as_str() {
-                    pull_err = Some(e.to_owned());
-                    return;
-                }
-                let id = ev["id"].as_str().unwrap_or("");
-                if !id.is_empty()
-                    && let Some(detail) = ev["progressDetail"].as_object()
-                {
-                    let cur = detail.get("current").and_then(Value::as_u64).unwrap_or(0);
-                    let tot = detail.get("total").and_then(Value::as_u64).unwrap_or(0);
-                    if tot > 0 {
-                        layers.insert(id.to_owned(), (cur.min(tot), tot));
-                        let (sum_cur, sum_tot) = layers.values().fold((0u64, 0u64), |(c, t), (a, b)| (c + a, t + b));
-                        if sum_tot > 0 {
-                            let pct = ((sum_cur * 100) / sum_tot).min(99) as u32;
-                            if pct > last_pct {
-                                last_pct = pct;
-                                emit_progress(emit, &name, &format!("Downloading {pct}%"), Some(pct));
-                            }
-                        }
-                    }
-                }
-            });
-            match res {
-                Ok(code) if (200..300).contains(&code) && pull_err.is_none() => full,
-                Ok(_) => {
-                    let msg = pull_err.unwrap_or_else(|| format!("Failed to download {full}"));
+        let cache = distro_cache_ref(&from_image, &tag, arch);
+        let cache_full = cache.as_ref().map(|(r, t)| format!("{r}:{t}"));
+        let builtin = is_builtin_distro_repo(&from_image);
+        let img_lock = pull_image_lock(&full);
+        let _img_guard = img_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut cached_hit: Option<String> = None;
+        if (builtin || arch.is_some()) && let Some(ref cf) = cache_full {
+            match client::request("GET", &format!("/images/{}/json", urlish(cf)), None) {
+                Ok(r) if r.status == 200 && image_arch_matches(&r, &from_image, arch) => cached_hit = Some(cf.clone()),
+                Ok(r) if r.status == 200 || r.status == 404 => {}
+                Ok(r) => {
+                    let msg = r.error();
                     let (s, what, why, kind) = classify_error(&msg, &name, &full);
                     emit_fail(emit, &name, s, &what, &why, kind);
                     return;
@@ -1808,6 +2069,178 @@ fn create_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
                     let (s, what, why, kind) = classify_error(&msg, &name, &full);
                     emit_fail(emit, &name, s, &what, &why, kind);
                     return;
+                }
+            }
+        }
+
+        if let Some(hit) = cached_hit {
+            hit
+        } else {
+            let inspect_path = format!("/images/{}/json", urlish(&full));
+            let (had_raw, orig_raw_id, needs_pull) = match client::request("GET", &inspect_path, None) {
+                Ok(r) if r.status == 200 => {
+                    let orig_id = r.json()["Id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                    (true, orig_id, !image_arch_matches(&r, &from_image, arch))
+                }
+                Ok(r) if r.status == 404 => (false, None, true),
+                Ok(r) => {
+                    let msg = r.error();
+                    let (s, what, why, kind) = classify_error(&msg, &name, &full);
+                    emit_fail(emit, &name, s, &what, &why, kind);
+                    return;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let (s, what, why, kind) = classify_error(&msg, &name, &full);
+                    emit_fail(emit, &name, s, &what, &why, kind);
+                    return;
+                }
+            };
+            if !needs_pull {
+                if builtin && let Some((ref c_repo, ref c_tag)) = cache {
+                    match tag_into_machine_cache(&full, &from_image, &tag, c_repo, c_tag, arch, None, None, false) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let (s, what, why, kind) = classify_error(&msg, &name, &full);
+                            emit_fail(emit, &name, s, &what, &why, kind);
+                            return;
+                        }
+                    }
+                } else {
+                    full
+                }
+            } else if is_internal_machine_repo(&from_image) {
+                emit_fail(emit, &name, "Image not found", "Machine image not found", &format!("The local machine image {full} is no longer present."), "other");
+                return;
+            } else {
+                let mut custom_cache_hit: Option<String> = None;
+                if !(builtin || arch.is_some()) && let Some(ref cf) = cache_full {
+                    if let Ok(r) = client::request("GET", &format!("/images/{}/json", urlish(cf)), None)
+                        && r.status == 200
+                        && image_arch_matches(&r, &from_image, arch)
+                    {
+                        custom_cache_hit = Some(cf.clone());
+                    }
+                }
+                if let Some(hit) = custom_cache_hit {
+                    hit
+                } else {
+                    if cache.is_none() && orig_raw_id.is_some() {
+                        emit_fail(
+                            emit,
+                            &name,
+                            "Image conflict",
+                            "Refused to overwrite existing local image",
+                            &format!("Refusing to pull {full} over an existing local image without a separate cache tag."),
+                            "other",
+                        );
+                        return;
+                    }
+                    let backup_ref = if cache.is_some()
+                        && let Some(ref old_id) = orig_raw_id
+                    {
+                        match pin_orig_image_backup(old_id) {
+                            Ok(bref) => Some(bref),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let (s, what, why, kind) = classify_error(&msg, &name, &full);
+                                emit_fail(emit, &name, s, &what, &why, kind);
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    emit_progress(emit, &name, "Downloading 0%", Some(0));
+                    let mut pull_path = format!("/images/create?fromImage={}&tag={}", urlish(&from_image), urlish(&tag));
+                    if let Some(a) = arch {
+                        pull_path.push_str(&format!("&platform={}", urlish(&format!("linux/{a}"))));
+                    }
+                    let mut layers: HashMap<String, (u64, u64)> = HashMap::new();
+                    let mut last_pct: u32 = 0;
+                    let mut pull_err: Option<String> = None;
+                    let res = pull_stream(&pull_path, |ev| {
+                        if let Some(e) = ev["error"].as_str() {
+                            pull_err = Some(e.to_owned());
+                            return;
+                        }
+                        let id = ev["id"].as_str().unwrap_or("");
+                        if !id.is_empty()
+                            && let Some(detail) = ev["progressDetail"].as_object()
+                        {
+                            let cur = detail.get("current").and_then(Value::as_u64).unwrap_or(0);
+                            let tot = detail.get("total").and_then(Value::as_u64).unwrap_or(0);
+                            if tot > 0 {
+                                layers.insert(id.to_owned(), (cur.min(tot), tot));
+                                let (sum_cur, sum_tot) = layers.values().fold((0u64, 0u64), |(c, t), (a, b)| (c + a, t + b));
+                                if sum_tot > 0 {
+                                    let pct = ((sum_cur * 100) / sum_tot).min(99) as u32;
+                                    if pct > last_pct {
+                                        last_pct = pct;
+                                        emit_progress(emit, &name, &format!("Downloading {pct}%"), Some(pct));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    match res {
+                        Ok(code) if (200..300).contains(&code) && pull_err.is_none() => {
+                            if let Some((ref c_repo, ref c_tag)) = cache {
+                                match tag_into_machine_cache(
+                                    &full,
+                                    &from_image,
+                                    &tag,
+                                    c_repo,
+                                    c_tag,
+                                    arch,
+                                    orig_raw_id.as_deref(),
+                                    backup_ref.as_deref(),
+                                    !had_raw,
+                                ) {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        let (s, what, why, kind) = classify_error(&msg, &name, &full);
+                                        emit_fail(emit, &name, s, &what, &why, kind);
+                                        return;
+                                    }
+                                }
+                            } else {
+                                full
+                            }
+                        }
+                        Ok(_) => {
+                            let mut msg = pull_err.unwrap_or_else(|| format!("Failed to download {full}"));
+                            if let (Some(old_id), Some(bref)) = (orig_raw_id.as_deref(), backup_ref.as_deref()) {
+                                let cur_id = client::request("GET", &inspect_path, None)
+                                    .ok()
+                                    .filter(|r| r.status == 200)
+                                    .and_then(|r| r.json()["Id"].as_str().map(str::to_owned));
+                                if let Err(re) = restore_orig_image_backup(&full, &from_image, &tag, old_id, bref, cur_id.as_deref()) {
+                                    msg = format!("{msg}; {re}");
+                                }
+                            }
+                            let (s, what, why, kind) = classify_error(&msg, &name, &full);
+                            emit_fail(emit, &name, s, &what, &why, kind);
+                            return;
+                        }
+                        Err(e) => {
+                            let mut msg = e.to_string();
+                            if let (Some(old_id), Some(bref)) = (orig_raw_id.as_deref(), backup_ref.as_deref()) {
+                                let cur_id = client::request("GET", &inspect_path, None)
+                                    .ok()
+                                    .filter(|r| r.status == 200)
+                                    .and_then(|r| r.json()["Id"].as_str().map(str::to_owned));
+                                if let Err(re) = restore_orig_image_backup(&full, &from_image, &tag, old_id, bref, cur_id.as_deref()) {
+                                    msg = format!("{msg}; {re}");
+                                }
+                            }
+                            let (s, what, why, kind) = classify_error(&msg, &name, &full);
+                            emit_fail(emit, &name, s, &what, &why, kind);
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -3987,5 +4420,84 @@ mod tests {
         assert!(mount_conflicts_with_ssh_keys("/home/ada/.ssh/authorized_keys", "/home/ada"));
         assert!(!mount_conflicts_with_ssh_keys("/workspace", "/home/ada"));
         assert!(!mount_conflicts_with_ssh_keys("/home2", "/home/ada"));
+
+        // Verify UI machine image arch matching & backup/restore safety mirrors CLI.
+        assert_eq!(effective_want_arch("ubuntu", None), Some(host_linux_arch()));
+        assert_eq!(effective_want_arch("archlinux", None), None);
+        assert_eq!(effective_want_arch("my-local-foreign", None), None);
+        assert_eq!(effective_want_arch("kiri-machine-base/dev", None), None);
+        assert_eq!(effective_want_arch("my-local-foreign", Some("amd64")), Some("amd64"));
+        assert!(is_internal_machine_repo("kiri-machine-base/dev"));
+        assert!(is_internal_machine_repo("kiri-machine-snap/dev"));
+        assert!(is_internal_machine_repo("kiri-machine-distro/native/r/ubuntu"));
+        assert!(!is_internal_machine_repo("ubuntu"));
+        let v6_cache = distro_cache_ref("[::1]:5000/team/dev", "1", Some("amd64")).unwrap();
+        assert_eq!(v6_cache.0, "kiri-machine-distro/arch/amd64/p6/5000/3a3a31/team/dev");
+        assert_eq!(v6_cache.1, "1");
+        assert_ne!(v6_cache, distro_cache_ref("[::1]/team/dev", "1", Some("amd64")).unwrap());
+
+        let mk_resp = |status: u16, body: &[u8]| client::Response {
+            status,
+            body: body.to_vec(),
+        };
+        // Failed post-pull inspect must not untag `source`.
+        let mut del_seen = false;
+        let resolved = tag_into_machine_cache_with(
+            "ghcr.io/org/devbox:1",
+            "ghcr.io/org/devbox",
+            "1",
+            "kiri-machine-distro/native/r/ghcr.io/org/devbox",
+            "1",
+            None,
+            None,
+            None,
+            true,
+            &mut |m, p, _| match (m, p) {
+                ("GET", "/images/ghcr.io%2Forg%2Fdevbox%3A1/json") => Ok(mk_resp(500, br#"{"message":"fail"}"#)),
+                ("POST", p) if p.contains("/tag?") => Ok(mk_resp(201, b"")),
+                ("DELETE", _) => {
+                    del_seen = true;
+                    Ok(mk_resp(200, b"[]"))
+                }
+                other => panic!("unexpected UI call: {other:?}"),
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved, "kiri-machine-distro/native/r/ghcr.io/org/devbox:1");
+        assert!(!del_seen, "UI helper must never untag when post-pull inspect fails");
+
+        // Cache-tag failure must still restore original tag from backup pin and error.
+        let mut restored = false;
+        let mut cleaned = false;
+        let err = tag_into_machine_cache_with(
+            "ubuntu:24.04",
+            "ubuntu",
+            "24.04",
+            "kiri-machine-distro/arch/amd64/r/ubuntu",
+            "24.04",
+            Some("amd64"),
+            Some("sha256:orig"),
+            Some("kiri-machine-distro/backup:b1"),
+            false,
+            &mut |m, p, _| match (m, p) {
+                ("GET", "/images/ubuntu%3A24.04/json") => Ok(mk_resp(200, br#"{"Id":"sha256:pulled"}"#)),
+                ("GET", "/images/kiri-machine-distro%2Farch%2Famd64%2Fr%2Fubuntu%3A24.04/json") => Ok(mk_resp(404, br#"{"message":"No such image"}"#)),
+                ("POST", "/images/sha256%3Apulled/tag?repo=kiri-machine-distro%2Farch%2Famd64%2Fr%2Fubuntu&tag=24.04") => {
+                    Ok(mk_resp(500, br#"{"message":"disk full"}"#))
+                }
+                ("POST", "/images/kiri-machine-distro%2Fbackup%3Ab1/tag?repo=ubuntu&tag=24.04") => {
+                    restored = true;
+                    Ok(mk_resp(201, b""))
+                }
+                ("DELETE", "/images/kiri-machine-distro%2Fbackup%3Ab1") => {
+                    cleaned = true;
+                    Ok(mk_resp(200, b"[]"))
+                }
+                other => panic!("unexpected UI restore call: {other:?}"),
+            },
+        )
+        .unwrap_err();
+        assert!(restored && cleaned);
+        assert!(err.to_string().contains("failed to cache machine image"), "{err}");
     }
 }

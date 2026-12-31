@@ -479,13 +479,13 @@ t("Split regressions: Compose Start/Stop & drafts, Builds rerenderScan, Machines
   eq(!!$("content").querySelector(".sp-list"), true, "rerenderScan keeps Split Builds list");
   eq(!!$("content").querySelector("table"), false, "rerenderScan does not replace Split list with Table");
 
-  // 4. Machines re-select keeps Logs tab; Browse files keeps Split on Windows/Linux; external delete clears pane and restores full-page toolbar.
+  // 4. Machines re-select keeps active tab; Browse files keeps Split on Windows/Linux; external delete clears pane and restores full-page toolbar.
   show("machines");
   $("content").querySelector('.sp-item[data-spkey="dev"]').click();
-  $("dr-pane").querySelector('[data-m="tab"][data-tab="logs"]').click();
-  eq(mach.tab, "logs", "machine switched to logs tab");
+  $("dr-pane").querySelector('[data-m="tab"][data-tab="ports"]').click();
+  eq(mach.tab, "ports", "machine switched to ports tab");
   $("content").querySelector('.sp-item[data-spkey="dev"]').click();
-  eq(mach.tab, "logs", "re-selecting open machine preserves logs tab");
+  eq(mach.tab, "ports", "re-selecting open machine preserves ports tab");
   if (WIN || LINUX) {
     openMachine("dev", "files", { drawer: true });
     eq(ui.drawer.full, false, "Browse files stays in Split pane");

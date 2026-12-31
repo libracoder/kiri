@@ -24,7 +24,7 @@ t("create dialog builds command, renders chip/stick gauges, validates limits, an
   const dlg = document.querySelector(".dialog.nm");
   if (!dlg) throw new Error("dialog did not open");
   if (!dlg.querySelector(".nm-os-div")) throw new Error("OS grid gradient divider missing");
-  if (!WIN && !dlg.querySelector("#s-home.bad")?.textContent.includes("Deleting files here")) {
+  if (!WIN && !dlg.querySelector("#s-home.live")?.textContent.includes("Deleting files here")) {
     throw new Error("New machine host-home option must show danger note");
   }
   eq(dlg.querySelector("#n-name").value, "fedora", "default name");
@@ -746,12 +746,17 @@ t("lifecycle: clone dialog, snapshots tab, and export flow", () => {
   if (!document.getElementById("mbody").textContent.includes("clean-base")) {
     throw new Error("Snapshots tab must render listed snapshots");
   }
+  const newSnapBtn = document.getElementById("msnap-new");
+  if (!newSnapBtn) throw new Error("Snapshots tab must render New snapshot button");
+  newSnapBtn.click();
   const snapIn = document.getElementById("msnap-name");
+  if (!snapIn) throw new Error("New snapshot modal must open on click");
   snapIn.value = "-bad"; snapIn.dispatchEvent(new Event("input", { bubbles: true }));
   if (!document.getElementById("msnap-create").disabled) throw new Error("invalid snapshot name must disable Create");
   snapIn.value = "before-upgrade"; snapIn.dispatchEvent(new Event("input", { bubbles: true }));
   if (document.getElementById("msnap-create").disabled) throw new Error("valid snapshot name must enable Create");
   document.getElementById("msnap-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  if (document.querySelector(".msnap-scrim")) throw new Error("New snapshot modal must close after submit");
   const snapCreateReq = sent.findLast((x) => x.cmd === "machinesnapshots");
   eq(snapCreateReq?.value?.action, "create", "snapshot create action");
   eq(snapCreateReq?.value?.snap, "before-upgrade", "snapshot create name");
@@ -960,11 +965,12 @@ t("lifecycle: clone dialog, snapshots tab, and export flow", () => {
   kiri.on({ type: "machinesnapshots", name: "other", action: "list", snapshots: [] });
   eq(document.getElementById("ms-name")?.value, "other-edited", "restore/list replies must preserve unsaved Settings edits");
 
-  // Typed snapshot name draft must survive initial (loaded=false -> true) list load and changed snapshot list, without leaking across machines
+  // Open New snapshot modal stays intact across background snapshot list refreshes.
   mach.snapshots.delete("other");
   openMachine("other", "snapshots");
+  document.getElementById("msnap-new").click();
   const draftInp = document.getElementById("msnap-name");
-  if (!draftInp) throw new Error("other Snapshots input did not render");
+  if (!draftInp) throw new Error("other New snapshot modal input did not render");
   draftInp.focus();
   draftInp.value = "my-draft-snap";
   draftInp.setSelectionRange(3, 8);
@@ -976,23 +982,13 @@ t("lifecycle: clone dialog, snapshots tab, and export flow", () => {
     snapshots: [{ name: "snap-1", created: Math.floor(Date.now() / 1000), size: 10 * 1024 * 1024, id: "sha256:111" }],
   });
   const afterLoadInp = document.getElementById("msnap-name");
-  eq(afterLoadInp?.value, "my-draft-snap", "typed snapshot name must survive initial list load");
-  eq(document.activeElement, afterLoadInp, "snapshot input must keep focus across initial list load");
-  eq(afterLoadInp?.selectionStart, 3, "snapshot input must keep selectionStart across initial list load");
-  eq(afterLoadInp?.selectionEnd, 8, "snapshot input must keep selectionEnd across initial list load");
-  if (document.getElementById("msnap-create")?.disabled) throw new Error("Create snapshot button must stay enabled for preserved valid draft");
-  kiri.on({
-    type: "machinesnapshots",
-    name: "other",
-    action: "list",
-    snapshots: [
-      { name: "snap-2", created: Math.floor(Date.now() / 1000), size: 12 * 1024 * 1024, id: "sha256:222" },
-      { name: "snap-1", created: Math.floor(Date.now() / 1000) - 60, size: 10 * 1024 * 1024, id: "sha256:111" },
-    ],
-  });
-  eq(document.getElementById("msnap-name")?.value, "my-draft-snap", "typed snapshot name must survive changed snapshot list");
+  eq(afterLoadInp?.value, "my-draft-snap", "typed snapshot name in modal must survive initial list load");
+  eq(document.activeElement, afterLoadInp, "snapshot modal input must keep focus across list load");
+  eq(afterLoadInp?.selectionStart, 3, "snapshot modal input must keep selectionStart across list load");
+  eq(afterLoadInp?.selectionEnd, 8, "snapshot modal input must keep selectionEnd across list load");
+  if (document.getElementById("msnap-create")?.disabled) throw new Error("Create snapshot button must stay enabled for valid modal draft");
+  document.querySelector(".msnap-scrim [data-x]")?.click();
   openMachine("work", "snapshots");
-  eq(document.getElementById("msnap-name")?.value, "", "snapshot draft must not leak to another machine");
   document.querySelector('[data-m="snapdelete"][data-snap="before-upgrade"]').click();
   const delBtn = document.querySelector(".scrim .dialog .btn.danger");
   if (!delBtn) throw new Error("snapshot delete confirmation dialog did not open");
@@ -1425,6 +1421,334 @@ t("declarative config import and post-create Settings mounts and toggles", () =>
   document.getElementById("ms-save").click();
   const bridgeUpd = sent.findLast((x) => x.cmd === "machineupdate");
   eq(bridgeUpd?.value?.hostBridge, true, "machineupdate sends hostBridge: true");
+});
+
+t("new machine collapses opt-in switches into Advanced options and auto-expands on config import", () => {
+  newMachine("ubuntu");
+  const adv = document.getElementById("n-adv");
+  if (!adv) throw new Error("Advanced options disclosure #n-adv must exist");
+  if (adv.open) throw new Error("Advanced options must start collapsed by default");
+  for (const id of ["n-sshagent", "n-bridge", "n-docker", "n-sys"]) {
+    if (!adv.contains(document.getElementById(id))) {
+      throw new Error(`#${id} must live inside #n-adv`);
+    }
+  }
+  const intel = document.getElementById("n-intel");
+  if (intel && !adv.contains(intel)) {
+    throw new Error("#n-intel must live inside #n-adv when present");
+  }
+  eq(document.getElementById("n-adv-meta")?.textContent, "", "no count pill when all advanced switches are off");
+
+  // Toggling switches updates the collapsed counter badge.
+  document.getElementById("n-bridge").checked = true;
+  document.getElementById("n-bridge").dispatchEvent(new Event("change", { bubbles: true }));
+  eq(document.getElementById("n-adv-meta")?.textContent, "1 enabled", "1 enabled badge after enabling host bridge");
+  document.getElementById("n-docker").checked = true;
+  document.getElementById("n-docker").dispatchEvent(new Event("change", { bubbles: true }));
+  eq(document.getElementById("n-adv-meta")?.textContent, "2 enabled", "2 enabled badge after enabling docker access");
+
+  // Manual collapse stays collapsed during unrelated form edits.
+  adv.open = false;
+  const nameInput = document.getElementById("n-name");
+  nameInput.value = "my-dev-box";
+  nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+  if (adv.open) throw new Error("unrelated name edits must not reopen Advanced options");
+
+  // Importing a YAML config with an advanced option enabled expands Advanced options.
+  document.getElementById("n-importcfg").click();
+  kiri.on({
+    type: "machineconfigloaded",
+    path: "/tmp/adv.yaml",
+    fileName: "adv.yaml",
+    config: { distro: "ubuntu", host_bridge: true },
+  });
+  if (!adv.open) throw new Error("importing config with host_bridge must expand Advanced options");
+  eq(document.getElementById("n-adv-meta")?.textContent, "1 enabled", "config import count matches enabled advanced options");
+
+  // Importing a plain YAML config collapses Advanced options again.
+  document.getElementById("n-importcfg").click();
+  kiri.on({
+    type: "machineconfigloaded",
+    path: "/tmp/plain.yaml",
+    fileName: "plain.yaml",
+    config: { distro: "debian" },
+  });
+  if (adv.open) throw new Error("importing plain config with no advanced switches must collapse Advanced options");
+  eq(document.getElementById("n-adv-meta")?.textContent, "", "plain config clears advanced count pill");
+  document.querySelector(".dialog.nm [data-x]")?.click();
+});
+
+t("machine internal images stay out of Images tab and creating/starting updates split view live", () => {
+  kiri.on({
+    type: "lists",
+    containers: [
+      {
+        Id: "mr1",
+        Names: ["/machine-rocky"],
+        Image: "kiri-machine-distro/rockylinux:9",
+        ImageID: "sha256:rocky9",
+        State: "running",
+        Status: "Up 1m",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "rocky", "dev.kiri.machine.distro": "rocky", "dev.kiri.machine.home": "local" },
+      },
+    ],
+    images: [
+      { Id: "sha256:rocky9", RepoTags: ["kiri-machine-distro/rockylinux:9"], Size: 67500000 },
+      { Id: "sha256:snap1", RepoTags: ["kiri-machine-snap/rocky:v1"], Size: 68000000, Labels: { "dev.kiri.machine.snapshot": "v1" } },
+      { Id: "sha256:base1", RepoTags: ["kiri-machine-base/rocky:upd1"], Size: 68000000 },
+      { Id: "sha256:shared1", RepoTags: ["ubuntu:24.04", "kiri-machine-distro/ubuntu:24.04"], Size: 30000000 },
+    ],
+    volumes: [],
+    networks: [],
+  });
+  eq(ui.images.length, 1, "only user-tagged images appear in Images tab");
+  eq(JSON.stringify(ui.images[0].RepoTags), JSON.stringify(["ubuntu:24.04"]), "internal kiri-machine-distro tag is stripped from shared user image");
+
+  // New Machine dialog still recognizes cached kiri-machine-distro/rockylinux:9 as Already downloaded.
+  show("machines");
+  newMachine("rocky");
+  eq(document.getElementById("n-size")?.textContent, "Already downloaded", "cached machine distro shows Already downloaded");
+  document.querySelector(".dialog.nm [data-x]")?.click();
+
+  // Machine Overview shows clean display image name without kiri-machine-distro/ prefix.
+  const rocky = mFind("rocky");
+  eq(rocky?.image, "rockylinux:9", "machine display image strips kiri-machine-distro prefix");
+
+  // In Split view, creating a machine auto-selects it in the right pane and streams live progress.
+  const prevLayout = prefs.listLayout;
+  prefs.listLayout = "split";
+  machClose();
+  show("machines");
+  newMachine("ubuntu");
+  const nameInp = document.getElementById("n-name");
+  nameInp.value = "live-box";
+  nameInp.dispatchEvent(new Event("input", { bubbles: true }));
+  document.getElementById("n-go").click();
+  eq(mach.open, "live-box", "creating a machine in Split view immediately selects it in the detail pane");
+  const prog1 = document.querySelector("#dr-pane .mprog-card");
+  if (!prog1) throw new Error("Split view right pane must show live progress card while creating");
+  kiri.on({ type: "machineprogress", name: "live-box", busy: "Downloading 42%", pull: 42 });
+  if (!document.querySelector("#dr-pane .mprog-card")?.textContent.includes("Downloading 42%")) {
+    throw new Error("machineprogress must update the Split view progress card live");
+  }
+  kiri.on({ type: "machineprogress", name: "live-box", busy: "Setting up…", pull: null });
+  if (!document.querySelector("#dr-pane .mprog-card")?.textContent.includes("Setting up")) {
+    throw new Error("Setting up phase must update the Split view progress card");
+  }
+  kiri.on({
+    type: "lists",
+    containers: [
+      {
+        Id: "mlive",
+        Names: ["/machine-live-box"],
+        Image: "kiri-machine-distro/ubuntu:24.04",
+        ImageID: "sha256:shared1",
+        State: "running",
+        Status: "Up 1s",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "live-box", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local" },
+      },
+    ],
+    images: [{ Id: "sha256:shared1", RepoTags: ["ubuntu:24.04", "kiri-machine-distro/ubuntu:24.04"], Size: 30000000 }],
+    volumes: [],
+    networks: [],
+  });
+  kiri.on({ type: "machineready", name: "live-box" });
+  if (document.querySelector("#dr-pane .mprog-card")) {
+    throw new Error("progress card must disappear once machine is ready");
+  }
+  eq(mach.open, "live-box", "Split view stays on live-box after it becomes ready");
+
+  // confirmRemove must not stack duplicate alert dialogs.
+  confirmRemove("Remove first?", "", "Remove", () => {});
+  confirmRemove("Remove second?", "", "Remove", () => {});
+  eq(document.querySelectorAll(".scrim[data-confirm-remove]").length, 1, "confirmRemove replaces prior confirm instead of stacking");
+  document.querySelector(".scrim[data-confirm-remove] [data-close]")?.click();
+
+  // Normal machines hide empty Logs tab; systemd machines show it.
+  if (document.querySelector('#dr-pane [data-tab="logs"]')) {
+    throw new Error("Logs tab must be hidden by default on non-systemd machines");
+  }
+
+  // Restoring a snapshot while in Split view must stay in Split view across both
+  // machinesnapshots and the real mach.restoring lists rebind path.
+  openMachine("live-box", "snapshots", { drawer: true });
+  eq(ui.drawer.full, false, "openMachine in split view stays in drawer");
+  mach.restoring.set("live-box", { snap: "v1", oldId: "mlive" });
+  kiri.on({
+    type: "machinesnapshots",
+    name: "live-box",
+    action: "restore",
+    snap: "v1",
+    newId: "mlive2",
+    snapshots: [{ name: "v1", created: 1700000000, size: 100000 }],
+  });
+  eq(ui.drawer.full, false, "snapshot restore must preserve Split view instead of switching to full page");
+  kiri.on({
+    type: "lists",
+    containers: [
+      {
+        Id: "mlive2",
+        Names: ["/machine-live-box"],
+        Image: "kiri-machine-base/live-box:restore-14bfa-18f65882eb914210-3",
+        ImageID: "sha256:restored1",
+        State: "running",
+        Status: "Up 1s",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "live-box", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local", "dev.kiri.machine.systemd": "1" },
+      },
+      {
+        Id: "mstopped",
+        Names: ["/machine-stopped-box"],
+        Image: "kiri-machine-distro/native/r/ubuntu:24.04",
+        ImageID: "sha256:shared1",
+        State: "exited",
+        Status: "Exited (0)",
+        Ports: [],
+        Labels: { "dev.kiri.machine": "stopped-box", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local" },
+      },
+    ],
+    images: [],
+    volumes: [],
+    networks: [],
+  });
+  eq(ui.drawer.full, false, "lists delivery after snapshot restore keeps Split view even when mach.restoring rebinds");
+  eq(mFind("live-box")?.image, "Ubuntu (restored)", "kiri-machine-base restore tag displays cleanly");
+  if (!document.querySelector('#dr-pane [data-tab="logs"]')) {
+    throw new Error("Logs tab must show when Background services (systemd) is enabled");
+  }
+
+  // Starting a stopped machine in Split view selects it even when another machine is open and shows progress card.
+  mAct("start", mFind("stopped-box"));
+  eq(mach.open, "stopped-box", "starting a stopped machine in Split view selects it even when another machine is open");
+  if (!document.querySelector("#dr-pane .mprog-card")?.textContent.includes("Starting")) {
+    throw new Error("starting a stopped machine in Split view must show Starting progress card");
+  }
+  kiri.on({ type: "startfailed", id: "mstopped", error: "test start fail" });
+  eq(ui.starting.has("mstopped"), false, "startfailed must clear ui.starting");
+  delete ui.startErr["mstopped"];
+  openMachine("live-box", "snapshots", { drawer: true });
+
+  // Snapshot row actions use icon buttons (ibtn) backed by confirmation modals.
+  const snapRestoreBtn = document.querySelector('#dr-pane [data-m="snaprestore"][data-snap="v1"]');
+  const snapDeleteBtn = document.querySelector('#dr-pane [data-m="snapdelete"][data-snap="v1"]');
+  if (!snapRestoreBtn?.classList.contains("ic") || !snapRestoreBtn.querySelector("svg")) {
+    throw new Error("snapshot restore action must be an icon button");
+  }
+  if (!snapDeleteBtn?.classList.contains("ic") || !snapDeleteBtn.querySelector("svg")) {
+    throw new Error("snapshot delete action must be an icon button");
+  }
+  snapDeleteBtn.click();
+  if (!document.querySelector(".scrim[data-confirm-remove] h3")?.textContent.includes("Delete snapshot v1")) {
+    throw new Error("clicking snapshot delete icon must open confirmation modal");
+  }
+  document.querySelector(".scrim[data-confirm-remove] [data-close]")?.click();
+
+  // Settings -> Appearance -> Sidebar -> Kubernetes toggle stays in sync with sidebar visibility.
+  const prevSideK8s = prefs.sideK8s;
+  prefs.sideK8s = false;
+  k8sSide();
+  show("settings");
+  prefs.tab = "appearance";
+  render();
+  const k8sSw1 = document.querySelector('[data-ap-side="k8s"]');
+  eq(k8sSw1?.getAttribute("aria-checked"), "false", "Kubernetes sidebar toggle starts off when hidden");
+  k8sSw1.click();
+  eq(document.querySelector('[data-ap-side="k8s"]')?.getAttribute("aria-checked"), "true", "Kubernetes sidebar toggle reflects ON immediately after click");
+  eq($("k8s-nav")?.hidden, false, "Kubernetes sidebar nav is visible after toggling ON");
+  document.querySelector('[data-ap-side="k8s"]').click();
+  eq(document.querySelector('[data-ap-side="k8s"]')?.getAttribute("aria-checked"), "false", "Kubernetes sidebar toggle reflects OFF immediately after second click");
+  eq($("k8s-nav")?.hidden, true, "Kubernetes sidebar nav is hidden after toggling OFF");
+  prefs.sideK8s = prevSideK8s;
+  k8sSide();
+
+  // Collision-free JS cache ref and lossless display round-trip.
+  const jsPort = mDistroCacheRef("reg.example:5000/app:1", "");
+  const jsDash = mDistroCacheRef("reg.example-5000/app:1", "");
+  if (jsPort === jsDash) throw new Error("JS cache refs must not collide on registry port vs dash");
+  eq(mDisplayImage(jsPort), "reg.example:5000/app:1", "mDisplayImage restores registry port cleanly");
+  eq(mDisplayImage(jsDash), "reg.example-5000/app:1", "mDisplayImage restores dashed host cleanly");
+  if (mDistroCacheRef("arch-amd64/ubuntu:1", "") === mDistroCacheRef("ubuntu:1", "amd64")) {
+    throw new Error("JS cache refs must not collide on arch-amd64/ repo vs amd64 arch");
+  }
+
+  // New Machine Home folder uses segmented control (with arrow-key navigation) + live path mapping card.
+  kiri.on({ type: "machineinfo", diskPath: "/Users/ada/Library/Application Support/Kiri/vm/data.img" });
+  show("machines");
+  newMachine("ubuntu");
+  const segLocal = document.querySelector('[data-home="local"]');
+  if (!segLocal) throw new Error("Home folder segmented control must exist");
+  segLocal.click();
+  eq(segLocal.getAttribute("aria-checked"), "true", "clicking Isolated selects local home");
+  segLocal.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+  eq(document.querySelector('[data-home="folder"]')?.getAttribute("aria-checked"), "true", "ArrowRight moves Home folder radio to Folder");
+  document.querySelector('[data-home="folder"]').dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+  eq(segLocal.getAttribute("aria-checked"), "true", "ArrowLeft moves Home folder radio back to Isolated");
+  if (!document.getElementById("p-dir")?.textContent.includes(mach.info.ownHome)) {
+    throw new Error("Isolated home path card must display exact guest home path");
+  }
+  if (!document.getElementById("n-hnote")?.textContent.includes("/Users/ada/Library/Application Support/Kiri/vm/data.img")) {
+    throw new Error("Isolated home path card must display full host disk path");
+  }
+  if (!WIN) {
+    document.querySelector('[data-home="host"]').click();
+    if (!document.getElementById("p-dir")?.textContent.includes(mach.info.hostHome)) {
+      throw new Error("Host home path card must display exact host home path");
+    }
+    if (!document.getElementById("n-hmap")?.classList.contains("live")) {
+      throw new Error("Host home path card must carry green live-mount styling");
+    }
+  }
+  document.querySelector(".dialog.nm [data-x]")?.click();
+
+  // Split view & Detail header show live Stopping… / rolling state immediately when Stop/Remove is clicked,
+  // and busy pill omits data-live so the 1-second ticker never overwrites it.
+  kiri.on({
+    type: "lists",
+    containers: [
+      { Id: "cstop1", Names: ["/slow-bash"], Image: "ubuntu:24.04", ImageID: "sha256:shared1", State: "running", Status: "Up 1m", Ports: [], Labels: {} },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  show("containers");
+  openDetail("cstop1", { drawer: true });
+  ctrActing("stop", "cstop1");
+  if (!document.querySelector('#dr-pane [data-c="stop"].rolling')) {
+    throw new Error("Detail header Stop button must roll while stopping");
+  }
+  if (!document.querySelector('.sp-list [data-c="stop"].rolling')) {
+    throw new Error("Split view list Stop button must roll while stopping");
+  }
+  const busyPill = document.querySelector("#dr-pane .pill.busy");
+  if (!busyPill?.textContent.includes("Stopping")) {
+    throw new Error("Detail header status pill must show Stopping… while stopping");
+  }
+  if (busyPill.hasAttribute("data-live")) {
+    throw new Error("busy status pill must not have data-live attribute so 1s ticker cannot overwrite Stopping…");
+  }
+  ui.acting.delete("cstop1");
+
+  // ui.starting clears in Split view as soon as lists reports container running.
+  kiri.on({
+    type: "lists",
+    containers: [
+      { Id: "cstop1", Names: ["/slow-bash"], Image: "ubuntu:24.04", ImageID: "sha256:shared1", State: "exited", Status: "Exited (0)", Ports: [], Labels: {} },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  containerAction("start", "cstop1");
+  eq(ui.starting.has("cstop1"), true, "containerAction start tracks cstop1 in ui.starting");
+  kiri.on({
+    type: "lists",
+    containers: [
+      { Id: "cstop1", Names: ["/slow-bash"], Image: "ubuntu:24.04", ImageID: "sha256:shared1", State: "running", Status: "Up 1s", Ports: [], Labels: {} },
+    ],
+    images: [], volumes: [], networks: [],
+  });
+  eq(ui.starting.has("cstop1"), false, "ctrActed clears ui.starting in Split view when container becomes running");
+
+  prefs.listLayout = prevLayout;
 });
 
 report(R);

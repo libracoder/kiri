@@ -3085,6 +3085,7 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 .nm-r>.t small:empty{display:none}
 .nm-r>.t small.bad{color:var(--red-text)}
 .nm-r>.t small.warn{color:var(--sun-text)}
+.nm-r>.t small.live{color:var(--moss-text)}
 .nm-c{flex:none;width:262px;display:flex;align-items:center;justify-content:flex-end;gap:6px;position:relative}
 .dialog.nm .nm-c input.field,.dialog.nm .nm-c select{width:100%!important;max-width:none!important;min-width:0;height:30px;border:1px solid color-mix(in srgb,var(--line) 85%,transparent);border-radius:7px;background-color:var(--raised);color:var(--text);font:var(--fs) var(--ui-font);padding:0 10px}
 [data-theme="light"] .dialog.nm .nm-c input.field,[data-theme="light"] .dialog.nm .nm-c select{background-color:var(--bg)}
@@ -3130,6 +3131,54 @@ tr.usb-more > td { padding: 0; background: var(--panel); }
 .nm-sw:checked::after{inset-inline-start:16px}
 .nm-sw:disabled{opacity:.44;cursor:default}
 .nm-sw:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.nm-adv{margin-top:6px;border-top:1px solid color-mix(in srgb,var(--line) 58%,transparent);padding-top:6px}
+.nm-adv-h{list-style:none;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:32px;padding:4px 0;cursor:pointer;user-select:none;-webkit-user-select:none;color:var(--muted);font-size:var(--fs);font-weight:500;border-radius:6px}
+.nm-adv-h::-webkit-details-marker{display:none}
+.nm-adv-h:hover{color:var(--text)}
+.nm-adv-h:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.nm-adv-t{display:inline-flex;align-items:center;gap:6px}
+.nm-adv-chev{width:14px;height:14px;flex:none;transition:transform .14s ease}
+.nm-adv[open] .nm-adv-chev{transform:rotate(90deg)}
+[dir="rtl"] .nm-adv:not([open]) .nm-adv-chev{transform:scaleX(-1)}
+.nm-adv[open] .nm-adv-h{color:var(--text)}
+.nm-adv-meta{font-size:var(--fs-small);font-weight:500;color:var(--dc-fg,var(--blue-light));font-variant-numeric:tabular-nums}
+.nm-adv-meta:empty{display:none}
+.nm-adv-body{display:flex;flex-direction:column;gap:3px;padding-top:2px}
+.nm-seg{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);width:100%;height:30px;padding:2px;border:1px solid color-mix(in srgb,var(--line) 85%,transparent);border-radius:7px;background:var(--raised);gap:2px}
+[data-theme="light"] .nm-seg{background:var(--bg)}
+.nm-seg button{border:0;border-radius:5px;background:none;color:var(--muted);font:500 var(--fs-small)/1 var(--ui-font);cursor:pointer;padding:0 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nm-seg button:hover{color:var(--text)}
+.nm-seg button[aria-checked="true"]{background:var(--panel);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.18),inset 0 0 0 1px color-mix(in srgb,var(--line) 85%,transparent)}
+[data-theme="light"] .nm-seg button[aria-checked="true"]{box-shadow:0 1px 2px rgba(0,0,0,.08),inset 0 0 0 1px color-mix(in srgb,var(--line) 90%,transparent)}
+.nm-seg button:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.nm-hmap{margin:2px 0 6px;padding:7px 10px;border:1px solid color-mix(in srgb,var(--line) 80%,transparent);border-radius:8px;background:color-mix(in srgb,var(--raised) 55%,transparent);display:flex;flex-direction:column;gap:4px}
+[data-theme="light"] .nm-hmap{background:var(--bg)}
+.nm-hmap.live{border-color:color-mix(in srgb,var(--moss) 42%,var(--line));background:color-mix(in srgb,var(--moss) 7%,var(--panel))}
+.nm-hmap.warn{border-color:color-mix(in srgb,var(--sun) 45%,var(--line));background:color-mix(in srgb,var(--sun) 7%,var(--panel))}
+.nm-hmap-row{display:flex;align-items:center;gap:6px;min-width:0;font-size:var(--fs-small)}
+.nm-hmap-tag{flex:none;padding:1px 5px;border-radius:4px;background:color-mix(in srgb,var(--line) 65%,transparent);color:var(--muted);font:600 var(--fs-small)/1.35 var(--ui-font);letter-spacing:.01em}
+.nm-hmap.live .nm-hmap-tag{background:color-mix(in srgb,var(--moss) 18%,transparent);color:var(--moss-text)}
+.nm-hmap-p{flex:1;min-width:0;font:var(--fs-small)/1.35 var(--mono-font);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left}
+.nm-hmap-arr{flex:none;color:var(--faint);font-size:var(--fs-small)}
+.nm-hmap-g{flex:none;font:var(--fs-small)/1.35 var(--mono-font);color:var(--muted);white-space:nowrap}
+.nm-hmap-note{font-size:var(--fs-small);line-height:1.35;color:var(--muted)}
+.nm-hmap-note .mono{font-size:var(--fs-small);word-break:break-all}
+.nm-hmap-note:empty{display:none}
+.nm-hmap-note.live{color:var(--moss-text)}
+.nm-hmap-note.warn{color:var(--sun-text)}
+.nm-hsub{display:block;margin:-2px 0 4px;font-size:var(--fs-small);line-height:1.35;color:var(--muted)}
+.nm-hsub:empty{display:none}
+.nm-hsub.live{color:var(--moss-text)}
+.nm-hsub.bad{color:var(--red-text)}
+.nm-hsub.warn{color:var(--sun-text)}
+.nm-hmap-row .btn{height:24px;padding:0 9px;font-size:var(--fs-small);flex:none}
+.mprog-card{display:flex;flex-direction:column;gap:8px;margin-bottom:14px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--blue) 32%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--blue) 7%,var(--panel))}
+.mprog-top{display:flex;align-items:center;gap:9px;font-size:var(--fs);font-weight:500;color:var(--text)}
+.mprog-top .mprog-pct{margin-inline-start:auto;color:var(--muted);font-size:var(--fs-small);font-variant-numeric:tabular-nums}
+.mprog-bar{height:5px;border-radius:99px;background:color-mix(in srgb,var(--line) 75%,transparent);overflow:hidden;position:relative}
+.mprog-fill{height:100%;border-radius:99px;background:var(--blue);transition:width .2s ease}
+.mprog-fill.indet{width:38%;animation:mprog-slide 1.25s ease-in-out infinite}
+@keyframes mprog-slide{0%{transform:translateX(-110%)}100%{transform:translateX(290%)}}
 .nm-foot-wrap{border-top:1px solid color-mix(in srgb,var(--line) 80%,transparent);background:var(--panel)}
 .nm-cmd{margin:10px 22px 0}
 .nm-cmd[hidden]{display:none}
@@ -3219,6 +3268,10 @@ body.dr-resizing, body.dr-resizing * { cursor: col-resize !important; user-selec
 .sp-act.halt, .sp-act.danger { color: var(--red-text); }
 .sp-act.halt:hover, .sp-act.danger:hover { color: var(--red-text); background: color-mix(in srgb, var(--red) 14%, transparent); }
 .sp-act svg { width: 13px; height: 13px; fill: currentColor; }
+.sp-act.rolling { pointer-events: none; background: transparent; }
+.sp-act.rolling svg { display: none; }
+.sp-act.rolling::after { content: ""; box-sizing: border-box; width: 12px; height: 12px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--sun) 25%, transparent); border-top-color: var(--sun-text); animation: spin .9s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .sp-act.rolling::after { animation-duration: 2s; } }
 .sp-pull { padding: 8px 10px; margin-bottom: 4px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); display: grid; gap: 6px; }
 .sp-pull.bad { border-color: color-mix(in srgb, var(--red) 45%, var(--line)); }
 .sp-pull.warn { border-color: color-mix(in srgb, var(--sun) 45%, var(--line)); }
@@ -3884,7 +3937,19 @@ function exitClass(c) {
    stopped: the Containers tabs and Images' Used by. */
 const ctrState = (c) => (c.State === "running" || c.State === "paused" ? "running" : c.State === "dead" || exitClass(c) === " failed" ? "failed" : "stopped");
 /* The status pill, marked so the ticker below can redraw its text alone. */
-const statusPill = (c) => `<span class="pill ${esc(c.State)}${exitClass(c)}${healthClass(c)}" data-live="${esc(c.Id)}" title="${esc(statusTitle(c))}">${esc(statusText(c))}</span>${health(c) ? `<span class="health${healthClass(c)}" title="${esc(healthWord(c))}">${esc(healthWord(c))}</span>` : ""}`;
+const ctrBusyWord = (c) => {
+  const a = ui.acting.get(c.Id)?.action;
+  if (a === "stop") return tr("Stopping…");
+  if (a === "remove") return tr("Removing…");
+  if (a === "restart") return tr("Restarting…");
+  if (c.State !== "running" && c.State !== "paused" && ui.starting.has(c.Id)) return tr("Starting…");
+  return "";
+};
+const statusPill = (c) => {
+  const bw = ctrBusyWord(c);
+  if (bw) return `<span class="pill busy">${esc(bw)}</span>`;
+  return `<span class="pill ${esc(c.State)}${exitClass(c)}${healthClass(c)}" data-live="${esc(c.Id)}" title="${esc(statusTitle(c))}">${esc(statusText(c))}</span>${health(c) ? `<span class="health${healthClass(c)}" title="${esc(healthWord(c))}">${esc(healthWord(c))}</span>` : ""}`;
+};
 /* Every second, the live pills' text: nothing else is redrawn. */
 setInterval(() => {
   let refit = false;
@@ -3926,6 +3991,15 @@ const isBuildWorker = (c) => /^\/?buildx_buildkit_/.test(c.Names?.[0] || "");
 // Settings → Builds shows the space they take and clears the cache.
 const BUILDKIT_IMAGE = "moby/buildkit:buildx-stable-1";
 const isBuilderImage = (i) => !!i.RepoTags?.length && i.RepoTags.every((t) => t === BUILDKIT_IMAGE);
+const isMachineImageTag = (t) => /^(?:kiri-machine-distro|kiri-machine-base|kiri-machine-snap)\//.test(t || "");
+const isMachineImage = (i) =>
+  (!!i.RepoTags?.length && i.RepoTags.every(isMachineImageTag))
+  || (!!i.Labels?.["dev.kiri.machine.snapshot"] && !(i.RepoTags || []).some((t) => t && t !== "<none>:<none>" && !isMachineImageTag(t)));
+const stripMachineTags = (i) => {
+  if (!i.RepoTags?.some(isMachineImageTag)) return i;
+  const clean = i.RepoTags.filter((t) => !isMachineImageTag(t));
+  return clean.length ? { ...i, RepoTags: clean } : i;
+};
 const isBuilderVolume = (v) => /^buildx_buildkit_.+_state$/.test(v.Name || "");
 const isForgeCache = (b) => {
   const id = String(b?.ID || ""), desc = String(b?.Description || "");
@@ -4256,6 +4330,7 @@ function setPref(name, value) {
     if (value !== "split") { closeDetail(); closePod(); if (typeof machClose === "function") machClose(); cmp.open = null; cmp.key = ""; ui.bl.sel = null; }
   }
   if (name === "lang") relang();
+  if (name === "sideK8s") k8sSide();
   if (name === "pluginsEnabled") window.KIRI_PLUGINS?.syncEnabled?.();
   applyPrefs(); send("setpref", { name, value }); render();
 }
@@ -5155,9 +5230,7 @@ function renderDetail(content = $("content"), inDrawer = false) {
     <div class="dtabs" role="tablist">${tabs}<span class="spacer"></span><span class="dacts">
       ${shareBtn(c, d.name, true)}
       ${reachable ? ibtn("open", tr("Open {url}", { url: esc(domain) }), `data-open="${esc(domain)}"`) : ""}
-      ${up ? lbtn("restart", tr("Restart"), `data-c="restart" data-id="${esc(c.Id)}"`) : ""}
-      ${up ? lbtn("stop", tr("Stop"), `data-c="stop" data-id="${esc(c.Id)}"`, "halt") : lbtn("play", tr("Start"), `data-c="start" data-id="${esc(c.Id)}"`, "go")}
-      ${isKiriK8s(c) || project ? "" : lbtn("trash", tr("Remove"), `data-c="remove" data-id="${esc(c.Id)}"`, "danger")}
+      ${(() => { const starting = !up && ui.starting.has(c.Id), roll = (a) => (ui.acting.get(c.Id)?.action === a ? " rolling" : ""); return (up ? lbtn("restart", tr("Restart"), `data-c="restart" data-id="${esc(c.Id)}"`, roll("restart").trim()) : "") + (up ? lbtn("stop", tr("Stop"), `data-c="stop" data-id="${esc(c.Id)}"`, `halt${roll("stop")}`) : lbtn("play", starting ? tr("Starting…") : tr("Start"), `data-c="start" data-id="${esc(c.Id)}"`, starting ? "go rolling" : "go")) + (isKiriK8s(c) || project ? "" : lbtn("trash", tr("Remove"), `data-c="remove" data-id="${esc(c.Id)}"`, `danger${roll("remove")}`)); })()}
       ${btn("⋯", `data-more="${esc(c.Id)}"${project ? ` data-noremove${cmpProject(project)?.error === CMP_NO_COMPOSE_FILE ? "" : ` data-mfile="${pe}" data-svc="${esc(c.Labels?.["com.docker.compose.service"] || "")}"`}` : ""} title="${tr("More")}" aria-label="${tr("More actions for {name}", { name: esc(d.name) })}" aria-haspopup="menu"`, "more")}
     </span></div>
     ${c.State === "exited" && c.KiriOOMKilled ? oomLine(tr("Stopped: out of memory"), c.KiriFinishedAt ? tr("{time} ago, when the VM's {mem} ran out.", { time: since(c.KiriFinishedAt), mem: memText(ui.mem?.ceiling || 0) }) : tr("when the VM's {mem} ran out.", { mem: memText(ui.mem?.ceiling || 0) }),
@@ -6654,7 +6727,7 @@ function renderSettings() {
     const extArr = `<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5h5v5M9.5 2.5l-6 6"/></svg>`;
     const sw = (attr, on, label, dis = false) => `<button type="button" class="msw" role="switch" aria-checked="${!!on}" aria-label="${esc(label)}"${dis ? " disabled" : ""} ${attr}></button>`;
     const gOn = glassOn(), gCap = !!ui.glassCapable, gStr = glassStrengthNow();
-    const k8sShown = !($("k8s-nav")?.hidden ?? true);
+    const k8sShown = k8sSideVisible();
     const sideRow = (k, iconSvg, title, desc, on) => `<div class="pref has-ic" id="ap-${k}">${iconSvg}<span class="t">${title}</span><span class="d">${desc}</span>${sw(`data-ap-side="${k}"`, on, title)}</div>`;
     const k8sIc = `<svg class="tile apt k8s" viewBox="0 0 24 24" aria-hidden="true"><path d="${K8S_LOGO}"/></svg>`;
     const machIc = `<svg class="tile apt machines" viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.computer}"/></svg>`;
@@ -8989,8 +9062,14 @@ function stepTextSize(step) {
 }
 
 /* The containers made from an image: Docker won't remove an image while one
-   exists, running or not, since it couldn't start again without it. */
-const usersOf = (img) => ui.containers.filter((c) => c.ImageID === img.Id);
+   exists, running or not, since it couldn't start again without it.
+   Machines whose image also carries an internal kiri-machine-* tag do not block
+   untagging a user's own Docker tag on the same digest. */
+const hasMachineImageTag = (img) => (ui.allImages || []).some((x) => x.Id === img.Id && (x.RepoTags || []).some(isMachineImageTag));
+const usersOf = (img) => {
+  const skipMachines = hasMachineImageTag(img);
+  return ui.containers.filter((c) => c.ImageID === img.Id && !(skipMachines && typeof mIsGenuineMachine === "function" && mIsGenuineMachine(c)));
+};
 /* The containers a volume or network is in use by: a volume through a
    container's Mounts, a network by name or id in its NetworkSettings. */
 const volumeUsers = (v) => ui.containers.filter((c) => (c.Mounts || []).some((m) => m.Type === "volume" && m.Name === v.Name));
@@ -9042,12 +9121,15 @@ function runBtn(name) {
 
 /* Asks before something is deleted: `title` is the question, `note` what goes with it. */
 function confirmRemove(title, note, label, go, kind = "danger") {
+  document.querySelectorAll(".scrim[data-confirm-remove]").forEach((s) => (s._close ? s._close() : s.remove()));
   const scrim = document.createElement("div");
   scrim.className = "scrim";
+  scrim.dataset.confirmRemove = "1";
   scrim.innerHTML = html`<div class="dialog alert" role="alertdialog" aria-modal="true">${raw(alertIco(/^(Remove|Delete|Clear)/.test(label) || [tr("Remove"), tr("Delete"), tr("Clear")].some((w) => w && label.startsWith(w)) ? "remove" : "warn"))}<h3>${raw(title)}</h3>${note ? raw(`<p>${note}</p>`) : ""}
     <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Cancel")}</button> <button class="btn ${kind}" data-go>${tr(label)}</button></span></div></div>`;
   document.body.append(scrim);
   const close = () => { scrim.remove(); document.removeEventListener("keydown", onKey); };
+  scrim._close = close;
   const onKey = (ev) => { if (ev.key === "Escape") close(); };
   document.addEventListener("keydown", onKey);
   scrim.addEventListener("click", (ev) => {
@@ -9070,6 +9152,10 @@ function ctrActed() {
     const c = ui.containers.find((x) => x.Id === id);
     if (!c || (a.action === "stop" ? c.State !== "running" && c.State !== "paused" : c.State + c.Status !== a.was)) { clearTimeout(a.t); ui.acting.delete(id); }
   }
+  for (const [id, t] of ui.starting) {
+    const c = ui.containers.find((x) => x.Id === id);
+    if (!c || c.State === "running" || c.State === "paused") { clearTimeout(t); ui.starting.delete(id); }
+  }
 }
 // The project's page, on its Compose file tab, at the service's line (or a notice's) once the file is there.
 function cmpShowInFile(project, svc, line = 0, vars = "") {
@@ -9088,14 +9174,15 @@ function containerAction(action, id) {
   if (action === "start") {
     // A start that never comes up stops rolling after a while; an error says why.
     clearTimeout(ui.starting.get(id));
-    ui.starting.set(id, setTimeout(() => { if (ui.starting.delete(id) && (ui.view === "containers" || ui.view === "compose")) render(); }, 20000));
-    if (ui.view === "containers" || ui.view === "compose") render();
+    ui.starting.set(id, setTimeout(() => { if (ui.starting.delete(id) && (ui.view === "containers" || ui.view === "compose" || ui.view === "machines")) render(); }, 20000));
+    if (ui.view === "containers" || ui.view === "compose" || ui.view === "machines") render();
   }
   const c = ui.containers.find((x) => x.Id === id), name = c ? cname(c) : short(id);
   const act = () => { if (action !== "start") ctrActing(action, id); send("container", { action, id }); };
   // kiri-k8s is Kiri's Kubernetes: stopping or removing it turns Kubernetes off.
-  if (isKiriK8s(c) && action === "stop") return confirmRemove(tr("Stop Kubernetes?"), tr("{k8s} is Kiri's Kubernetes cluster. Stopping it turns Kubernetes off, and its pods stop until it starts again.", { k8s: "<span class=\"mono\">kiri-k8s</span>" }), tr("Stop"), act);
-  if (isKiriK8s(c) && action === "remove") return confirmRemove(tr("Remove Kubernetes' container?"), tr("{k8s} is Kiri's Kubernetes cluster. Removing it turns Kubernetes off. The cluster's data stays in the {k8s} volume; Delete cluster in Settings → Kubernetes removes everything.", { k8s: "<span class=\"mono\">kiri-k8s</span>" }), tr("Remove"), act);
+  const k8sAct = () => { if (prefs.sideK8s === true) setPref("sideK8s", null); act(); };
+  if (isKiriK8s(c) && action === "stop") return confirmRemove(tr("Stop Kubernetes?"), tr("{k8s} is Kiri's Kubernetes cluster. Stopping it turns Kubernetes off, and its pods stop until it starts again.", { k8s: "<span class=\"mono\">kiri-k8s</span>" }), tr("Stop"), k8sAct);
+  if (isKiriK8s(c) && action === "remove") return confirmRemove(tr("Remove Kubernetes' container?"), tr("{k8s} is Kiri's Kubernetes cluster. Removing it turns Kubernetes off. The cluster's data stays in the {k8s} volume; Delete cluster in Settings → Kubernetes removes everything.", { k8s: "<span class=\"mono\">kiri-k8s</span>" }), tr("Remove"), k8sAct);
   if (action !== "remove") return act();
   const up = c && (c.State === "running" || c.State === "paused");
   confirmRemove(tr("Remove {name}?", { name: esc(name) }), up ? tr("It's stopped and deleted, with its files and unnamed volumes. Named volumes stay.") : tr("It's deleted, with its files and unnamed volumes. Named volumes stay."), tr("Remove"), act);
@@ -12060,8 +12147,8 @@ window.kiri = {
         // rest of the builder (its image, its cache volume) in Images and Volumes.
         // A plugin's own container is the plugin, not one of yours: it shows under the plugin in Settings › Plugins.
         const hadK8sNode = !!k8sNode();
-        ui.allContainers = (e.containers || []).filter((c) => !c.Labels?.["io.kiri.probe"] && !isBuildWorker(c)); splitPluginCtrs(true); oomCheck(); starCheck(); ui.builderImage = (e.images || []).find(isBuilderImage) || null; ui.builderVolume = (e.volumes || []).find(isBuilderVolume) || null;
-        ui.images = (e.images || []).filter((i) => !isBuilderImage(i)); ui.volumes = (e.volumes || []).filter((v) => !isBuilderVolume(v)); ui.networks = e.networks || [];
+        ui.allContainers = (e.containers || []).filter((c) => !c.Labels?.["io.kiri.probe"] && !isBuildWorker(c)); splitPluginCtrs(true); oomCheck(); starCheck(); ui.allImages = e.images || []; ui.builderImage = ui.allImages.find(isBuilderImage) || null; ui.builderVolume = (e.volumes || []).find(isBuilderVolume) || null;
+        ui.images = ui.allImages.filter((i) => !isBuilderImage(i) && !isMachineImage(i)).map(stripMachineTags); ui.volumes = (e.volumes || []).filter((v) => !isBuilderVolume(v)); ui.networks = e.networks || [];
         if (!kept("volumes").length) { ui.volSizes = {}; ui.volSizesKey = ""; ui.volSizesAt = 0; ui.volSizesInFlight = 0; ui.volSizesLoading = false; }
         else if (ui.view === "volumes") requestVolumeSizes();
         shPublished(); ctrActed(); groupActed();
@@ -12432,7 +12519,13 @@ window.kiri = {
         runTipFailed(e.id);
         break;
       }
-      case "startfailed": ui.startErr[e.id] = e.error || ""; if (ui.detail?.id === e.id) render(); break;
+      case "startfailed": {
+        ui.startErr[e.id] = e.error || "";
+        const st = ui.starting.get(e.id);
+        if (st !== undefined) { clearTimeout(st); ui.starting.delete(e.id); }
+        if (ui.detail?.id === e.id || ui.view === "containers" || ui.view === "compose" || ui.view === "machines") render();
+        break;
+      }
       case "removefailed": {
         const a = ui.acting.get(e.id);
         if (a) { clearTimeout(a.t); ui.acting.delete(e.id); }
@@ -12593,9 +12686,7 @@ $("ws-split").addEventListener("click", (ev) => {
   else if ((el = t("[data-ap-side]"))) {
     const k = el.dataset.apSide;
     if (k === "k8s") {
-      const shown = !($("k8s-nav")?.hidden ?? true);
-      setPref("sideK8s", !shown);
-      k8sSide();
+      setPref("sideK8s", !k8sSideVisible());
     } else if (k === "machines") {
       setPref("sideMachines", prefs.sideMachines === false);
     } else if (k === "usb") {
@@ -12903,11 +12994,17 @@ function k8sSettings() {
 const SIDE_WORDS = { start: "Starting", stop: "Stopping", set: "Starting", deletecluster: "Deleting" };
 /* i18n */ void [tr("Starting"), tr("Stopping"), tr("Deleting")];
 /* The group's status line: from the container list, so it never wakes the VM. */
+function k8sSideVisible() {
+  const node = k8sNode();
+  const running = ui.vm !== "stopped" && (node ? node.State === "running" : k8s.state === "running");
+  return prefs.sideK8s === true || (prefs.sideK8s !== false && !!(k8s.op || running)) || k8s.op === "start";
+}
+
 function k8sSide() {
   const el = $("k8s-side"), node = k8sNode();
   if (!el) return;
   const running = ui.vm !== "stopped" && (node ? node.State === "running" : k8s.state === "running");
-  const visible = prefs.sideK8s === true || (prefs.sideK8s !== false && !!(k8s.op || running)) || k8s.op === "start";
+  const visible = k8sSideVisible();
   const lbl = $("k8s-label"), nav = $("k8s-nav");
   if (lbl) lbl.hidden = !visible;
   if (nav) nav.hidden = !visible;
@@ -13005,6 +13102,7 @@ function k8sOn(e) {
 function k8sDo(op, value) {
   if (k8s.op) return;
   if (op === "start" && prefs.sideK8s === false) setPref("sideK8s", null);
+  if ((op === "stop" || op === "deletecluster") && prefs.sideK8s === true) setPref("sideK8s", null);
   Object.assign(k8s, { op, opAt: Date.now(), opLine: op === "start" ? tr("Starting Kubernetes…") : tr(OP_WORDS[op]) });
   if (op === "set" && (k8sNode()?.State === "running" || k8s.state === "running")) {
     startRestartOverlay("k8s", esc(tr("Kiri's Kubernetes cluster")), tr("Restarting…"));
@@ -15645,11 +15743,12 @@ function renderSplitList(v) {
     const off = items.filter((x) => x.State !== "running" && x.State !== "paused");
     const grp = (id, lbl, xs) => !xs.length ? "" : `<div class="sp-group" data-key="grp:${id}" role="presentation"><span>${lbl}</span><span>${xs.length}</span></div>` + xs.map((x) => {
       const nm = cname(x), run = x.State === "running" || x.State === "paused", dom = run ? localUrl(x, nm) : "";
-      const sub = dom && x.Ports?.length ? esc(dom.replace(/^https?:\/\//, "")) : esc(refLabel(x.Image));
+      const bw = ctrBusyWord(x), roll = (a) => (ui.acting.get(x.Id)?.action === a ? " rolling" : ""), starting = !run && ui.starting.has(x.Id);
+      const sub = bw ? esc(bw) : (dom && x.Ports?.length ? esc(dom.replace(/^https?:\/\//, "")) : esc(refLabel(x.Image)));
       const failed = x.State === "dead" || /Exited \([1-9]/.test(x.Status || "");
-      const dot = x.State === "running" ? "running" : x.State === "paused" ? "paused" : failed ? "failed" : "";
-      const acts = (run ? actBtn("stop", tr("Stop"), `data-c="stop" data-id="${esc(x.Id)}"`, "halt") : actBtn("play", tr("Start"), `data-c="start" data-id="${esc(x.Id)}"`, "go"))
-        + (isKiriK8s(x) ? "" : actBtn("trash", tr("Remove"), `data-c="remove" data-id="${esc(x.Id)}"`, "danger"));
+      const dot = bw ? "paused" : x.State === "running" ? "running" : x.State === "paused" ? "paused" : failed ? "failed" : "";
+      const acts = (run ? actBtn("stop", tr("Stop"), `data-c="stop" data-id="${esc(x.Id)}"`, `halt${roll("stop")}`) : actBtn("play", starting ? tr("Starting…") : tr("Start"), `data-c="start" data-id="${esc(x.Id)}"`, starting ? "go rolling" : "go"))
+        + (isKiriK8s(x) ? "" : actBtn("trash", tr("Remove"), `data-c="remove" data-id="${esc(x.Id)}"`, `danger${roll("remove")}`));
       return row(x.Id, tile(x.icon, "cube"), esc(nm), sub, dot, acts);
     }).join("");
     out += grp("up", tr("Running"), up) + grp("off", tr("Stopped"), off);
@@ -15662,10 +15761,11 @@ function renderSplitList(v) {
       out += row(`proj:${g.name}`, `<div class="tile cmp">${svgOf("compose")}</div>`, esc(g.name), esc(pSub), pDot, pActs);
       for (const x of g.cs) {
         const nm = cname(x), run = x.State === "running" || x.State === "paused", dom = run ? localUrl(x, nm) : "";
-        const sub = dom && x.Ports?.length ? esc(dom.replace(/^https?:\/\//, "")) : esc(refLabel(x.Image));
+        const bw = ctrBusyWord(x), roll = (a) => (ui.acting.get(x.Id)?.action === a ? " rolling" : ""), starting = !run && ui.starting.has(x.Id);
+        const sub = bw ? esc(bw) : (dom && x.Ports?.length ? esc(dom.replace(/^https?:\/\//, "")) : esc(refLabel(x.Image)));
         const failed = x.State === "dead" || /Exited \([1-9]/.test(x.Status || "");
-        const dot = x.State === "running" ? "running" : x.State === "paused" ? "paused" : failed ? "failed" : "";
-        const acts = run ? actBtn("stop", tr("Stop"), `data-c="stop" data-id="${esc(x.Id)}"`, "halt") : actBtn("play", tr("Start"), `data-c="start" data-id="${esc(x.Id)}"`, "go");
+        const dot = bw ? "paused" : x.State === "running" ? "running" : x.State === "paused" ? "paused" : failed ? "failed" : "";
+        const acts = run ? actBtn("stop", tr("Stop"), `data-c="stop" data-id="${esc(x.Id)}"`, `halt${roll("stop")}`) : actBtn("play", starting ? tr("Starting…") : tr("Start"), `data-c="start" data-id="${esc(x.Id)}"`, starting ? "go rolling" : "go");
         out += row(`ctr:${x.Id}`, tile(x.icon, "cube"), esc(nm), sub, dot, acts, "sp-child");
       }
     }

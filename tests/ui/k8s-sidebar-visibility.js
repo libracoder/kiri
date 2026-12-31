@@ -103,4 +103,15 @@ t("deleting the cluster hides the sidebar group immediately", () => {
   if (!k8sHidden()) throw new Error("expected Kubernetes sidebar group hidden immediately after delete completes");
 });
 
+t("turning Kubernetes off hides the sidebar even if Sidebar -> Kubernetes was pinned on", () => {
+  setPref("sideK8s", true);
+  kiri.on({ type: "lists", containers: [runningNode()], images: [], volumes: [], networks: [] });
+  kiri.on({ type: "k8s", state: "running", ready: true, context: "kiri", port: 6443, pods: [], services: [] });
+  if (!k8sVisible()) throw new Error("expected visible while pinned on and running");
+  k8sDo("stop");
+  if (prefs.sideK8s !== null) throw new Error(`expected sideK8s reset to null on stop, got ${prefs.sideK8s}`);
+  kiri.on({ type: "k8sop", op: "stop", state: "done", context: "kiri" });
+  if (!k8sHidden()) throw new Error("expected Kubernetes sidebar group hidden after stop even when previously pinned on");
+});
+
 report(R);

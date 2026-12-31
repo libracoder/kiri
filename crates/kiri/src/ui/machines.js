@@ -178,6 +178,7 @@ const mach = {
     hostHome: WIN ? "/root" : LINUX ? "/home/user" : "/Users/user",
     ownHome: WIN ? "/root" : LINUX ? "/var/home/user" : "/home/user",
     hostDir: WIN ? "" : LINUX ? "/home" : "/Users",
+    diskPath: "",
     wsl: false,
     arch: WIN || LINUX ? "amd64" : "arm64",
     cpus: 8,
@@ -217,9 +218,134 @@ const mMemSay = (mb) => (mb >= 1024 ? `${+(mb / 1024).toFixed(2)} GB` : `${Math.
 const mMemFlag = (mb) => (mb % 1024 ? `${Math.round(mb)}m` : `${mb / 1024}g`);
 const mShellCmd = (m) => `kiri machine shell ${mShQuote(m.name)}`;
 
+const mValidCacheSeg = (s) => /^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*$/.test(s);
+const mHexEncodeAscii = (s) => Array.from(s, (ch) => ch.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+const mHexDecodeAscii = (hex) => {
+  if (!hex || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) return "";
+  let out = "";
+  for (let i = 0; i < hex.length; i += 2) out += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+  return /^[0-9a-f:.]+$/i.test(out) ? out : "";
+};
+
+const mDisplayImage = (image, distro) => {
+  const s = String(image || "");
+  if (s.startsWith("kiri-machine-distro/")) {
+    const rest = s.slice("kiri-machine-distro/".length);
+    let body = "";
+    if (rest.startsWith("native/")) body = rest.slice("native/".length);
+    else if (rest.startsWith("arch/")) {
+      const slash = rest.indexOf("/", 5);
+      if (slash > 5) body = rest.slice(slash + 1);
+    }
+    if (body) {
+      if (body.startsWith("r/")) return body.slice(2);
+      if (body.startsWith("p/")) {
+        const afterP = body.slice(2);
+        const s1 = afterP.indexOf("/");
+        const s2 = s1 > 0 ? afterP.indexOf("/", s1 + 1) : -1;
+        if (s1 > 0 && s2 > s1 + 1) {
+          return `${afterP.slice(s1 + 1, s2)}:${afterP.slice(0, s1)}/${afterP.slice(s2 + 1)}`;
+        }
+      }
+      if (body.startsWith("v6/")) {
+        const afterV6 = body.slice(3);
+        const s1 = afterV6.indexOf("/");
+        const ip = s1 > 0 ? mHexDecodeAscii(afterV6.slice(0, s1)) : "";
+        if (ip) return `[${ip}]/${afterV6.slice(s1 + 1)}`;
+      }
+      if (body.startsWith("p6/")) {
+        const afterP6 = body.slice(3);
+        const s1 = afterP6.indexOf("/");
+        const s2 = s1 > 0 ? afterP6.indexOf("/", s1 + 1) : -1;
+        const ip = s1 > 0 && s2 > s1 + 1 ? mHexDecodeAscii(afterP6.slice(s1 + 1, s2)) : "";
+        if (ip) return `[${ip}]:${afterP6.slice(0, s1)}/${afterP6.slice(s2 + 1)}`;
+      }
+    }
+    // Legacy format fallback (`kiri-machine-distro/[arch-<arch>/]<repo>:<tag>`).
+    return rest.replace(/^arch-[^/]+\//, "");
+  }
+  if (s.startsWith("kiri-machine-base/")) {
+    const tag = s.slice(s.lastIndexOf(":") + 1);
+    const label = distro && distro !== "custom" && mHasOwn(M_DIST, distro) ? mNameOf(distro) : "";
+    if (tag.startsWith("imported-")) return label ? `${label} (imported)` : "Imported rootfs";
+    if (tag.startsWith("restore-")) return label ? `${label} (restored)` : "Restored snapshot";
+    if (tag.startsWith("clone-")) return label ? `${label} (cloned)` : "Cloned machine";
+    return label || "Custom image";
+  }
+  return s;
+};
+
+const mDistroCacheRef = (ref, arch) => {
+  const s = String(ref || "").trim();
+  if (!s || s.includes("@") || s.startsWith("sha256:") || /^(?:kiri-machine-distro|kiri-machine-base|kiri-machine-snap)\//.test(s)) return "";
+  const i = s.lastIndexOf(":");
+  const hasTag = i > s.lastIndexOf("/");
+  const fromImage = hasTag ? s.slice(0, i) : s;
+  const tag = hasTag ? s.slice(i + 1) : "latest";
+  if (!fromImage || !tag || /[A-Z\s]/.test(fromImage)) return "";
+  const a = arch ? String(arch).replace(/^linux\//, "").toLowerCase() : "";
+  if (a && !mValidCacheSeg(a)) return "";
+  const scope = a ? `arch/${a}` : "native";
+  const parts = fromImage.split("/");
+  const first = parts[0], rest = parts.slice(1);
+  if (!rest.every(mValidCacheSeg)) return "";
+  let encoded = "";
+  if (first.startsWith("[")) {
+    const close = first.indexOf("]");
+    if (close <= 1 || !rest.length) return "";
+    const ip = first.slice(1, close), after = first.slice(close + 1);
+    if (!/^[0-9a-f:.]+$/i.test(ip) || !ip.includes(":")) return "";
+    const hex = mHexEncodeAscii(ip);
+    if (!after) {
+      encoded = `v6/${hex}/${rest.join("/")}`;
+    } else if (/^:[0-9]{1,5}$/.test(after)) {
+      encoded = `p6/${after.slice(1)}/${hex}/${rest.join("/")}`;
+    } else {
+      return "";
+    }
+  } else {
+    const colon = first.indexOf(":");
+    if (colon >= 0) {
+      const host = first.slice(0, colon), port = first.slice(colon + 1);
+      if (!rest.length || !mValidCacheSeg(host) || !/^[0-9]{1,5}$/.test(port)) return "";
+      encoded = `p/${port}/${host}/${rest.join("/")}`;
+    } else {
+      if (!mValidCacheSeg(first)) return "";
+      encoded = rest.length ? `r/${first}/${rest.join("/")}` : `r/${first}`;
+    }
+  }
+  return `kiri-machine-distro/${scope}/${encoded}:${tag}`;
+};
+
+const mLegacyDistroCacheRef = (ref, arch) => {
+  const s = String(ref || "").trim();
+  if (!s || s.includes("@") || s.startsWith("sha256:")) return "";
+  const i = s.lastIndexOf(":");
+  const hasTag = i > s.lastIndexOf("/");
+  const repo = (hasTag ? s.slice(0, i) : s)
+    .split("/")
+    .map((seg) => seg.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, ""))
+    .filter(Boolean)
+    .join("/");
+  const tag = hasTag ? s.slice(i + 1) : "latest";
+  if (!repo || !tag) return "";
+  const a = arch ? String(arch).replace(/^linux\//, "").toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") : "";
+  return `kiri-machine-distro/${a ? `arch-${a}/` : ""}${repo}:${tag}`;
+};
+
+const mHasCachedImage = (ref, arch) => {
+  const imgs = ui.allImages || ui.images || [];
+  const cacheRef = mDistroCacheRef(ref, arch);
+  const legacyRef = mLegacyDistroCacheRef(ref, arch);
+  return imgs.some((x) => {
+    const tags = x.RepoTags || [];
+    return (cacheRef && tags.includes(cacheRef)) || (legacyRef && tags.includes(legacyRef)) || tags.includes(ref);
+  });
+};
+
 function mInferDistro(image, label) {
   if (label && (mHasOwn(M_DIST, label) || label === "custom")) return label;
-  const low = String(image || "").toLowerCase();
+  const low = mDisplayImage(image).toLowerCase();
   if (low.startsWith("ubuntu")) return "ubuntu";
   if (low.startsWith("debian")) return "debian";
   if (low.startsWith("alpine")) return "alpine";
@@ -301,7 +427,8 @@ function mFromContainer(c) {
     || restoringBusy
     || (deleting
       ? (c.State === "running" || c.State === "paused" || c.State === "restarting" ? "Stopping…" : "Deleting…")
-      : acting ? ({ start: "Starting…", stop: "Stopping…", restart: "Restarting…", remove: "Deleting…" }[acting.action] || "Working…") : "");
+      : acting ? ({ start: "Starting…", stop: "Stopping…", restart: "Restarting…", remove: "Deleting…" }[acting.action] || "Working…")
+      : (c.State !== "running" && c.State !== "paused" && ui.starting.has(c.Id) ? "Starting…" : ""));
   const startErr = ui.startErr[c.Id];
   const fail = pending?.fail || (startErr ? mClassifyStartErr(startErr, name) : null);
   const setupWarn = fail?.kind === "setup" && c.State === "running";
@@ -314,7 +441,7 @@ function mFromContainer(c) {
     cname: cname(c),
     name,
     distro,
-    image: c.Image || "",
+    image: mDisplayImage(c.Image || "", distro),
     state: c.State === "running" ? "running" : fail ? "failed" : "stopped",
     status: c.Status || (c.State === "running" ? "Running" : "Stopped"),
     busy,
@@ -619,6 +746,13 @@ function machinesEmpty() {
 
 /* ---- Machine detail ---- */
 const M_TABS = [["overview", "Overview"], ["logs", "Logs"], ["terminal", "Terminal"], ["files", "Files"], ["ports", "Ports"], ["snapshots", "Snapshots"], ["settings", "Settings"]];
+const mTabsFor = (m) => M_TABS.filter(([k]) => k !== "logs" || m.systemd || m.fail || mach.tab === "logs");
+
+function mResetDetail() {
+  const wasFull = ui.drawer?.full;
+  closeDetail();
+  if (ui.drawer && wasFull !== undefined) ui.drawer.full = wasFull;
+}
 
 function mStopPortsPoll() {
   if (mach.portsTimer) { clearInterval(mach.portsTimer); mach.portsTimer = null; }
@@ -652,7 +786,7 @@ function machClose() {
 
 function mBindDetail(m, tab) {
   if (!m.container) {
-    closeDetail();
+    mResetDetail();
     return;
   }
   const c = m.container;
@@ -661,7 +795,7 @@ function mBindDetail(m, tab) {
   const execUid = !WIN && mach.info.uid != null ? mach.info.uid : null;
   const execHome = mGuestHome(m);
   if (ui.detail?.id !== c.Id) {
-    closeDetail();
+    mResetDetail();
     ui.detail = {
       id: c.Id, name, tab, info: null, logsOn: false, follow: true, logNewest: false, logFilter: "", logLevel: "",
       execUser, execUid, execHome,
@@ -737,7 +871,7 @@ function machineDetail(m, content = $("content"), inDrawer = false) {
   const a = (k) => `data-m="${k}" data-n="${esc(m.name)}"`;
   if (m.container && ui.detail?.id !== m.id) mBindDetail(m, mach.tab);
   else if (m.container && ui.detail?.id === m.id) ui.detail.name = m.cname;
-  else if (!m.container && ui.detail) closeDetail();
+  else if (!m.container && ui.detail) mResetDetail();
   if (!inDrawer) {
     setHTML($("title"), `<span class="crumb"><button data-m="back">Machines</button><span aria-hidden="true">›</span><span>${esc(m.name)}</span></span>`);
     $("ltabs").hidden = true;
@@ -749,10 +883,10 @@ function machineDetail(m, content = $("content"), inDrawer = false) {
   const openUrl = webPort ? portHref({ PublicPort: webPort.to }) : (domain && m.container?.Ports?.length ? domain : "");
   const head = `<div class="dhead"><div class="tile-wrap">${mTile(m)}</div><div class="who"><b>${esc(m.name)}</b></div>${mPill(m)}${domain && up ? localChip(domain) + copyBtn(domain, "address") : ""}${mChips(m)}${inDrawer ? drawerControls() : ""}
     <dl class="dfacts"><div><dt>Image</dt><dd><span class="mono">${esc(m.image)}</span></dd></div><div><dt>User</dt><dd>${esc(mach.info.user)}</dd></div><div><dt>Shell command</dt><dd><span class="mono">${esc(mShellCmd(m))}</span>${copyBtn(mShellCmd(m), "command")}</dd></div></dl></div>
-    <div class="dtabs" role="tablist">${M_TABS.map(([k, l]) => `<button ${a("tab")} data-tab="${k}" aria-current="${mach.tab === k}">${l}</button>`).join("")}<span class="spacer"></span><span class="dacts">
+    <div class="dtabs" role="tablist">${mTabsFor(m).map(([k, l]) => `<button ${a("tab")} data-tab="${k}" aria-current="${mach.tab === k}">${l}</button>`).join("")}<span class="spacer"></span><span class="dacts">
     ${busy ? `<span class="hspin mspin"></span>` : (up ? (openUrl ? ibtn("open", `Open ${openUrl}`, `data-open="${esc(openUrl)}"`) : "") + ibtn("restart", "Restart", a("restart")) + ibtn("stop", "Stop", a("stop"), "halt") : m.fail && !m.id ? "" : ibtn("play", "Start", a("start"), "go")) + ibtn("trash", "Delete", a("delete"), "danger")}${btn("⋯", `${a("menu")} title="More" aria-label="More for ${esc(m.name)}" aria-haspopup="menu"`, "more")}</span></div>`;
 
-  const key = `${m.name}|${mach.tab}|${up}|${m.busy || ""}|${busy ? "1" : "0"}|${m.fail?.s || ""}|${inDrawer ? "d" : "f"}`;
+  const key = `${m.name}|${mach.tab}|${up}|${busy ? "1" : "0"}|${m.fail?.s || ""}|${inDrawer ? "d" : "f"}`;
   let body = content.querySelector("#mbody");
   const sameFrame = body && content._mkey === key;
 
@@ -850,25 +984,11 @@ function machineDetail(m, content = $("content"), inDrawer = false) {
   } else if (mach.tab === "snapshots") {
     const sstate = mach.snapshots.get(m.name) || { loaded: false, busy: "", items: [] };
     const snapKey = `${m.name}|${sstate.loaded}|${sstate.busy}|${JSON.stringify(sstate.items)}`;
-    if (body.dataset.mtab === "snapshots" && body.dataset.msnap === snapKey && sameFrame && body.querySelector("#msnap-form")) return;
-    const oldInp = body.dataset.mtab === "snapshots" && body.dataset.msnapMachine === m.name ? body.querySelector("#msnap-name") : null;
-    const draft = oldInp && !oldInp.disabled ? oldInp.value : "";
-    const focused = Boolean(oldInp && !oldInp.disabled && document.activeElement === oldInp);
-    const selStart = focused ? oldInp.selectionStart : null;
-    const selEnd = focused ? oldInp.selectionEnd : null;
+    if (body.dataset.mtab === "snapshots" && body.dataset.msnap === snapKey && sameFrame && body.querySelector("#msnap-new")) return;
     body.dataset.mtab = "snapshots";
     body.dataset.msnap = snapKey;
     body.dataset.msnapMachine = m.name;
     body.innerHTML = warnBanner + mSnapshotsTab(m, sstate);
-    const nextInp = $("msnap-name");
-    if (draft && nextInp && !nextInp.disabled) nextInp.value = draft;
-    mSnapshotsReady(m);
-    if (focused && nextInp && !nextInp.disabled) {
-      nextInp.focus();
-      if (selStart != null && selEnd != null && typeof nextInp.setSelectionRange === "function") {
-        nextInp.setSelectionRange(selStart, selEnd);
-      }
-    }
   } else if (mach.tab === "settings") {
     const ready = !m.id || !!m.info;
     const sver = `${ready}|${mach.settingsVer}|${m.id || ""}|${m.info ? (m.cpus || "") + ":" + (m.memmb || "") + ":" + (m.storagemb || "") + ":" + m.auto + ":" + (mach.ports.get(m.id)?.auto ?? m.autoports) + ":" + m.name : ""}`;
@@ -898,7 +1018,11 @@ function mOverview(m, up) {
         ? "Inside the machine."
         : `Shared with this ${comp}. Deleting files here deletes them on your ${comp}.`;
   const domain = up && m.container ? localUrl(m.container, m.cname) : "";
-  return `<dl class="kv">
+  const busyText = m.busy || (mach.restoring.has(m.name) ? (mach.restoring.get(m.name)?.label || `Restoring ${mach.restoring.get(m.name)?.snap || ""}…`) : "");
+  const progressCard = busyText
+    ? `<div class="mprog-card" role="status" aria-live="polite"><div class="mprog-top"><span class="hspin"></span><span>${esc(busyText)}</span>${m.pull != null ? `<span class="mprog-pct">${Math.max(0, Math.min(100, Math.round(m.pull)))}%</span>` : ""}</div><div class="mprog-bar"><div class="mprog-fill${m.pull != null ? "" : " indet"}"${m.pull != null ? ` style="width:${Math.max(2, Math.min(100, Math.round(m.pull)))}%"` : ""}></div></div></div>`
+    : "";
+  return `${progressCard}<dl class="kv">
     ${row("Image", mono(m.image))}
     ${row("User", WIN ? "root" : `${esc(mach.info.user)}, with sudo and no password`)}
     ${row("Home", `${mono(mHomeOf(m))}<br><span class="${hostHomeDanger ? "mred" : "muted"}">${homeDesc}</span>`)}
@@ -986,50 +1110,68 @@ function mSnapshotsTab(m, sstate) {
       ? `Snapshots capture this machine's root filesystem and installed packages. Your ${comp}'s shared home folder is untouched.`
       : `Snapshots capture this machine's root filesystem, installed packages, and home folder so you can roll back in seconds.`;
   const busy = !!sstate.busy;
-  const form = `<form id="msnap-form" class="mset" style="margin-bottom:16px">
-    <label for="msnap-name">New snapshot</label>
-    <div>
-      <div style="display:flex;gap:8px;align-items:center">
-        <input class="field" id="msnap-name" placeholder="before-upgrade" autocomplete="off" spellcheck="false" style="max-width:260px"${busy ? " disabled" : ""}>
-        <button type="submit" class="btn primary" id="msnap-create"${busy ? " disabled" : ""}>${busy ? esc(sstate.busy) : "Create snapshot"}</button>
-      </div>
-      <small id="msnap-err" class="mred"></small>
-    </div>
-  </form>`;
+  const bar = `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px">
+    <p class="mlead" style="margin:0">${lead}</p>
+    <button type="button" class="btn primary" id="msnap-new" data-m="snapnew" data-n="${esc(m.name)}" style="flex:none"${busy ? " disabled" : ""}>${busy ? esc(sstate.busy) : "New snapshot"}</button>
+  </div>`;
   if (!sstate.loaded) {
-    return `<p class="mlead">${lead}</p>${form}<p class="muted">Loading snapshots…</p>`;
+    return `${bar}<p class="muted">Loading snapshots…</p>`;
   }
   if (!sstate.items.length) {
-    return `<p class="mlead">${lead}</p>${form}<div class="empty"><div><h3>No snapshots yet</h3><p>Take a snapshot before upgrading packages or trying changes so you can roll back cleanly.</p></div></div>`;
+    return `${bar}<div class="empty"><div><h3>No snapshots yet</h3><p>Take a snapshot before upgrading packages or trying changes so you can roll back cleanly.</p></div></div>`;
   }
   const rows = sstate.items.map((s) => `<tr>
     <td><b class="mono">${esc(s.name)}</b></td>
     <td>${esc(mSnapAge(s.created))}</td>
     <td class="num">${s.size ? size(s.size) : "-"}</td>
-    <td class="r"><span class="mbtns">${btn("Restore", `data-m="snaprestore" data-n="${esc(m.name)}" data-snap="${esc(s.name)}"${busy ? " disabled" : ""}`)}${btn("Delete", `data-m="snapdelete" data-n="${esc(m.name)}" data-snap="${esc(s.name)}"${busy ? " disabled" : ""}`, "danger")}</span></td>
+    <td class="r"><span class="mbtns">${ibtn("restart", `Restore ${esc(s.name)}`, `data-m="snaprestore" data-n="${esc(m.name)}" data-snap="${esc(s.name)}"${busy ? " disabled" : ""}`)}${ibtn("trash", `Delete ${esc(s.name)}`, `data-m="snapdelete" data-n="${esc(m.name)}" data-snap="${esc(s.name)}"${busy ? " disabled" : ""}`, "danger")}</span></td>
   </tr>`).join("");
-  return `<p class="mlead">${lead}</p>${form}<table class="files mtab"><thead><tr><th>Snapshot</th><th>Created</th><th>Size</th><th class="r">Actions</th></tr></thead><tbody>${rows}</tbody></table>`;
+  return `${bar}<table class="files mtab"><thead><tr><th>Snapshot</th><th>Created</th><th>Size</th><th class="r">Actions</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
-function mSnapshotsReady(m) {
-  const f = $("msnap-form");
-  if (!f) return;
-  const inp = $("msnap-name");
-  const err = $("msnap-err");
-  const btnEl = $("msnap-create");
+function mSnapCreateDialog(m) {
+  if (!m?.id) return;
+  const sstate = mach.snapshots.get(m.name);
+  if (sstate?.busy) return;
+  const prevSnapScrim = document.querySelector(".msnap-scrim");
+  if (prevSnapScrim) (prevSnapScrim._close ? prevSnapScrim._close() : prevSnapScrim.remove());
+  const comp = mComputer();
+  const desc = m.home === "folder"
+    ? `Captures ${esc(m.name)}'s root filesystem and installed packages. Your chosen home folder is untouched.`
+    : m.home === "host" && !WIN
+      ? `Captures ${esc(m.name)}'s root filesystem and installed packages. Your ${comp}'s shared home folder is untouched.`
+      : `Captures ${esc(m.name)}'s root filesystem, installed packages, and home folder so you can roll back in seconds.`;
+  const scrim = document.createElement("div");
+  scrim.className = "scrim msnap-scrim";
+  scrim.innerHTML = `<form id="msnap-form" class="dialog" role="dialog" aria-modal="true" aria-labelledby="msnap-t">
+    <h3 id="msnap-t">New snapshot</h3>
+    <p class="mlead">${desc}</p>
+    <div class="mset"><label for="msnap-name">Snapshot name</label><div><input class="field" id="msnap-name" placeholder="before-upgrade" autocomplete="off" spellcheck="false"><small id="msnap-err" class="mred"></small></div></div>
+    <div class="row-end"><span></span><span><button type="button" class="btn" data-x>Cancel</button> <button type="submit" class="btn primary" id="msnap-create" disabled>Create snapshot</button></span></div>
+  </form>`;
+  document.body.append(scrim);
+  const close = () => { scrim.remove(); document.removeEventListener("keydown", key, true); };
+  scrim._close = close;
+  const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
+  document.addEventListener("keydown", key, true);
+  scrim.addEventListener("click", (e) => { if (e.target === scrim || e.target.closest("[data-x]")) close(); });
+  const inp = scrim.querySelector("#msnap-name");
+  const err = scrim.querySelector("#msnap-err");
+  const btnEl = scrim.querySelector("#msnap-create");
   const validate = () => {
     const val = inp.value.trim();
     const bad = !val ? "" : mSnapValid(val) ? "" : "Start with a letter or digit; use letters, digits, dots, underscores and dashes.";
     err.textContent = bad;
-    const sstate = mach.snapshots.get(m.name);
-    btnEl.disabled = !val || !!bad || !!sstate?.busy;
+    btnEl.disabled = !val || !!bad;
   };
   inp.addEventListener("input", validate);
   validate();
-  f.addEventListener("submit", (e) => {
+  inp.focus();
+  scrim.querySelector("form").addEventListener("submit", (e) => {
     e.preventDefault();
     const snap = inp.value.trim();
     if (!mSnapValid(snap)) return;
+    close();
     const cur = mach.snapshots.get(m.name) || { loaded: true, busy: "", items: [] };
     cur.busy = "Creating…";
     mach.snapshots.set(m.name, cur);
@@ -1147,6 +1289,7 @@ function mCloneDialog(m) {
     });
     machClose();
     if (ui.view !== "machines") show("machines");
+    if (typeof isSplitView === "function" && isSplitView("machines")) openMachine(name, "overview", { drawer: true });
     else render();
     send("machineclone", { value: payload });
   });
@@ -1528,6 +1671,7 @@ function mMenu(btnEl, m) {
     it("clone", "Clone…", busy || !m.id) +
     it("snapshots", "Snapshots", busy || !m.id) +
     it("export", mach.exporting.has(m.name) ? "Exporting…" : "Export…", busy || !m.id || mach.exporting.has(m.name)) +
+    it("logs", "Boot logs", !m.id) +
     it("settings", "Settings", busy || !m.id) +
     `<hr>` +
     it("delete", "Delete", busy, "danger");
@@ -1558,6 +1702,9 @@ function mAct(k, m) {
   if (!m.id) return;
   delete ui.startErr[m.id];
   mach.pending.delete(m.name);
+  if (k === "start" && typeof isSplitView === "function" && isSplitView("machines")) {
+    openMachine(m.name, "overview", { drawer: true });
+  }
   containerAction(k, m.id);
 }
 
@@ -1625,14 +1772,14 @@ function mRetry(m) {
 }
 
 function mStartCreate(req) {
-  const cached = ui.images.some((i) => (i.RepoTags || []).includes(req.image));
+  const cached = mHasCachedImage(req.image, req.intel ? "amd64" : "");
   mach.pending.set(req.name, {
     id: null,
     container: null,
     cname: `machine-${req.name}`,
     name: req.name,
     distro: req.distro,
-    image: req.image,
+    image: mDisplayImage(req.image),
     state: "stopped",
     status: "Creating",
     busy: cached ? "Setting up…" : "Downloading 0%",
@@ -1659,6 +1806,7 @@ function mStartCreate(req) {
   });
   machClose();
   if (ui.view !== "machines") show("machines");
+  if (typeof isSplitView === "function" && isSplitView("machines")) openMachine(req.name, "overview", { drawer: true });
   else render();
   send("machinecreate", { value: req });
 }
@@ -1742,19 +1890,26 @@ function newMachine(first) {
   const free = () => mFreeName(f.distro === "custom" ? "machine" : f.distro);
   f.name = free();
   const H = [
-    ...(WIN ? [] : [["host", LINUX ? "My home folder" : "My Mac's home folder"]]),
-    ["local", "Its own home folder"],
-    ["folder", "Another folder…"],
+    ...(WIN ? [] : [["host", LINUX ? "Host home" : "Mac home"]]),
+    ["local", "Isolated"],
+    ["folder", "Folder"],
   ];
   const row = (id, t, c, hid, role) => `<div class="nm-r" id="r-${id}"${hid ? " hidden" : ""}><div class="t">${t}<small id="s-${id}"${role ? ` role="${role}"` : ""}></small></div><div class="nm-c">${c}</div></div>`;
   const step = (k, l) => `<div class="nm-st" data-k="${k}"><button type="button" data-by="-1" aria-label="Less: ${l}">−</button><label class="nm-v"><input aria-label="${l}" aria-describedby="s-${k}" inputmode="decimal" autocomplete="off" spellcheck="false"></label>${k === "mem" || k === "disk" ? `<span class="nm-u"><select id="${k === "mem" ? "n-mu" : "n-du"}" aria-label="${l} unit"><option>MB</option><option>GB</option></select></span>` : ""}<button type="button" data-by="1" aria-label="More: ${l}">+</button></div>`;
   const sw = (id, l) => `<input type="checkbox" role="switch" class="nm-sw" id="${id}" aria-label="${l}">`;
   const os = `<div class="nm-os" role="radiogroup" aria-label="Linux">${M_KINDS.map((k) => `<button type="button" role="radio" data-os="${k}" style="${mDistroVars(k)}"><span class="nm-os-ico">${mLogoSvg(k)}</span><span class="nm-os-t"><span class="nm-os-n">${mNameOf(k)}</span><small data-sz="${k}"></small></span></button>`).join("")}</div>`;
+  const homeSeg = `<div class="nm-seg" role="radiogroup" aria-label="Home folder">${H.map(([v, l]) => `<button type="button" role="radio" data-home="${v}" aria-checked="false">${l}</button>`).join("")}</div><select id="n-home" aria-label="Home folder" hidden>${H.map(([v, l]) => `<option value="${v}">${l}</option>`).join("")}</select>`;
+  const advRows = row("sshagent", "SSH agent", sw("n-sshagent", "SSH agent forwarding"))
+    + row("bridge", "Host bridge", sw("n-bridge", "Host browser and clipboard bridge"))
+    + row("docker", "Docker access", sw("n-docker", "Docker access"))
+    + row("sys", "Background services", sw("n-sys", "Background services"))
+    + (mIsIntelHost() ? "" : row("intel", "Intel machine", sw("n-intel", "Intel machine")));
   const rows = row("name", "Name", `<input class="field" id="n-name" aria-label="Name" aria-describedby="s-name" autocomplete="off" spellcheck="false">`, false, "alert")
     + row("img", "Image", `<input class="field" id="n-img" aria-label="Image" placeholder="Such as node:22" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="n-file">Open file…</button>`, true)
     + row("ver", "Version", `<select id="n-ver" aria-label="Version"></select><span class="nm-one" id="n-one" hidden></span>`)
-    + row("home", "Home folder", `<select id="n-home" aria-label="Home folder">${H.map(([v, l]) => `<option value="${v}">${l}</option>`).join("")}</select>`)
-    + row("dir", "Folder", `<span class="nm-path" id="p-dir"><bdi></bdi></span><button type="button" class="btn" id="n-ch">Change</button>`, true)
+    + `<div class="nm-r" id="r-home"><div class="t">Home folder</div><div class="nm-c">${homeSeg}</div></div>`
+    + `<small class="nm-hsub" id="s-home"></small>`
+    + `<div class="nm-hmap" id="n-hmap"><div class="nm-hmap-row"><span class="nm-hmap-tag" id="n-htag"></span><span class="nm-hmap-p" id="p-dir"><bdi></bdi></span><span class="nm-hmap-arr" id="n-harr" aria-hidden="true"></span><span class="nm-hmap-g" id="n-hg"></span><button type="button" class="btn" id="n-ch" hidden>Change</button></div><div class="nm-hmap-note" id="n-hnote"></div></div>`
     + row("extra", "Extra folder", `<span class="nm-path" id="p-extra"><bdi></bdi></span><button type="button" class="btn" id="n-noextra">Remove</button>`, true)
     + row("mounts", "Extra mounts", `<button type="button" class="btn" id="n-addmount">Add folder…</button>`)
     + `<div class="nm-mounts" id="n-mounts" hidden></div>`
@@ -1764,11 +1919,7 @@ function newMachine(first) {
     + row("rec", "Start with", `<span class="nm-ri" id="n-ri"></span><select id="n-rec" aria-label="Start with">${M_RECIPES.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}</select>`)
     + row("script", "Script", `<span class="nm-path" id="p-script"><bdi></bdi></span><button type="button" class="btn" id="n-chrec">Change</button>`, true)
     + row("cfg", "Config file", `<span class="nm-path" id="p-cfg"><bdi></bdi></span><button type="button" class="btn" id="n-clrcfg">Clear</button>`, true)
-    + row("sshagent", "SSH agent", sw("n-sshagent", "SSH agent forwarding"))
-    + row("bridge", "Host bridge", sw("n-bridge", "Host browser and clipboard bridge"))
-    + row("docker", "Docker access", sw("n-docker", "Docker access"))
-    + row("sys", "Background services", sw("n-sys", "Background services"))
-    + (mIsIntelHost() ? "" : row("intel", "Intel machine", sw("n-intel", "Intel machine")));
+    + `<details class="nm-adv" id="n-adv"><summary class="nm-adv-h"><span class="nm-adv-t"><svg class="nm-adv-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Advanced options</span><span class="nm-adv-meta" id="n-adv-meta"></span></summary><div class="nm-adv-body">${advRows}</div></details>`;
   const stage = `<div class="nm-stage">
     <div class="nm-stage-h"><h3>New machine</h3><button type="button" class="btn" id="n-importcfg">Import config…</button></div>
     <div class="nm-showcase">
@@ -1813,6 +1964,7 @@ function newMachine(first) {
   const wait = {};
   const badLim = {};
   const editing = {};
+  let wasOnlyIntel = false;
 
   const setOs = (k) => {
     f.distro = k;
@@ -1879,19 +2031,47 @@ function newMachine(first) {
       note("ver", v.until === "Rolling" ? "Always updating" : `Updates until ${v.until}`);
     }
     q("#n-home").value = f.home;
+    scrim.querySelectorAll("[data-home]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.home === f.home)));
     const link = (id, t) => ` <button type="button" class="linkish" id="${id}">${t}</button>`;
     const path = (id, p) => { q("#r-" + id).hidden = !p; q(`#p-${id} bdi`).textContent = p; q("#p-" + id).title = p; };
-    note(
-      "home",
-      f.home === "host"
-        ? `Shared with this ${comp}. Deleting files here deletes them on your ${comp}.`
-        : f.home === "local"
-          ? "Kept inside the machine. Fastest."
-          : `A folder on this ${comp}`,
-      f.home === "host" ? "bad" : ""
-    );
-    path("dir", f.home === "folder" ? f.folder : "");
-    note("dir", f.fat ? `Can't keep Linux permissions.<br>${link("n-extra", "Use as an extra folder")}` : "", "warn");
+    const hmap = q("#n-hmap"), htag = q("#n-htag"), hdir = q("#p-dir"), harr = q("#n-harr"), hg = q("#n-hg"), hch = q("#n-ch"), hnote = q("#n-hnote");
+    const hostPath = mach.info.hostHome || (LINUX ? "/home/user" : "/Users/user");
+    const ownPath = mach.info.ownHome || (WIN ? "/root" : LINUX ? "/var/home/user" : "/home/user");
+    if (f.home === "host") {
+      note("home", `Shared live with this ${comp}. Deleting files here deletes them on your ${comp}.`, "nm-hsub live");
+      if (hmap) hmap.className = "nm-hmap live";
+      if (htag) htag.textContent = LINUX ? "Host" : "Mac";
+      if (hdir) { hdir.querySelector("bdi").textContent = hostPath; hdir.title = hostPath; }
+      if (harr) harr.textContent = "↔";
+      if (hg) { hg.textContent = `~ (${hostPath})`; hg.title = hostPath; }
+      if (hch) hch.hidden = true;
+      if (hnote) { hnote.className = "nm-hmap-note"; hnote.textContent = ""; }
+    } else if (f.home === "local") {
+      note("home", `Stored on Linux ext4 inside Kiri's disk, separate from your ${comp}'s home folder. Fast and included in snapshots.`, "nm-hsub");
+      if (hmap) hmap.className = "nm-hmap";
+      if (htag) htag.textContent = "Linux";
+      if (hdir) { hdir.querySelector("bdi").textContent = ownPath; hdir.title = ownPath; }
+      if (harr) harr.textContent = "";
+      if (hg) { hg.textContent = `~ (${ownPath})`; hg.title = ownPath; }
+      if (hch) hch.hidden = true;
+      if (hnote) {
+        hnote.className = "nm-hmap-note";
+        const dp = mach.info.diskPath;
+        hnote.innerHTML = dp ? `Disk: <span class="mono" title="${esc(dp)}">${esc(dp)}</span>` : "Stored inside Kiri's virtual disk.";
+      }
+    } else {
+      note("home", f.folder ? `Mounted live as ${esc(ownPath)} (~) inside the machine.` : `Choose a folder on this ${comp} to mount as ${esc(ownPath)} (~).`, "nm-hsub");
+      if (hmap) hmap.className = `nm-hmap${f.fat ? " warn" : ""}`;
+      if (htag) htag.textContent = "Folder";
+      if (hdir) { hdir.querySelector("bdi").textContent = f.folder || "No folder chosen"; hdir.title = f.folder || ""; }
+      if (harr) harr.textContent = f.folder ? "↔" : "";
+      if (hg) { hg.textContent = f.folder ? ownPath : ""; hg.title = ownPath; }
+      if (hch) { hch.hidden = false; hch.textContent = f.folder ? "Change" : "Choose…"; }
+      if (hnote) {
+        hnote.className = `nm-hmap-note${f.fat ? " warn" : ""}`;
+        hnote.innerHTML = f.fat ? `Can't keep Linux permissions on this drive.${link("n-extra", "Use as an extra folder")}` : "";
+      }
+    }
     path("extra", f.drive);
     const badMounts = mValidateMounts(f.mounts, {
       home: f.home,
@@ -1958,7 +2138,15 @@ function newMachine(first) {
     if (it) {
       it.disabled = only; it.checked = only || f.intel;
       note("intel", only ? `${mNameOf(f.distro)} is Intel only. Slower on this ${comp}` : `Slower on this ${comp}`);
+      if (only && !wasOnlyIntel) {
+        const adv = q("#n-adv");
+        if (adv) adv.open = true;
+      }
     }
+    wasOnlyIntel = only;
+    const advCount = (f.sshAgent ? 1 : 0) + (f.hostBridge ? 1 : 0) + (f.docker ? 1 : 0) + (f.systemd ? 1 : 0) + (it && (only || f.intel) ? 1 : 0);
+    const advMeta = q("#n-adv-meta");
+    if (advMeta) advMeta.textContent = advCount ? `${advCount} enabled` : "";
     const setupFlag = f.recipe === "file"
       ? (f.setupScript ? ` --setup ${mShQuote(f.setupScript)}` : " --setup setup.sh")
       : f.recipe ? ` --setup ${f.recipe}` : "";
@@ -1988,7 +2176,7 @@ function newMachine(first) {
     const wantStorage = f.disk < have.disk || f.storagePinned;
     const c = `kiri machine create ${f.name || "NAME"} ${cu ? `--image ${mShQuote(f.image || "IMAGE")}` : `--distro ${f.distro}${f.ver === M_DEFAULT_TAG[f.distro] ? "" : ":" + f.ver}`}${cfgFlag}${h}${f.drive ? ` --folder ${mShQuote(f.drive)}` : ""}${mountFlags}${f.docker ? " --docker" : ""}${f.sshAgent ? " --ssh-agent" : ""}${f.hostBridge ? " --host-bridge" : ""}${f.systemd ? " --systemd" : ""}${only || f.intel ? " --arch amd64" : ""}${f.cpu < have.cpu ? ` --cpus ${+f.cpu.toFixed(2)}` : ""}${f.mem < have.mem ? ` --memory ${mMemFlag(f.mem)}` : ""}${wantStorage ? ` --storage ${mMemFlag(f.disk)}` : ""}${setupFlag}`;
     q("#n-cmd code").textContent = c; q("#n-cmd span").innerHTML = copyBtn(c, "command");
-    q("#n-size").textContent = cu ? "" : ui.images.some((x) => (x.RepoTags || []).includes(img())) ? "Already downloaded" : `${mMbSay(v.mb)} to download`;
+    q("#n-size").textContent = cu ? "" : mHasCachedImage(img(), (only || f.intel) ? "amd64" : "") ? "Already downloaded" : `${mMbSay(v.mb)} to download`;
     const hasErr = !!bad || !!badLim.cpu || !!badLim.mem || !!badLim.disk || !!badMounts || badSshKeys;
     const hasWarn = f.home === "folder" && (!f.folder || f.fat);
     const blocked = hasErr || (cu && !f.image) || hasWarn || (f.recipe === "file" && !f.setupScript);
@@ -2030,8 +2218,14 @@ function newMachine(first) {
   scrim.addEventListener("click", (e) => {
     const at = (s) => e.target.closest(s);
     if (e.target === scrim || at("[data-x]")) return close();
-    const o = at("[data-os]"), s = at("[data-by]");
+    const o = at("[data-os]"), s = at("[data-by]"), hm = at("[data-home]");
     if (o) { setOs(o.dataset.os); draw(); if (f.distro === "custom") q("#n-img").focus(); return; }
+    if (hm) {
+      const next = hm.dataset.home;
+      if (next === "folder") return f.folder ? (f.home = "folder", draw()) : pickDir();
+      f.home = next;
+      return draw();
+    }
     if (s) return lim(s.parentNode.dataset.k, +s.dataset.by);
     if (at("#n-cmdb")) { const x = q("#n-cmd"); x.hidden = !x.hidden; q("#n-cmdb").setAttribute("aria-expanded", !x.hidden); return; }
     if (at("#n-ch")) return pickDir();
@@ -2134,6 +2328,9 @@ function newMachine(first) {
           disk: cfg.storage_mb != null ? f.disk : null,
         };
         f.configImportSeq += 1;
+        wasOnlyIntel = false;
+        const adv = q("#n-adv");
+        if (adv) adv.open = Boolean(f.sshAgent || f.hostBridge || f.docker || f.systemd || (!mIsIntelHost() && f.intel));
         draw();
       });
     }
@@ -2173,7 +2370,18 @@ function newMachine(first) {
   });
 
   scrim.addEventListener("keydown", (e) => {
-    const o = e.target.closest("[data-os]"), i = e.target.closest(".nm-st input");
+    const o = e.target.closest("[data-os]"), hb = e.target.closest("[data-home]"), i = e.target.closest(".nm-st input");
+    if (hb && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) {
+      e.preventDefault();
+      const opts = H.map(([v]) => v);
+      const cur = opts.indexOf(hb.dataset.home);
+      const next = e.key === "Home" ? opts[0]
+        : e.key === "End" ? opts[opts.length - 1]
+        : opts[(cur + (e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1) + opts.length) % opts.length];
+      if (next && next !== f.home) { f.home = next; draw(); }
+      q(`[data-home="${next}"]`)?.focus();
+      return;
+    }
     const d = { ArrowRight: 1, ArrowDown: 4, ArrowLeft: -1, ArrowUp: -4 }[e.key];
     if (!d) return;
     if (o) {
@@ -2307,6 +2515,7 @@ function machinesOn(e) {
         hostHome: e.hostHome || mach.info.hostHome,
         ownHome: e.ownHome || mach.info.ownHome,
         hostDir: e.hostDir != null ? e.hostDir : mach.info.hostDir,
+        diskPath: e.diskPath != null ? e.diskPath : mach.info.diskPath,
         wsl: e.wsl != null ? !!e.wsl : mach.info.wsl,
         arch: e.arch || mach.info.arch,
         cpus: e.cpus || mach.info.cpus,
@@ -2359,7 +2568,7 @@ function machinesOn(e) {
             if (mach.open === e.oldName) {
               mach.open = targetName;
               mach.openId = e.newId;
-              if (ui.detail && ui.detail.id !== e.newId) closeDetail();
+              if (ui.detail && ui.detail.id !== e.newId) mResetDetail();
             }
           } else {
             mach.restoring.delete(e.oldName);
@@ -2395,7 +2604,7 @@ function machinesOn(e) {
           mach.open = nextName;
           if (e.newId) {
             mach.openId = e.newId;
-            if (ui.detail && ui.detail.id !== e.newId) closeDetail();
+            if (ui.detail && ui.detail.id !== e.newId) mResetDetail();
           }
         }
         if (ui.detail?.id) {
@@ -2479,7 +2688,7 @@ function machinesOn(e) {
       } else if (e.action === "restore" && e.snap) {
         if (e.newId && mach.open === mname) {
           mach.openId = e.newId;
-          if (ui.detail && ui.detail.id !== e.newId) closeDetail();
+          if (ui.detail && ui.detail.id !== e.newId) mResetDetail();
         }
         toast("ok", `Restored ${mname} to ${e.snap}`);
       }
@@ -2516,7 +2725,7 @@ function machinesAfterEvent(e) {
         if (s?.busy) s.busy = "";
         if (mach.open === rname) {
           mach.openId = r.newId;
-          if (ui.detail && ui.detail.id !== r.newId) closeDetail();
+          if (ui.detail && ui.detail.id !== r.newId) mResetDetail();
         }
         clearedRestoring = true;
       }
@@ -2556,6 +2765,7 @@ document.addEventListener("click", (ev) => {
   if (k === "snapshots") return openMachine(m.name, "snapshots", { drawer: keepSplit });
   if (k === "clone") return mCloneDialog(m);
   if (k === "export") return mExport(m);
+  if (k === "snapnew") return mSnapCreateDialog(m);
   if (k === "snaprestore") return mSnapRestore(m, b.dataset.snap);
   if (k === "snapdelete") return mSnapDelete(m, b.dataset.snap);
   if (k === "logs") return openMachine(m.name, "logs", { drawer: keepSplit });
