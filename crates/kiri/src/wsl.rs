@@ -1467,7 +1467,7 @@ fn is_box_side_cp_arg(s: &str) -> bool {
     s.contains(':')
 }
 
-const BOX_WINDOWS_HELP: &str = "usage: kiri box COMMAND
+const BOX_WINDOWS_HELP: &str = "usage: kbx COMMAND  (or: kiri box COMMAND)
 
 Agents
   claude [OPTIONS] [ARGS...]   Claude Code in a box, in the folder you are in
@@ -1481,7 +1481,7 @@ Boxes
 Commands & files
   exec | shell | jobs | kill | logs | cp | export | policy | reap | stats | top | snapshot | port | volume
 
-Run `kiri box <COMMAND> --help` after setting up Kiri for full options.";
+Run `kbx <COMMAND> --help` (or `kiri box <COMMAND> --help`) after setting up Kiri for full options.";
 
 fn canon_windows_path(raw: &str) -> String {
     #[cfg(windows)]

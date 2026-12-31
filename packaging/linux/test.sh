@@ -31,7 +31,7 @@ test_package() { # name full(0|1)
   echo "#### $name"
   echo "== packages"
   dpkg-deb -I "$deb" | sed -n '2,9p' | sed 's/^/     /'
-  check "deb lists kiri, kiri-init, kiri-forge, kfg, unit, copyright" "dpkg-deb -c '$deb' | grep -q 'usr/bin/kiri$' && dpkg-deb -c '$deb' | grep -q usr/bin/kiri-init && dpkg-deb -c '$deb' | grep -q usr/bin/kiri-forge && dpkg-deb -c '$deb' | grep -q usr/bin/kfg && dpkg-deb -c '$deb' | grep -q lib/systemd/system/kiri.service && dpkg-deb -c '$deb' | grep -q usr/share/doc/$name/copyright"
+  check "deb lists kiri, kiri-init, kiri-forge, kfg, kbx, unit, copyright" "dpkg-deb -c '$deb' | grep -q 'usr/bin/kiri$' && dpkg-deb -c '$deb' | grep -q usr/bin/kiri-init && dpkg-deb -c '$deb' | grep -q usr/bin/kiri-forge && dpkg-deb -c '$deb' | grep -q usr/bin/kfg && dpkg-deb -c '$deb' | grep -q usr/bin/kbx && dpkg-deb -c '$deb' | grep -q lib/systemd/system/kiri.service && dpkg-deb -c '$deb' | grep -q usr/share/doc/$name/copyright"
   check "deb carries LICENSE and NOTICE" "dpkg-deb -c '$deb' | grep -q usr/share/doc/$name/LICENSE && dpkg-deb -c '$deb' | grep -q usr/share/doc/$name/NOTICE"
   if [ "$full" = 1 ]; then
     check "deb carries docker, compose, buildx" "dpkg-deb -c '$deb' | grep -q usr/libexec/kiri/bin/docker && dpkg-deb -c '$deb' | grep -q usr/libexec/kiri/cli-plugins/docker-compose && dpkg-deb -c '$deb' | grep -q usr/libexec/kiri/cli-plugins/docker-buildx && ! dpkg-deb -c '$deb' | grep -q usr/lib/docker/"
@@ -42,7 +42,7 @@ test_package() { # name full(0|1)
   check "deb has no libc6, GTK, WebKitGTK, or polkit dependencies" "! dpkg-deb -f '$deb' Depends | grep -E -q 'libc6|gtk|webkit2gtk|pkexec|policykit' && ! dpkg-deb -f '$deb' Recommends | grep -E -q 'gtk|webkit2gtk|pkexec|policykit' && dpkg-deb -f '$deb' Recommends | grep -q 'apparmor' && dpkg-deb -f '$deb' Suggests | grep -q 'kiri-ui'"
   check "deb maintainer scripts" "rm -rf '$tmp/deb-ctl' && dpkg-deb -e '$deb' '$tmp/deb-ctl' && test -x '$tmp/deb-ctl/postinst' -a -x '$tmp/deb-ctl/prerm' -a -x '$tmp/deb-ctl/postrm'"
   rpm -qpi "$rpm" 2>/dev/null | grep -E '^(Name|Version|Release|Architecture|License|Size|Summary)' | sed 's/^/     /'
-  check "rpm lists kiri, kiri-init, kiri-forge, kfg, unit, licences" "rpm -qpl '$rpm' | grep -q '^/usr/bin/kiri$' && rpm -qpl '$rpm' | grep -q /usr/bin/kiri-init && rpm -qpl '$rpm' | grep -q /usr/bin/kiri-forge && rpm -qpl '$rpm' | grep -q /usr/bin/kfg && rpm -qpl '$rpm' | grep -q /usr/lib/systemd/system/kiri.service && rpm -qpl '$rpm' | grep -q LICENSE && rpm -qpl '$rpm' | grep -q NOTICE"
+  check "rpm lists kiri, kiri-init, kiri-forge, kfg, kbx, unit, licences" "rpm -qpl '$rpm' | grep -q '^/usr/bin/kiri$' && rpm -qpl '$rpm' | grep -q /usr/bin/kiri-init && rpm -qpl '$rpm' | grep -q /usr/bin/kiri-forge && rpm -qpl '$rpm' | grep -q /usr/bin/kfg && rpm -qpl '$rpm' | grep -q /usr/bin/kbx && rpm -qpl '$rpm' | grep -q /usr/lib/systemd/system/kiri.service && rpm -qpl '$rpm' | grep -q LICENSE && rpm -qpl '$rpm' | grep -q NOTICE"
   check "rpm carries no GUI window or launcher" "! rpm -qpl '$rpm' | grep -E -q 'kiri-window$|kiri\.desktop$'"
   check "rpm needs nothing beyond rpmlib, shadow-utils, /bin/sh, update-alternatives" "! rpm -qp --requires '$rpm' | grep -v -E '^(rpmlib|shadow-utils|/bin/sh|/usr/sbin/update-alternatives|rtld)'"
   check "rpm has no GTK, WebKitGTK, or polkit dependencies and provides kiri-engine" "! rpm -qp --requires '$rpm' | grep -E -q 'gtk|webkit2gtk|polkit' && ! rpm -qp --recommends '$rpm' | grep -E -q 'gtk|webkit2gtk|polkit' && rpm -qp --provides '$rpm' | grep -q 'kiri-engine' && rpm -qp --suggests '$rpm' | grep -qx 'kiri-ui'"
@@ -180,7 +180,7 @@ test_appimage() {
     mkdir -p /tmp/app && cd /tmp/app && '/pkg/$appname' --appimage-extract >/dev/null || exit 4
     test -x squashfs-root/AppRun && test -x squashfs-root/usr/bin/kiri && test -x squashfs-root/usr/bin/kiri-init && test -x squashfs-root/usr/bin/kiri-window || exit 5
     test -L squashfs-root/usr/bin/kiri-forge || test -x squashfs-root/usr/bin/kiri-forge || exit 5
-    test -L squashfs-root/usr/bin/kfg && test -f squashfs-root/kiri.desktop && test -f squashfs-root/usr/share/applications/kiri.desktop || exit 5
+    test -L squashfs-root/usr/bin/kfg && test -L squashfs-root/usr/bin/kbx && test -f squashfs-root/kiri.desktop && test -f squashfs-root/usr/share/applications/kiri.desktop || exit 5
     test -f squashfs-root/kiri.png && readlink squashfs-root/.DirIcon | grep -qx kiri.png && test -f squashfs-root/.DirIcon || exit 5
     for s in 16 32 64 128 256 512; do test -f squashfs-root/usr/share/icons/hicolor/\${s}x\${s}/apps/kiri.png || exit 5; done
     test -f squashfs-root/usr/share/icons/hicolor/scalable/apps/kiri.svg || exit 5

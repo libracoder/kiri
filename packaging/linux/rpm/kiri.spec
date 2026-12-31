@@ -78,6 +78,7 @@ install -D -m 755 %{SOURCE21} %{buildroot}%{_bindir}/kiri-forge
 ln -sf kiri %{buildroot}%{_bindir}/kiri-forge
 %endif
 ln -sf kiri-forge %{buildroot}%{_bindir}/kfg
+ln -sf kiri %{buildroot}%{_bindir}/kbx
 install -D -m 644 %{SOURCE2} %{buildroot}%{_unitdir}/kiri.service
 install -D -m 644 %{SOURCE3} %{buildroot}%{_licensedir}/%{name}/LICENSE
 install -D -m 644 %{SOURCE4} %{buildroot}%{_licensedir}/%{name}/NOTICE
@@ -136,6 +137,9 @@ if [ -f /etc/systemd/system/kiri.service ] \
     if [ "$(readlink /usr/local/bin/kfg 2>/dev/null)" = kiri-forge ]; then
       rm -f /usr/local/bin/kfg
     fi
+  fi
+  if [ "$(readlink /usr/local/bin/kbx 2>/dev/null)" = kiri ]; then
+    rm -f /usr/local/bin/kbx
   fi
 %if 0%{?with_cli}
   for l in /usr/local/bin/docker /usr/local/lib/docker/cli-plugins/docker-compose /usr/local/lib/docker/cli-plugins/docker-buildx; do
@@ -313,6 +317,7 @@ exit 0
 %{_bindir}/kiri-init
 %{_bindir}/kiri-forge
 %{_bindir}/kfg
+%{_bindir}/kbx
 %{_unitdir}/kiri.service
 %{_datadir}/polkit-1/actions/dev.kiri.host-access.policy
 %{_prefix}/lib/NetworkManager/conf.d/kiri.conf

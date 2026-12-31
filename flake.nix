@@ -34,6 +34,7 @@
             postInstall = ''
               ln -sf kiri "$out/bin/kiri-forge"
               ln -sf kiri-forge "$out/bin/kfg"
+              ln -sf kiri "$out/bin/kbx"
               install -Dm644 packaging/linux/dev.kiri.host-access.policy \
                 "$out/share/polkit-1/actions/dev.kiri.host-access.policy"
               substituteInPlace "$out/share/polkit-1/actions/dev.kiri.host-access.policy" \
@@ -75,6 +76,7 @@
             install -m755 "${kiri-lite}/bin/kiri-init" "$out/bin/kiri-init"
             ln -sf kiri "$out/bin/kiri-forge"
             ln -sf kiri-forge "$out/bin/kfg"
+            ln -sf kiri "$out/bin/kbx"
 
             install -m644 "${self}/packaging/linux/dev.kiri.host-access.policy" \
               "$out/share/polkit-1/actions/dev.kiri.host-access.policy"

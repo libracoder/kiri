@@ -568,6 +568,17 @@ fn is_safe_box_cgroup_path(cg: &Path, expected_id: &str) -> bool {
             .is_some_and(|root| root.starts_with("/sys/fs/cgroup"))
 }
 
+fn serve_command(exe: &Path, id: &str) -> std::process::Command {
+    let resolved = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let mut cmd = std::process::Command::new(&resolved);
+    // When invoked through a `kbx` symlink (macOS preserves the symlink path in
+    // `current_exe()`) or a hardlink/copy named `kbx`, force argv[0] to `kiri`
+    // so `box serve <id>` never re-enters `kbx` multicall dispatch.
+    cmd.arg0("kiri");
+    cmd.args(["box", "serve", id]);
+    cmd
+}
+
 /// Makes the box's folder and starts its serve process in its own session.
 pub fn start_box(info: &BoxInfo) -> io::Result<(PathBuf, std::process::Child)> {
     let root = root()?;
@@ -582,9 +593,8 @@ pub fn start_box(info: &BoxInfo) -> io::Result<(PathBuf, std::process::Child)> {
         write_info(&dir, info)?;
     }
     let log = File::create(dir.join("log"))?;
-    let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    cmd.args(["box", "serve", &info.id])
-        .stdin(std::process::Stdio::null())
+    let mut cmd = serve_command(&std::env::current_exe()?, &info.id);
+    cmd.stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
     // SAFETY: setsid is async-signal-safe and touches nothing else.
@@ -1237,6 +1247,25 @@ mod tests {
         assert_eq!(started_iso.borrow().as_str(), "microvm");
 
         drop(_live);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn serve_command_canonicalizes_kbx_symlink_and_preserves_kiri_argv0() {
+        let root = std::env::temp_dir().join(format!("kiri-kbx-serve-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let kiri = root.join("kiri");
+        let kbx = root.join("kbx");
+        std::fs::write(&kiri, b"bin").unwrap();
+        std::os::unix::fs::symlink(&kiri, &kbx).unwrap();
+
+        let cmd = serve_command(&kbx, "box123");
+        let want_prog = std::fs::canonicalize(&kiri).unwrap();
+        assert_eq!(cmd.get_program(), want_prog.as_os_str());
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, vec!["box", "serve", "box123"]);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

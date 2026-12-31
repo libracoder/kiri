@@ -296,6 +296,7 @@ fn install_from_appimage_at(appdir: &Path, root: &Path) -> io::Result<bool> {
         ensure_symlink(&bin.join("kiri-forge"), Path::new("kiri"), Some(Path::new("kiri")))?;
     }
     ensure_symlink(&bin.join("kfg"), Path::new("kiri-forge"), Some(Path::new("kiri-forge")))?;
+    ensure_symlink(&bin.join("kbx"), Path::new("kiri"), Some(Path::new("kiri")))?;
 
     let docker_src = appdir.join("usr/libexec/kiri/bin/docker");
     if docker_src.is_file() {
@@ -585,6 +586,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join("usr/local/bin/kiri-init")).unwrap(), b"init-bin");
         assert_eq!(std::fs::read(root.join("usr/local/bin/kiri-forge")).unwrap(), b"forge-bin");
         assert_eq!(std::fs::read_link(root.join("usr/local/bin/kfg")).unwrap(), PathBuf::from("kiri-forge"));
+        assert_eq!(std::fs::read_link(root.join("usr/local/bin/kbx")).unwrap(), PathBuf::from("kiri"));
         assert_eq!(std::fs::read(root.join("usr/local/lib/kiri/cli/bin/docker")).unwrap(), b"docker-bin");
         let wrapper = std::fs::read_to_string(root.join("usr/local/lib/kiri/cli/docker")).unwrap();
         assert!(wrapper.contains("exec /usr/local/lib/kiri/cli/bin/docker"), "{wrapper}");

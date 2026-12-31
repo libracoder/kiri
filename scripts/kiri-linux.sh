@@ -87,6 +87,7 @@ else
   ln -sf kiri "$root/usr/local/bin/kiri-forge"
 fi
 ln -sf kiri-forge "$root/usr/local/bin/kfg"
+ln -sf kiri "$root/usr/local/bin/kbx"
 install -m 644 "$repo/contrib/wsl/kiri-linux/wsl.conf" "$root/etc/wsl.conf"
 # Bundle zoneinfo and /etc/localtime so WSL 2's Windows-to-Linux timezone sync
 # finds /usr/share/zoneinfo and common `-v /etc/localtime:...` bind mounts

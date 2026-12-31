@@ -53,6 +53,7 @@ else
   ln -sf kiri "$app/usr/bin/kiri-forge"
 fi
 ln -sf kiri-forge "$app/usr/bin/kfg"
+ln -sf kiri "$app/usr/bin/kbx"
 
 if [ -n "$clidir" ]; then
   mkdir -p "$app/usr/libexec/kiri/bin" "$app/usr/libexec/kiri/cli-plugins"

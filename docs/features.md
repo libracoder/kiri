@@ -508,9 +508,9 @@ the desktop **Machines** tab across macOS, Windows, and Linux.
 - `docker container prune` and `docker system prune` skip stopped machines. Use
   `kiri machine delete NAME` to remove one.
 
-## Agent sandboxes (`kiri box`)
+## Agent sandboxes (`kbx` / `kiri box`)
 
-`kiri box` runs isolated sandboxes with an L7 egress proxy, warm pool, Python
+`kbx` (short alias for `kiri box`) runs isolated sandboxes with an L7 egress proxy, warm pool, Python
 SDK, and a native Linux KVM microVM backend alongside in-process `kiri hive` and
 `kiri fleet` CLI commands.
 

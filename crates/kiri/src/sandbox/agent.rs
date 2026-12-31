@@ -109,7 +109,7 @@ pub fn by_name(name: &str) -> Option<&'static Agent> {
 
 fn help(a: &Agent) -> String {
     format!(
-        "usage: kiri box {n} [OPTIONS] [{upper} ARGUMENTS...]
+        "usage: kbx {n} [OPTIONS] [{upper} ARGUMENTS...]  (or: kiri box {n} ...)
 
 Runs {t} in an isolated box of its own. By default it works on a scratch clone
 of the folder you are in (stripping .git/hooks so your host's repo and git

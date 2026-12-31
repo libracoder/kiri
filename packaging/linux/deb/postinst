@@ -65,6 +65,9 @@ take_over_from_appimage() {
       rm -f /usr/local/bin/kfg
     fi
   fi
+  if [ "$(readlink /usr/local/bin/kbx 2>/dev/null)" = kiri ]; then
+    rm -f /usr/local/bin/kbx
+  fi
   # Clean AppImage's bundled docker CLI only when this package ships its own CLI (not kiri-lite).
   if [ -x /usr/libexec/kiri/docker ]; then
     for l in /usr/local/bin/docker /usr/local/lib/docker/cli-plugins/docker-compose /usr/local/lib/docker/cli-plugins/docker-buildx; do

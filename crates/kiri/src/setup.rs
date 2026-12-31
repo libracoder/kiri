@@ -1230,6 +1230,7 @@ fn is_kiri_forge_target(target: &Path, state_dir: Option<&Path>) -> bool {
 }
 
 const FORGE_CLI_NAMES: &[&str] = &["kiri-forge", "kfg"];
+const BOX_CLI_NAMES: &[&str] = &["kbx"];
 const CRED_HELPER_NAMES: &[&str] = &["docker-credential-osxkeychain"];
 
 fn ensure_forge_cli_link_one(ours: &Path, name: &str, app_kiri: &Path, state_dir: Option<&Path>) {
@@ -1255,6 +1256,12 @@ fn ensure_forge_cli_link_one(ours: &Path, name: &str, app_kiri: &Path, state_dir
 
 fn ensure_forge_cli_link(ours: &Path, app_kiri: &Path, state_dir: Option<&Path>) {
     for &name in FORGE_CLI_NAMES {
+        ensure_forge_cli_link_one(ours, name, app_kiri, state_dir);
+    }
+}
+
+fn ensure_box_cli_link(ours: &Path, app_kiri: &Path, state_dir: Option<&Path>) {
+    for &name in BOX_CLI_NAMES {
         ensure_forge_cli_link_one(ours, name, app_kiri, state_dir);
     }
 }
@@ -1318,6 +1325,7 @@ fn bundled_cli(contents: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(&app_kiri, &kiri)?;
     let state = home().ok().map(|h| h.join(crate::flavor::STATE.get()));
     ensure_forge_cli_link(&ours, &app_kiri, state.as_deref());
+    ensure_box_cli_link(&ours, &app_kiri, state.as_deref());
     ensure_cred_helper_link(&ours, &app_kiri, state.as_deref());
     let brew_linked = !dev() && homebrew_links_this_app(&app_kiri);
     // Kiri Dev's commands are run by path: ~/.kiri-dev/bin/kiri.
@@ -1334,6 +1342,7 @@ fn bundled_cli(contents: &Path) -> io::Result<()> {
     // without touching any existing helper (#1450, #1702).
     if !dev() && !homebrew_links_app_in(&[PathBuf::from(SYSTEM_LINK)], &app_kiri) {
         system_link_cred_helper(&ours.join("docker-credential-osxkeychain"), &app_kiri);
+        system_link_box(&ours.join("kbx"), &app_kiri);
     }
     let mut bin = contents.join("Resources/bin");
     if !bin.join("docker").is_file() {
@@ -1755,6 +1764,37 @@ fn system_cred_helper_link_is_ours() -> bool {
         std::fs::read_link(SYSTEM_CRED_HELPER_LINK)
             .is_ok_and(|t| t == b.join("docker-credential-osxkeychain"))
     })
+}
+
+const SYSTEM_BOX_LINK: &str = "/usr/local/bin/kbx";
+
+fn system_link_box(kbx: &Path, app_kiri: &Path) {
+    system_link_box_at(Path::new(SYSTEM_BOX_LINK), kbx, app_kiri);
+}
+
+fn system_link_box_at(link: &Path, kbx: &Path, app_kiri: &Path) {
+    if homebrew_links_app_in(&[link.to_path_buf()], app_kiri) {
+        return;
+    }
+    let replace = match std::fs::read_link(link) {
+        Ok(target) => target != kbx && kiri_box_target(&target),
+        Err(_) => link.symlink_metadata().is_err(),
+    };
+    if replace {
+        let _ = std::fs::remove_file(link);
+        let _ = std::os::unix::fs::symlink(kbx, link);
+    }
+}
+
+fn kiri_box_target(target: &Path) -> bool {
+    let t = target.to_string_lossy();
+    let state_bin = format!("/{}/bin/", crate::flavor::STATE.get());
+    is_kiri_app_bundle_path(target)
+        || (t.ends_with("/kbx") && (t.contains("/.kiri/bin/") || t.contains(&state_bin)))
+}
+
+fn system_box_link_is_ours() -> bool {
+    bin_dir().is_ok_and(|b| std::fs::read_link(SYSTEM_BOX_LINK).is_ok_and(|t| t == b.join("kbx")))
 }
 
 /// Every other process running this app's `kiri` binary, asked to quit,
@@ -2554,10 +2594,13 @@ fn uninstall() -> io::Result<()> {
     if !dev() && system_cred_helper_link_is_ours() {
         let _ = std::fs::remove_file(SYSTEM_CRED_HELPER_LINK);
     }
+    if !dev() && system_box_link_is_ours() {
+        let _ = std::fs::remove_file(SYSTEM_BOX_LINK);
+    }
     let _ = std::fs::remove_file(bin_dir()?.join("docker"));
     let _ = std::fs::remove_file(bin_dir()?.join("kiri"));
     let state = home().ok().map(|h| h.join(crate::flavor::STATE.get()));
-    for &name in FORGE_CLI_NAMES.iter().chain(CRED_HELPER_NAMES.iter()) {
+    for &name in FORGE_CLI_NAMES.iter().chain(BOX_CLI_NAMES.iter()).chain(CRED_HELPER_NAMES.iter()) {
         let forge_link = bin_dir()?.join(name);
         if let Ok(meta) = std::fs::symlink_metadata(&forge_link)
             && meta.file_type().is_symlink()
@@ -3290,6 +3333,25 @@ mod tests {
         super::ensure_forge_cli_link(&ours, &app_kiri, Some(&state));
         assert_eq!(std::fs::read_link(&link).unwrap(), ext);
         assert_eq!(std::fs::read_link(&kfg_link).unwrap(), ext_kfg);
+
+        // Box alias `kbx` installs as multicall symlink and preserves external symlinks.
+        super::ensure_box_cli_link(&ours, &app_kiri, Some(&state));
+        let kbx_link = ours.join("kbx");
+        assert_eq!(std::fs::read_link(&kbx_link).unwrap(), app_kiri);
+        let sys_kbx = d.join("usr-local-bin/kbx");
+        std::fs::create_dir_all(sys_kbx.parent().unwrap()).unwrap();
+        super::system_link_box_at(&sys_kbx, &kbx_link, &app_kiri);
+        assert_eq!(std::fs::read_link(&sys_kbx).unwrap(), kbx_link);
+        let ext_kbx = std::path::PathBuf::from("/opt/homebrew/bin/kbx");
+        std::fs::remove_file(&kbx_link).unwrap();
+        std::os::unix::fs::symlink(&ext_kbx, &kbx_link).unwrap();
+        super::ensure_box_cli_link(&ours, &app_kiri, Some(&state));
+        assert_eq!(std::fs::read_link(&kbx_link).unwrap(), ext_kbx);
+        // External /usr/local/bin/kbx is also preserved untouched.
+        std::fs::remove_file(&sys_kbx).unwrap();
+        std::os::unix::fs::symlink(&ext_kbx, &sys_kbx).unwrap();
+        super::system_link_box_at(&sys_kbx, &kbx_link, &app_kiri);
+        assert_eq!(std::fs::read_link(&sys_kbx).unwrap(), ext_kbx);
         let _ = std::fs::remove_dir_all(&d);
     }
 

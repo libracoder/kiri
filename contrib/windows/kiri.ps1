@@ -286,7 +286,7 @@ if ($Uninstall) {
   # kiri or docker command still running from Kiri's folder (`kiri share`, a
   # docker compose up) goes too, before the engine in WSL stops (below).
   Step "Kiri commands still running stopped" {
-    Get-Process kiri, kiri-forge, kfg, docker-credential-wincred, docker, docker-compose, docker-buildx -ErrorAction SilentlyContinue |
+    Get-Process kiri, kiri-forge, kfg, kbx, docker-credential-wincred, docker, docker-compose, docker-buildx -ErrorAction SilentlyContinue |
       Where-Object { $_.Path -and $_.Path.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) } |
       Stop-Process -Force
   }
@@ -335,7 +335,7 @@ if ($Uninstall) {
     }
   } else {
     Step "engine removed from $Distro (systemd unit and /usr/local/bin/kiri*)" {
-      wsl.exe -d $Distro -u root sh -c "systemctl disable --now kiri 2>/dev/null; rm -f /etc/systemd/system/kiri.service /etc/kiri/no-docker-sock /usr/local/bin/kiri /usr/local/bin/kiri-init /usr/local/bin/kiri-forge /usr/local/bin/kfg"
+      wsl.exe -d $Distro -u root -e sh -c 'systemctl disable --now kiri 2>/dev/null; rm -f /etc/systemd/system/kiri.service /etc/kiri/no-docker-sock /usr/local/bin/kiri /usr/local/bin/kiri-init /usr/local/bin/kiri-forge /usr/local/bin/kfg || exit 1; case $(readlink /usr/local/bin/kbx 2>/dev/null) in kiri) rm -f /usr/local/bin/kbx;; esac'
       if ($LASTEXITCODE -ne 0) { throw "wsl exited $LASTEXITCODE" }
     }
     Write-Host "Its images, containers and volumes stay in /var/lib/kiri and /var/lib/kiri-daemon in $Distro."
@@ -378,7 +378,7 @@ if ([IO.Path]::GetFullPath($Bundle).TrimEnd('\') -ne [IO.Path]::GetFullPath($dir
     }
   }
 }
-# kiri-forge.exe and kfg.exe are multicall copies of kiri.exe. `kiri setup`
+# kiri-forge.exe, kfg.exe, kbx.exe, and docker-credential-wincred.exe are multicall copies of kiri.exe. `kiri setup`
 # (ensure_windows_forge_exe) makes them hard links of it, and Copy-Item onto a
 # hard link of its own source fails ("being used by another process" in
 # Windows PowerShell 5.1), which ended step 4 with "installing the Docker tools
@@ -429,6 +429,7 @@ function Copy-Multicall([string]$Source, [string]$Destination) {
 Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force
 Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe")
 Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kbx.exe")
 Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "docker-credential-wincred.exe")
 Copy-Item (Join-Path $Bundle "bin\cli-plugins\*.exe") $plugins -Force
 Set-KiriPath $true

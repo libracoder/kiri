@@ -77,6 +77,7 @@ stage_engine() { # root unitdir
     ln -sf kiri "$1/usr/bin/kiri-forge"
   fi
   ln -sf kiri-forge "$1/usr/bin/kfg"
+  ln -sf kiri "$1/usr/bin/kbx"
   install -m 644 "$here/kiri.service" "$1/$2/kiri.service"
   # The password prompt for `kiri host-access` (the window's setup checklist).
   install -D -m 644 "$here/dev.kiri.host-access.policy" "$1/usr/share/polkit-1/actions/dev.kiri.host-access.policy"

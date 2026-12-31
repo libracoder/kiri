@@ -211,7 +211,7 @@ const USAGE_LINES: &[&str] = &[
     "       kiri gpu [status | enable | disable | setup | inference | test]   GPU passthrough, Metal bridge, and Linux CDI setup",
     "       kiri machine create NAME [--distro D | --image IMAGE] [--home local|host] [--systemd] | list | shell NAME | start | stop | restart | delete NAME",
     #[cfg(any(unix, windows))]
-    "       kiri box create | exec | shell | run | ls | stop | rm | policy | export | snapshot | pool ...   isolated agent sandboxes",
+    "       kiri box | kbx create | exec | shell | run | ls | stop | rm | policy | export | snapshot | pool ...   isolated agent sandboxes",
     #[cfg(target_os = "linux")]
     "       kiri node enable [--yes] | disable [--yes]   Kiri as a Kubernetes node's runtime (systemd hosts)",
     #[cfg(target_os = "macos")]
@@ -432,7 +432,7 @@ impl<'a> Command<'a> {
             #[cfg(unix)]
             Some("machine") => Some(Command::Machine(&args[1..])),
             #[cfg(any(unix, windows))]
-            Some("box") => Some(Command::Box(&args[1..])),
+            Some("box" | "kbx") => Some(Command::Box(&args[1..])),
             #[cfg(any(unix, windows))]
             Some("node") => Some(Command::Node(&args[1..])),
             #[cfg(any(unix, windows))]
@@ -472,6 +472,24 @@ impl<'a> Command<'a> {
             Some(c) if wsl::COMMANDS.contains(&c) => Some(Command::Wsl(args)),
             _ => None,
         }
+    }
+}
+
+fn kbx_dispatch_args(raw: &[String]) -> &[String] {
+    match raw {
+        [first, rest @ ..] if first == "box" => rest,
+        _ => raw,
+    }
+}
+
+fn box_multicall_name(argv0: Option<&str>) -> Option<&'static str> {
+    let raw = argv0.filter(|s| !s.is_empty())?;
+    let file = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
+    if stem.eq_ignore_ascii_case("kbx") {
+        Some("kbx")
+    } else {
+        None
     }
 }
 
@@ -518,6 +536,24 @@ fn main() -> ExitCode {
     if credhelper::active_multicall_name(raw_args.first().map(String::as_str)).is_some() {
         let helper_args = raw_args.get(1..).unwrap_or(&[]);
         return credhelper::run_cli(helper_args);
+    }
+    if box_multicall_name(raw_args.first().map(String::as_str)).is_some() {
+        let box_args = kbx_dispatch_args(raw_args.get(1..).unwrap_or(&[]));
+        if matches!(box_args, [a] if matches!(a.as_str(), "-V" | "--version" | "version")) {
+            println!("kbx (kiri {})", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        #[cfg(unix)]
+        {
+            let quiet_meta = box_args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+                || matches!(box_args.first().map(String::as_str), Some("help") | None);
+            if !quiet_meta {
+                diag::init(diag::Part::Cli);
+            }
+            return exit_cli(sandbox::run(box_args), Some("kbx"));
+        }
+        #[cfg(windows)]
+        return exit_cli(wsl::run_box(box_args), Some("kbx"));
     }
     if let Some(prog) = forge_multicall_name(raw_args.first().map(String::as_str)) {
         let forge_args = raw_args.get(1..).unwrap_or(&[]);
@@ -1297,6 +1333,43 @@ mod tests {
             assert_eq!(super::forge_multicall_name(Some(no)), None, "{no}");
         }
         assert_eq!(super::forge_multicall_name(None), None);
+    }
+
+    #[test]
+    fn invoked_as_kbx_matches_all_os_argv0_spellings() {
+        for yes in [
+            "kbx",
+            "/usr/bin/kbx",
+            "/Users/alice/.kiri/bin/kbx",
+            "kbx.exe",
+            r"C:\Users\alice\AppData\Local\Kiri\bin\kbx.exe",
+            r"C:\Kiri\BIN\KBX.EXE",
+        ] {
+            assert_eq!(super::box_multicall_name(Some(yes)), Some("kbx"), "{yes}");
+        }
+        for no in [
+            "kiri",
+            "/Applications/Kiri.app/Contents/MacOS/kiri",
+            "kiri.exe",
+            "kfg",
+            "kbx-worker",
+            "",
+        ] {
+            assert_eq!(super::box_multicall_name(Some(no)), None, "{no}");
+        }
+        assert_eq!(super::box_multicall_name(None), None);
+        assert!(matches!(
+            super::Command::parse(&["kbx".to_owned(), "ls".to_owned()]),
+            Some(super::Command::Box([a])) if a == "ls"
+        ));
+        assert_eq!(
+            super::kbx_dispatch_args(&["box".to_owned(), "serve".to_owned(), "id1".to_owned()]),
+            &["serve".to_owned(), "id1".to_owned()]
+        );
+        assert_eq!(
+            super::kbx_dispatch_args(&["ls".to_owned()]),
+            &["ls".to_owned()]
+        );
     }
 
     #[test]

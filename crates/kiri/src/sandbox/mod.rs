@@ -30,12 +30,12 @@ use std::time::{Duration, Instant};
 use pool::PoolConf;
 use wire::{BoxInfo, Mount, root, DEFAULT_CPUS, DEFAULT_IMAGE, DEFAULT_MEMORY_MIB, Request, connect, key_value, now_secs, parse_duration, parse_signal, read_frame, send_request, write_frame};
 
-const USAGE: &str = "usage: kiri box COMMAND
+const USAGE: &str = "usage: kbx COMMAND  (or: kiri box COMMAND)
 
 Agents
   claude [OPTIONS] [ARGS...]   Claude Code in a box, in the folder you are in
   codex [OPTIONS] [ARGS...]    Codex CLI, the same way
-                               (kiri box claude --help for the options)
+                               (kbx claude --help for the options)
 
 Boxes
   create [OPTIONS]             start a box; prints its name
