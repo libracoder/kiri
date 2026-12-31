@@ -43,6 +43,8 @@ mod serve;
 // relay's frames shared with the WSL end.
 #[cfg(windows)]
 mod relay;
+#[cfg(any(windows, test))]
+mod hostbridge;
 #[cfg(windows)]
 #[path = "../../kiri/src/hostrelay.rs"]
 mod hostrelay;

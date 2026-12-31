@@ -76,6 +76,7 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
         return Ok(());
     }
     gtk::init().map_err(|e| io::Error::other(format!("no display to open the window on ({e})")))?;
+    let _session_bridge = crate::daemon::hostbridge::LinuxSessionBridge::start();
     let (tx, rx) = mpsc::channel();
     let engine_tx = tx.clone();
     let engine = std::thread::Builder::new().name("kiri-engine".into()).spawn(move || engine(rx, engine_tx))?;

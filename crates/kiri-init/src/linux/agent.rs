@@ -199,6 +199,13 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         None
     };
     let ssh_agent = if sandbox { None } else { Some(super::relay::listen_ssh_agent()?) };
+    let host_bridge = if sandbox {
+        None
+    } else {
+        super::relay::listen_host_bridge()
+            .inspect_err(|e| eprintln!("kiri-init: no host bridge socket: {e}"))
+            .ok()
+    };
     // Per-container GPU bridge socket (VM only; mounted only into `--gpus` containers).
     let gpu_bridge = if host_process || sandbox {
         None
@@ -268,6 +275,13 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         };
         fds.push(libc::pollfd { fd: box_egress_fd, events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: ssh_agent.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
+        let host_bridge_relays = relays.iter().filter(|r| !r.dead && r.is_host_bridge()).count();
+        let host_bridge_fd = if host_bridge_relays < super::relay::MAX_HOST_BRIDGE_RELAYS {
+            host_bridge.as_ref().map_or(-1, |l| l.as_raw_fd())
+        } else {
+            -1
+        };
+        fds.push(libc::pollfd { fd: host_bridge_fd, events: libc::POLLIN, revents: 0 });
         let gpu_relays = relays.iter().filter(|r| !r.dead && r.is_gpu_bridge()).count();
         let gpu_fd = if gpu_relays < super::relay::MAX_GPU_RELAYS {
             gpu_bridge.as_ref().map_or(-1, |l| l.as_raw_fd())
@@ -464,6 +478,20 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             }
             if let Some(l) = ssh_agent.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
                 while let Some(r) = super::relay::accept_ssh_agent(l) {
+                    relays.push(r);
+                }
+                continue;
+            }
+            if let Some(l) = host_bridge.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
+                let mut active = relays.iter().filter(|r| !r.dead && r.is_host_bridge()).count();
+                for _ in 0..super::relay::MAX_HOST_BRIDGE_RELAYS {
+                    if active >= super::relay::MAX_HOST_BRIDGE_RELAYS {
+                        break;
+                    }
+                    let Some(r) = super::relay::accept_host_bridge(l) else { break };
+                    if !r.dead {
+                        active += 1;
+                    }
                     relays.push(r);
                 }
                 continue;

@@ -269,6 +269,7 @@ function mFromContainer(c) {
   const systemd = L["dev.kiri.machine.systemd"] === "1";
   const docker = L["dev.kiri.machine.docker"] === "1";
   const sshAgent = L["dev.kiri.machine.ssh_agent"] === "1";
+  const hostBridge = L["dev.kiri.machine.host_bridge"] === "1";
   let mounts = [];
   if (L["dev.kiri.machine.mounts"]) {
     try {
@@ -326,6 +327,7 @@ function mFromContainer(c) {
     systemd,
     docker,
     sshAgent,
+    hostBridge,
     mounts,
     intel,
     autoports,
@@ -1315,6 +1317,7 @@ function mSettingsTab(m) {
     ${row("Home folder", `<span class="mono">${esc(mHomeOf(m))}</span>`, m.home === "host" && !WIN ? `<span class="mred">Shared with this ${mComputer()}. Deleting files here deletes them on your ${mComputer()}.</span> Set when the machine was made.` : "Set when the machine was made.")}
     ${row("Extra mounts", `<button type="button" class="btn" id="ms-addmount">Add folder…</button><div class="nm-mounts" id="ms-mounts" hidden></div>`, `<span id="ms-merr" class="mred"></span>`)}
     ${row("SSH agent", `<label class="toggle"><input type="checkbox" id="ms-sshagent"${m.sshAgent ? " checked" : ""}> Share host SSH keys with git and ssh inside the machine</label>`)}
+    ${row("Host bridge", `<label class="toggle"><input type="checkbox" id="ms-bridge"${m.hostBridge ? " checked" : ""}> Open host browser (<span class="mono">kiri-open</span>) and share clipboard (<span class="mono">pbcopy</span>/<span class="mono">pbpaste</span>)</label>`, "Opt-in URL and clipboard bridge over a dedicated host socket.")}
     ${row("Docker access", `<label class="toggle"><input type="checkbox" id="ms-docker"${m.docker ? " checked" : ""}> Mount <span class="mono">/var/run/docker.sock</span> inside the machine</label>`, "Grants control of host containers.")}
     ${row("Background services", `<label class="toggle"><input type="checkbox" id="ms-sys"${m.systemd && !isAlpine ? " checked" : ""}${isAlpine ? " disabled" : ""}> Run systemd inside the machine</label>`, isAlpine ? "Alpine doesn't use systemd." : "Uses elevated privileges.")}
     <div class="mset"><span></span><div class="mset-save"><button class="btn primary" id="ms-save" disabled>Save</button><small id="ms-note">Applies immediately, without restarting the machine.</small></div></div>
@@ -1341,6 +1344,7 @@ function mSettingsReady(m) {
     systemd: !!m.systemd,
     docker: !!m.docker,
     sshAgent: !!m.sshAgent,
+    hostBridge: !!m.hostBridge,
     mountsJson: JSON.stringify(origMounts),
   };
   let lim;
@@ -1360,6 +1364,7 @@ function mSettingsReady(m) {
     $("ms-sys").checked !== orig.systemd
     || $("ms-docker").checked !== orig.docker
     || $("ms-sshagent").checked !== orig.sshAgent
+    || $("ms-bridge").checked !== orig.hostBridge
     || JSON.stringify(mounts) !== orig.mountsJson;
   const dirty = () => {
     if (!lim) return false;
@@ -1468,6 +1473,7 @@ function mSettingsReady(m) {
       payload.systemd = $("ms-sys").checked;
       payload.docker = $("ms-docker").checked;
       payload.sshAgent = $("ms-sshagent").checked;
+      payload.hostBridge = $("ms-bridge").checked;
       mach.restoring.set(m.name, {
         oldId: m.id,
         snap: "",
@@ -1638,6 +1644,7 @@ function mStartCreate(req) {
     systemd: !!req.systemd,
     docker: !!req.docker,
     sshAgent: !!req.sshAgent,
+    hostBridge: !!req.hostBridge,
     mounts: Array.isArray(req.mounts) ? req.mounts : [],
     intel: !!req.intel,
     cpus: req.cpus || "",
@@ -1710,6 +1717,7 @@ function newMachine(first) {
     systemd: false,
     docker: false,
     sshAgent: false,
+    hostBridge: false,
     image: "",
     ver: "",
     intel: false,
@@ -1757,6 +1765,7 @@ function newMachine(first) {
     + row("script", "Script", `<span class="nm-path" id="p-script"><bdi></bdi></span><button type="button" class="btn" id="n-chrec">Change</button>`, true)
     + row("cfg", "Config file", `<span class="nm-path" id="p-cfg"><bdi></bdi></span><button type="button" class="btn" id="n-clrcfg">Clear</button>`, true)
     + row("sshagent", "SSH agent", sw("n-sshagent", "SSH agent forwarding"))
+    + row("bridge", "Host bridge", sw("n-bridge", "Host browser and clipboard bridge"))
     + row("docker", "Docker access", sw("n-docker", "Docker access"))
     + row("sys", "Background services", sw("n-sys", "Background services"))
     + (mIsIntelHost() ? "" : row("intel", "Intel machine", sw("n-intel", "Intel machine")));
@@ -1833,6 +1842,7 @@ function newMachine(first) {
     if (f.systemd) badges.push(`<span class="nm-badge">systemd</span>`);
     if (f.docker) badges.push(`<span class="nm-badge">docker</span>`);
     if (f.sshAgent) badges.push(`<span class="nm-badge">ssh-agent</span>`);
+    if (f.hostBridge) badges.push(`<span class="nm-badge">host-bridge</span>`);
     q("#nm-h-badges").innerHTML = badges.join("");
 
     const cpuVal = +f.cpu.toFixed(2);
@@ -1937,6 +1947,8 @@ function newMachine(first) {
     }
     q("#n-sshagent").checked = f.sshAgent;
     note("sshagent", "Share your host SSH keys with git and ssh inside the machine");
+    q("#n-bridge").checked = f.hostBridge;
+    note("bridge", "Enable kiri-open, pbcopy, and pbpaste for host browser and clipboard");
     q("#n-docker").checked = f.docker;
     note("docker", "Mounts /var/run/docker.sock (grants control of host containers)");
     if (al) f.systemd = false;
@@ -1957,6 +1969,7 @@ function newMachine(first) {
       && orig
       && !(orig.docker && !f.docker)
       && !(orig.sshAgent && !f.sshAgent)
+      && !(orig.hostBridge && !f.hostBridge)
       && !(orig.systemd && !f.systemd)
       && !(orig.intel && !(only || f.intel))
       && !(orig.drive && f.drive !== orig.drive)
@@ -1973,7 +1986,7 @@ function newMachine(first) {
     const mountFlags = cliMounts.map((m) => ` --mount ${mShQuote(`${m.source}:${m.target}${m.ro ? ":ro" : ""}`)}`).join("");
     const cfgFlag = cfgStillValid ? ` --config ${mShQuote(f.configPath)}` : "";
     const wantStorage = f.disk < have.disk || f.storagePinned;
-    const c = `kiri machine create ${f.name || "NAME"} ${cu ? `--image ${mShQuote(f.image || "IMAGE")}` : `--distro ${f.distro}${f.ver === M_DEFAULT_TAG[f.distro] ? "" : ":" + f.ver}`}${cfgFlag}${h}${f.drive ? ` --folder ${mShQuote(f.drive)}` : ""}${mountFlags}${f.docker ? " --docker" : ""}${f.sshAgent ? " --ssh-agent" : ""}${f.systemd ? " --systemd" : ""}${only || f.intel ? " --arch amd64" : ""}${f.cpu < have.cpu ? ` --cpus ${+f.cpu.toFixed(2)}` : ""}${f.mem < have.mem ? ` --memory ${mMemFlag(f.mem)}` : ""}${wantStorage ? ` --storage ${mMemFlag(f.disk)}` : ""}${setupFlag}`;
+    const c = `kiri machine create ${f.name || "NAME"} ${cu ? `--image ${mShQuote(f.image || "IMAGE")}` : `--distro ${f.distro}${f.ver === M_DEFAULT_TAG[f.distro] ? "" : ":" + f.ver}`}${cfgFlag}${h}${f.drive ? ` --folder ${mShQuote(f.drive)}` : ""}${mountFlags}${f.docker ? " --docker" : ""}${f.sshAgent ? " --ssh-agent" : ""}${f.hostBridge ? " --host-bridge" : ""}${f.systemd ? " --systemd" : ""}${only || f.intel ? " --arch amd64" : ""}${f.cpu < have.cpu ? ` --cpus ${+f.cpu.toFixed(2)}` : ""}${f.mem < have.mem ? ` --memory ${mMemFlag(f.mem)}` : ""}${wantStorage ? ` --storage ${mMemFlag(f.disk)}` : ""}${setupFlag}`;
     q("#n-cmd code").textContent = c; q("#n-cmd span").innerHTML = copyBtn(c, "command");
     q("#n-size").textContent = cu ? "" : ui.images.some((x) => (x.RepoTags || []).includes(img())) ? "Already downloaded" : `${mMbSay(v.mb)} to download`;
     const hasErr = !!bad || !!badLim.cpu || !!badLim.mem || !!badLim.disk || !!badMounts || badSshKeys;
@@ -2048,6 +2061,7 @@ function newMachine(first) {
         f.systemd = false;
         f.docker = false;
         f.sshAgent = false;
+        f.hostBridge = false;
         f.intel = false;
         f.autoStart = true;
         f.autoports = true;
@@ -2101,6 +2115,7 @@ function newMachine(first) {
         if (cfg.systemd != null) f.systemd = !!cfg.systemd;
         if (cfg.docker != null) f.docker = !!cfg.docker;
         if (cfg.ssh_agent != null) f.sshAgent = !!cfg.ssh_agent;
+        if (cfg.host_bridge != null) f.hostBridge = !!cfg.host_bridge;
         if (cfg.arch) {
           const normArch = String(cfg.arch).trim().replace(/^linux\//, "");
           if (normArch === "amd64" || normArch === "x86_64") f.intel = true;
@@ -2111,6 +2126,7 @@ function newMachine(first) {
           drive: f.drive,
           docker: f.docker,
           sshAgent: f.sshAgent,
+          hostBridge: f.hostBridge,
           systemd: f.systemd,
           intel: f.intel,
           cpus: cfg.cpus != null ? f.cpu : null,
@@ -2238,6 +2254,7 @@ function newMachine(first) {
     if (f.mounts[idx]) { f.mounts[idx].ro = ro.checked; draw(); }
   });
   q("#n-sshagent").addEventListener("change", (e) => { f.sshAgent = e.target.checked; draw(); });
+  q("#n-bridge").addEventListener("change", (e) => { f.hostBridge = e.target.checked; draw(); });
   q("#n-docker").addEventListener("change", (e) => { f.docker = e.target.checked; draw(); });
   q("#n-sys").addEventListener("change", (e) => { f.systemd = e.target.checked; draw(); });
   q("#n-intel")?.addEventListener("change", (e) => { f.intel = e.target.checked; draw(); });
@@ -2254,6 +2271,7 @@ function newMachine(first) {
       mounts: f.mounts.map((m) => ({ source: m.source, target: m.target, ro: !!m.ro })),
       docker: f.docker,
       sshAgent: f.sshAgent,
+      hostBridge: f.hostBridge,
       systemd: f.systemd,
       intel,
       cpus: f.cpu < have.cpu ? f.cpu : null,

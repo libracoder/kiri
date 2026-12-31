@@ -241,6 +241,7 @@ fn wsl_may(method: &str, path: &str) -> bool {
             | ("PUT", "/kiri/roots/host")
             | ("POST", "/kiri/wsl")
             | ("PUT", "/kiri/update-auto")
+            | ("POST" | "DELETE", "/kiri/host-bridge/register")
             | ("POST", "/kiri/gpu" | "/kiri/gpu/setup" | "/kiri/gpu/detect" | "/kiri/gpu/test")
     )
 }
@@ -339,6 +340,34 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("GET", "/kiri/wsl") => return reply(w, Ok(super::wsl_report()), 200),
         ("POST", "/kiri/wsl") => return reply(w, set_wsl(req, caller), 200),
         ("PUT", "/kiri/update-auto") => return reply(w, set_update_auto(req), 200),
+        #[cfg(target_os = "linux")]
+        ("POST" | "DELETE", "/kiri/host-bridge/register") => {
+            if !matches!(caller, Caller::Host) {
+                http::error(w, 403, "containers cannot register a host-bridge session")?;
+                return Ok(Next::KeepAlive);
+            }
+            let Some(peer) = super::nativebuild::peer_cred(w) else {
+                http::error(w, 403, "could not verify caller credentials")?;
+                return Ok(Next::KeepAlive);
+            };
+            let body: Value = match serde_json::from_slice::<Value>(&req.body) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    http::error(w, 400, "host-bridge registration body must be a JSON object")?;
+                    return Ok(Next::KeepAlive);
+                }
+            };
+            let sock = body["socket"].as_str().unwrap_or("").trim();
+            if sock.is_empty() {
+                http::error(w, 400, "missing socket path")?;
+                return Ok(Next::KeepAlive);
+            }
+            if m == "POST" {
+                return reply(w, super::hostbridge::register_linux_session(peer.uid, sock).map(|()| Value::Null).map_err(Error::BadRequest), 204);
+            }
+            super::hostbridge::unregister_linux_session(peer.uid, sock);
+            return reply(w, Ok(Value::Null), 204);
+        }
         ("GET", "/kiri/gpu") => return reply(w, Ok(super::gpu_bridge::report_for(caller)), 200),
         ("POST", "/kiri/gpu") => {
             if !matches!(caller, Caller::Host) {
@@ -2719,6 +2748,8 @@ fn port_bindings(body: &Value, exposed: &[String]) -> Result<Vec<super::ports::B
 /// Desktop's and OrbStack's name for it).
 const SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
 const HOST_SSH_AGENT_SOCK: &str = "/run/kiri/host-services/ssh-auth.sock";
+const HOST_BRIDGE_SOCK: &str = kiri_proto::HOST_BRIDGE_SOCK;
+const HOST_HOST_BRIDGE_SOCK: &str = kiri_proto::HOST_HOST_BRIDGE_SOCK;
 
 /// What the guest is given for that bind: the VM's path, or on a Linux host
 /// where the agent listens, under Kiri's own /run/kiri. The host's
@@ -2734,6 +2765,18 @@ fn ssh_agent_source_for(linux: bool) -> &'static str {
 
 fn is_ssh_agent_sock(src: &str) -> bool {
     src.starts_with('/') && lexical_path(src) == SSH_AGENT_SOCK
+}
+
+fn host_bridge_source() -> &'static str {
+    host_bridge_source_for(cfg!(target_os = "linux"))
+}
+
+fn host_bridge_source_for(linux: bool) -> &'static str {
+    if linux { HOST_HOST_BRIDGE_SOCK } else { HOST_BRIDGE_SOCK }
+}
+
+fn is_host_bridge_sock(src: &str) -> bool {
+    src.starts_with('/') && lexical_path(src) == HOST_BRIDGE_SOCK
 }
 
 /// Classification of a container bind mount source that should be backed by
@@ -3011,6 +3054,9 @@ fn fresh_bind_sources_with(guest: &[String], info: &[Value], engine_socket: impl
                 if is_ssh_agent_sock(old) || src.is_some_and(is_ssh_agent_sock) {
                     return format!("{}\t{rest}", ssh_agent_source_for(!mac));
                 }
+                if is_host_bridge_sock(old) || src.is_some_and(is_host_bridge_sock) {
+                    return format!("{}\t{rest}", host_bridge_source_for(!mac));
+                }
                 let given = src.and_then(&engine_socket).or_else(|| old.starts_with('/').then(|| engine_socket(old)).flatten());
                 return given.map_or_else(|| line.clone(), |given| format!("{given}\t{rest}"));
             }
@@ -3020,6 +3066,9 @@ fn fresh_bind_sources_with(guest: &[String], info: &[Value], engine_socket: impl
             }
             if ssh_agent_bind_for(src, mac).is_some() {
                 return format!("{}\t{rest}", ssh_agent_source_for(!mac));
+            }
+            if is_host_bridge_sock(src) {
+                return format!("{}\t{rest}", host_bridge_source_for(!mac));
             }
             if !old.strip_prefix(MAC_ROOT).is_some_and(|p| p.starts_with('/')) {
                 return line.clone();
@@ -3232,6 +3281,10 @@ fn revalidate_mounts_for_selinux(
                             out.push(format!("{}\t{dst}\t{words}", ssh_agent_source_for(true)));
                             continue;
                         }
+                        if is_host_bridge_sock(old_src) || is_host_bridge_sock(src) {
+                            out.push(format!("{}\t{dst}\t{words}", host_bridge_source_for(true)));
+                            continue;
+                        }
                         let given = engine_socket(src).or_else(|| old_src.starts_with('/').then(|| engine_socket(old_src)).flatten());
                         if let Some(given) = given {
                             out.push(format!("{given}\t{dst}\t{words}"));
@@ -3256,6 +3309,10 @@ fn revalidate_mounts_for_selinux(
                     }
                     if ssh_agent_bind_for(src, true).is_some() {
                         out.push(format!("{}\t{dst}\t{words}", ssh_agent_source_for(false)));
+                        continue;
+                    }
+                    if is_host_bridge_sock(src) {
+                        out.push(format!("{}\t{dst}\t{words}", host_bridge_source_for(false)));
                         continue;
                     }
                     if !src.starts_with('/') {
@@ -3410,6 +3467,10 @@ fn revalidate_mounts_for_selinux(
                 out.push(format!("{}\t{dst}\t{words}", ssh_agent_source_for(true)));
                 continue;
             }
+            if is_host_bridge_sock(old_src) {
+                out.push(format!("{}\t{dst}\t{words}", host_bridge_source_for(true)));
+                continue;
+            }
             if let Some(given) = engine_socket(old_src) {
                 out.push(format!("{given}\t{dst}\t{words}"));
                 continue;
@@ -3423,7 +3484,7 @@ fn revalidate_mounts_for_selinux(
             out.push(line.clone());
             continue;
         }
-        if is_ssh_agent_sock(old_src) || engine_socket(old_src).is_some() {
+        if is_ssh_agent_sock(old_src) || is_host_bridge_sock(old_src) || engine_socket(old_src).is_some() {
             out.push(line.clone());
             continue;
         }
@@ -4040,6 +4101,7 @@ fn mounts_for_selinux(
         } else {
             None
         };
+        let host_bridge_sock = kind == "bind" && engine_sock.is_none() && ssh_sock.is_none() && is_host_bridge_sock(src);
         match kind {
             "bind" if engine_sock.is_some() => {
                 out.guest.push(format!("{}\t{dst}\t{}", engine_sock.as_deref().unwrap_or_default(), flag("")));
@@ -4062,6 +4124,10 @@ fn mounts_for_selinux(
                     super::ports::set_preferred_ssh_auth_sock(host_path);
                 }
                 out.guest.push(format!("{}\t{dst}\t{}", ssh_agent_source(), flag("")));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
+            }
+            "bind" if host_bridge_sock => {
+                out.guest.push(format!("{}\t{dst}\t{}", host_bridge_source(), flag("")));
                 out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
             }
             "bind" => {
@@ -8382,6 +8448,31 @@ mod tests {
         assert_eq!(mw.guest, [format!("{src}\t/run/host-services/ssh-auth.sock\t"), format!("{src}\t/agent.sock\tro")]);
         assert_eq!(mw.info[0]["Source"], "/run/host-services/ssh-auth.sock");
         assert_eq!(mw.info[1]["Source"], "/run/host-services/ssh-auth.sock");
+
+        // Host-bridge socket mirrors ssh-auth.sock across create, WSL callers, inspect, and restart.
+        let hb_body = json!({
+            "HostConfig": {
+                "Binds": ["/run/host-services/host-bridge.sock:/run/host-services/host-bridge.sock"],
+                "Mounts": [{"Type": "bind", "Source": "/run/host-services/host-bridge.sock", "Target": "/bridge.sock", "ReadOnly": true}],
+            }
+        });
+        let hb_src = host_bridge_source();
+        let hm = mounts(&hb_body, &engine, &image).unwrap();
+        assert_eq!(hm.guest, [format!("{hb_src}\t/run/host-services/host-bridge.sock\t"), format!("{hb_src}\t/bridge.sock\tro")]);
+        assert_eq!(hm.info[0]["Source"], "/run/host-services/host-bridge.sock");
+        assert_eq!(hm.info[1]["Source"], "/run/host-services/host-bridge.sock");
+        let hmw = mounts_for(&hb_body, &engine, Some(&image), &wsl_caller).unwrap();
+        assert_eq!(hmw.guest, [format!("{hb_src}\t/run/host-services/host-bridge.sock\t"), format!("{hb_src}\t/bridge.sock\tro")]);
+        assert_eq!(hmw.info[0]["Source"], "/run/host-services/host-bridge.sock");
+        assert_eq!(
+            fresh_bind_sources_with(
+                &["/run/host-services/host-bridge.sock\t/run/host-services/host-bridge.sock\t".to_owned()],
+                &[],
+                |_| None,
+                false,
+            ),
+            ["/run/kiri/host-services/host-bridge.sock\t/run/host-services/host-bridge.sock\t"]
+        );
 
         let vreq = Request::internal(
             "POST",

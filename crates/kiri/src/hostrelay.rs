@@ -53,6 +53,18 @@ const OPEN_HOST: u8 = 11;
 /// WSL → Windows: the distro's catch-all host-gateway port (u16 BE), or 0
 /// when it could not listen or configure nftables.
 pub const LISTENING_HOST: u8 = 9;
+/// Windows → WSL: start the root-only `/run/kiri-hostbridge.sock` listener
+/// for opt-in machine host-bridge HTTP requests (browser open and clipboard).
+pub const LISTEN_BRIDGE: u8 = 12;
+/// WSL → Windows: 1-byte status for `LISTEN_BRIDGE` (1 = listening, 0 = failed).
+pub const LISTENING_BRIDGE: u8 = 13;
+/// WSL → Windows: open one host-bridge HTTP stream over DATA/EOF/CLOSE frames.
+pub const OPEN_BRIDGE: u8 = 14;
+
+/// Root-only Unix socket inside WSL where `kiri hostrelay` accepts host-bridge
+/// connections from `kiri daemon` (never exposed to containers or WSL interop).
+#[cfg(unix)]
+pub const HOST_BRIDGE_RELAY_SOCK: &str = "/run/kiri-hostbridge.sock";
 
 /// What `host.docker.internal`, `host.kiri.internal`, and `host-gateway`
 /// resolve to inside WSL 2 containers when the Windows host relay is active,
@@ -357,15 +369,35 @@ fn port_of(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
 }
 
-enum Op {
+pub enum Op {
     Data(Vec<u8>),
     Eof,
+}
+
+enum RelayStream {
+    Tcp(Arc<TcpStream>),
+    #[cfg(unix)]
+    Unix(Arc<std::os::unix::net::UnixStream>),
+}
+
+impl RelayStream {
+    fn shutdown(&self, how: Shutdown) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.shutdown(how);
+            }
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.shutdown(how);
+            }
+        }
+    }
 }
 
 struct Entry {
     tx: SyncSender<Op>,
     /// Set once the connection is made; a CLOSE before then just forgets it.
-    stream: Option<Arc<TcpStream>>,
+    stream: Option<RelayStream>,
 }
 
 #[derive(Default)]
@@ -404,15 +436,15 @@ impl Conns {
         if let Some(prev) = prev
             && let Some(stream) = prev.stream
         {
-            let _ = stream.shutdown(Shutdown::Both);
+            stream.shutdown(Shutdown::Both);
         }
         Some(rx)
     }
 
-    fn close(&self, id: u32) -> bool {
+    pub fn close(&self, id: u32) -> bool {
         let Some(e) = self.state().entries.remove(&id) else { return false };
         if let Some(s) = e.stream {
-            let _ = s.shutdown(Shutdown::Both);
+            s.shutdown(Shutdown::Both);
         }
         true
     }
@@ -425,7 +457,7 @@ impl Conns {
         };
         for (_, e) in entries {
             if let Some(s) = e.stream {
-                let _ = s.shutdown(Shutdown::Both);
+                s.shutdown(Shutdown::Both);
             }
         }
     }
@@ -460,13 +492,13 @@ fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpS
     let (attached, to_shutdown) = {
         let mut s = conns.state();
         match s.entries.get_mut(&id) {
-            Some(e) => (true, e.stream.replace(stream)),
+            Some(e) => (true, e.stream.replace(RelayStream::Tcp(stream))),
             // Closed while it was being made.
-            None => (false, Some(stream)),
+            None => (false, Some(RelayStream::Tcp(stream))),
         }
     };
     if let Some(s) = to_shutdown {
-        let _ = s.shutdown(Shutdown::Both);
+        s.shutdown(Shutdown::Both);
     }
     if !attached {
         return;
@@ -542,13 +574,208 @@ fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpS
     }
 }
 
+/// Joins a Unix socket stream to connection `id` on the WSL side (used by
+/// the root-only `/run/kiri-hostbridge.sock` relay).
+#[cfg(unix)]
+fn attach_unix(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: std::os::unix::net::UnixStream) {
+    let stream = Arc::new(stream);
+    let (reader, writer) = (stream.clone(), stream.clone());
+    let (attached, to_shutdown) = {
+        let mut s = conns.state();
+        match s.entries.get_mut(&id) {
+            Some(e) => (true, e.stream.replace(RelayStream::Unix(stream))),
+            None => (false, Some(RelayStream::Unix(stream))),
+        }
+    };
+    if let Some(s) = to_shutdown {
+        s.shutdown(Shutdown::Both);
+    }
+    if !attached {
+        return;
+    }
+    let halves = Arc::new(AtomicU8::new(0));
+    let done = {
+        let conns = conns.clone();
+        let halves = halves.clone();
+        move || {
+            if halves.fetch_add(1, Ordering::SeqCst) == 1 {
+                conns.close(id);
+            }
+        }
+    };
+    let done2 = done.clone();
+    let (c, o) = (conns.clone(), out.clone());
+    let wrote = std::thread::Builder::new().spawn(move || {
+        let mut writer = &*writer;
+        for op in rx {
+            match op {
+                Op::Data(d) => {
+                    if writer.write_all(&d).is_err() {
+                        let _ = writer.shutdown(Shutdown::Both);
+                        c.close(id);
+                        let _ = send(&o, CLOSE, id, &[]);
+                        return;
+                    }
+                }
+                Op::Eof => {
+                    let _ = writer.shutdown(Shutdown::Write);
+                    break;
+                }
+            }
+        }
+        done2();
+    });
+    let o = out.clone();
+    let c = conns.clone();
+    let read = std::thread::Builder::new().spawn(move || {
+        let mut reader = &*reader;
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    if send(&o, EOF, id, &[]).is_err() {
+                        c.close(id);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    if send(&o, DATA, id, &buf[..n]).is_err() {
+                        c.close(id);
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    if c.close(id) {
+                        let _ = send(&o, CLOSE, id, &[]);
+                    }
+                    break;
+                }
+            }
+        }
+        done();
+    });
+    if (wrote.is_err() || read.is_err()) && conns.close(id) {
+        let _ = send(out, CLOSE, id, &[]);
+    }
+}
+
+#[cfg(unix)]
+struct BridgeListenerGuard {
+    path: std::path::PathBuf,
+    lock_path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl Drop for BridgeListenerGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        // Serialize teardown with `start_bridge_listener` and remove the socket
+        // ONLY if the lock is acquired and the path still matches our bound
+        // `(dev, ino)` inode, so an exiting relay never unlinks its replacement.
+        let Ok(_lock) = lock_host_gateway(&self.lock_path) else { return };
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn start_bridge_listener(path: &std::path::Path, conns: &Arc<Conns>, out: &Out, next: &Arc<AtomicU32>) -> io::Result<BridgeListenerGuard> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
+    let _lock = lock_host_gateway(&lock_path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_dir() {
+            return Err(io::Error::other("host bridge socket path is a directory"));
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let meta = std::fs::symlink_metadata(path)?;
+    let (dev, ino) = (meta.dev(), meta.ino());
+    drop(_lock);
+    let expected_uid = unsafe { libc::geteuid() };
+    let (conns, out, next) = (conns.clone(), out.clone(), next.clone());
+    std::thread::Builder::new().name("kiri-hostrelay-bridge".into()).spawn(move || {
+        for s in listener.incoming() {
+            let s = match s {
+                Ok(s) => s,
+                Err(e) => {
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        std::thread::sleep(ACCEPT_ERR_BACKOFF);
+                    }
+                    continue;
+                }
+            };
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+                let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                // SAFETY: `s` is an open AF_UNIX socket descriptor.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        s.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_PEERCRED,
+                        (&raw mut cred).cast(),
+                        &raw mut len,
+                    )
+                };
+                if rc != 0 || cred.uid != expected_uid {
+                    let _ = s.shutdown(Shutdown::Both);
+                    continue;
+                }
+            }
+            let _ = expected_uid;
+            let id = next.fetch_add(1, Ordering::SeqCst);
+            let Some(rx) = conns.open(id) else {
+                let _ = s.shutdown(Shutdown::Both);
+                return;
+            };
+            if send(&out, OPEN_BRIDGE, id, &[]).is_err() {
+                conns.close(id);
+                let _ = s.shutdown(Shutdown::Both);
+                return;
+            }
+            attach_unix(&conns, &out, id, rx, s);
+        }
+    })?;
+    Ok(BridgeListenerGuard { path: path.to_path_buf(), lock_path, dev, ino })
+}
+
 /// The WSL end (`kiri hostrelay`): listens as kiri-win asks and sends each
 /// connection over `out`, until kiri-win goes, and the listeners with it.
 pub fn listen_side(input: impl Read, out: &Out) -> io::Result<()> {
+    listen_side_with_bridge_path(input, out, {
+        #[cfg(unix)]
+        {
+            Some(std::path::Path::new(HOST_BRIDGE_RELAY_SOCK))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    })
+}
+
+fn listen_side_with_bridge_path(input: impl Read, out: &Out, bridge_sock: Option<&std::path::Path>) -> io::Result<()> {
     // Declared before `_close` so open connections drop (freeing FDs) before
     // `HostGateway::drop` acquires the teardown lock.
     #[cfg(target_os = "linux")]
     let mut host_gateway: Option<HostGateway> = None;
+    #[cfg(unix)]
+    let mut bridge_guard: Option<BridgeListenerGuard> = None;
     let conns = Arc::new(Conns::default());
     let _close = CloseAll(conns.clone());
     let next = Arc::new(AtomicU32::new(1));
@@ -591,6 +818,28 @@ pub fn listen_side(input: impl Read, out: &Out) -> io::Result<()> {
                 #[cfg(not(target_os = "linux"))]
                 let port: u16 = 0;
                 send(out, LISTENING_HOST, 0, &port.to_be_bytes())?;
+            }
+            LISTEN_BRIDGE => {
+                #[cfg(unix)]
+                let ok = if bridge_guard.is_some() {
+                    true
+                } else if let Some(path) = bridge_sock {
+                    match start_bridge_listener(path, &conns, out, &next) {
+                        Ok(g) => {
+                            bridge_guard = Some(g);
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                };
+                #[cfg(not(unix))]
+                let ok = {
+                    let _ = bridge_sock;
+                    false
+                };
+                send(out, LISTENING_BRIDGE, 0, &[u8::from(ok)])?;
             }
             _ => conns.dispatch(kind, id, data),
         }
@@ -1223,6 +1472,31 @@ pub fn dial_side_with_host(
     listening: impl Fn(u16, u16),
     listening_host: impl Fn(u16),
 ) -> io::Result<()> {
+    dial_side_with_bridge(
+        input,
+        out,
+        allowed,
+        listening,
+        listening_host,
+        |_| {},
+        |id, _rx, o, c| {
+            c.close(id);
+            let _ = send(&o, CLOSE, id, &[]);
+        },
+    )
+}
+
+/// Like [`dial_side_with_host`], also handling `LISTENING_BRIDGE` and
+/// `OPEN_BRIDGE` frames for the Windows opt-in machine host bridge.
+pub fn dial_side_with_bridge(
+    input: impl Read,
+    out: &Out,
+    allowed: impl Fn(u16) -> bool,
+    listening: impl Fn(u16, u16),
+    listening_host: impl Fn(u16),
+    listening_bridge: impl Fn(bool),
+    mut on_bridge: impl FnMut(u32, Receiver<Op>, Out, Arc<Conns>),
+) -> io::Result<()> {
     let mut host_listening = false;
     let conns = Arc::new(Conns::default());
     let _close = CloseAll(conns.clone());
@@ -1250,6 +1524,10 @@ pub fn dial_side_with_host(
                     send(out, CLOSE, id, &[])?;
                 }
             }
+            OPEN_BRIDGE => {
+                let Some(rx) = conns.open(id) else { continue };
+                on_bridge(id, rx, out.clone(), conns.clone());
+            }
             LISTENING => {
                 if let (Some(target), Some(local)) = (port_of(&data, 0), port_of(&data, 2)) {
                     listening(target, local);
@@ -1260,6 +1538,9 @@ pub fn dial_side_with_host(
                     host_listening = local != 0;
                     listening_host(local);
                 }
+            }
+            LISTENING_BRIDGE => {
+                listening_bridge(data.first().copied() == Some(1));
             }
             _ => conns.dispatch(kind, id, data),
         }
@@ -2075,5 +2356,85 @@ mod tests {
         assert_eq!(err.to_string(), "unexpected output: The server threw an exception.");
         drop(tx);
         h.join().unwrap();
+    }
+
+    #[test]
+    fn host_bridge_listener_relays_open_bridge_frames_without_interop() {
+        let dir = std::path::PathBuf::from(format!("/tmp/kiri-hr-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("hostbridge.sock");
+        let sock_for_wsl = sock.clone();
+
+        let (wsl, win) = UnixStream::pair().unwrap();
+        let wsl_out: Out = Arc::new(Mutex::new(wsl.try_clone().unwrap()));
+        let win_out: Out = Arc::new(Mutex::new(win.try_clone().unwrap()));
+        std::thread::spawn(move || listen_side_with_bridge_path(wsl, &wsl_out, Some(&sock_for_wsl)));
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let win_out_c = win_out.clone();
+        std::thread::spawn(move || {
+            let _ = dial_side_with_bridge(
+                win,
+                &win_out_c,
+                |_| false,
+                |_, _| {},
+                |_| {},
+                move |ok| {
+                    let _ = ready_tx.send(ok);
+                },
+                |id, rx, o, c| {
+                    std::thread::spawn(move || {
+                        let mut got = Vec::new();
+                        for op in rx {
+                            match op {
+                                Op::Data(d) => got.extend_from_slice(&d),
+                                Op::Eof => break,
+                            }
+                        }
+                        let mut reply = b"HTTP/1.1 200 OK\r\nContent-Length: ".to_vec();
+                        reply.extend_from_slice(got.len().to_string().as_bytes());
+                        reply.extend_from_slice(b"\r\n\r\n");
+                        reply.extend_from_slice(&got);
+                        let _ = send(&o, DATA, id, &reply);
+                        let _ = send(&o, EOF, id, &[]);
+                        c.close(id);
+                    });
+                },
+            );
+        });
+
+        send(&win_out, LISTEN_BRIDGE, 0, &[]).unwrap();
+        assert_eq!(ready_rx.recv_timeout(Duration::from_secs(5)).unwrap(), true);
+
+        let mut client = UnixStream::connect(&sock).unwrap();
+        client.write_all(b"GET /clipboard HTTP/1.1\r\n\r\n").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.ends_with("GET /clipboard HTTP/1.1\r\n\r\n"), "{resp}");
+
+        // Renewal race regression: if a replacement relay binds the same socket
+        // path BEFORE the old relay exits and drops its BridgeListenerGuard,
+        // the old guard must NOT unlink the replacement socket.
+        let conns1 = Arc::new(Conns::default());
+        let conns2 = Arc::new(Conns::default());
+        let next1 = Arc::new(AtomicU32::new(1));
+        let next2 = Arc::new(AtomicU32::new(1));
+        let (_r1, w1) = UnixStream::pair().unwrap();
+        let (_r2, w2) = UnixStream::pair().unwrap();
+        let out1: Out = Arc::new(Mutex::new(w1));
+        let out2: Out = Arc::new(Mutex::new(w2));
+        let renew_sock = dir.join("renew.sock");
+        let guard_old = start_bridge_listener(&renew_sock, &conns1, &out1, &next1).unwrap();
+        let guard_new = start_bridge_listener(&renew_sock, &conns2, &out2, &next2).unwrap();
+        drop(guard_old);
+        assert!(renew_sock.exists(), "old guard must not unlink replacement socket");
+        assert!(UnixStream::connect(&renew_sock).is_ok(), "replacement socket must remain connectable");
+        drop(guard_new);
+        assert!(!renew_sock.exists(), "active guard must unlink its own socket on drop");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

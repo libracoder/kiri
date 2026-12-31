@@ -484,6 +484,11 @@ and `kiri machine shell dev` opens a shell in it.
   `--home host` is the default. On Windows the machine user is `root` (`/root`
   is already on the machine's disk).
 - `--systemd` runs systemd as the machine's init process.
+- `--host-bridge` opts in to host browser and clipboard integration via a
+  dedicated `/run/host-services/host-bridge.sock` socket, installing `kiri-open`
+  (and `BROWSER=/usr/local/bin/kiri-open`), `pbcopy`, `pbpaste`, and fallback
+  `xdg-open` inside the machine. Off by default; can be toggled post-create via
+  `kiri machine update NAME --host-bridge on|off` or in machine Settings.
 - `--image` uses a custom image. If the image has a user with your UID and a home
   directory outside `/Users`, that user keeps its name and home directory.
 - `docker container prune` and `docker system prune` skip stopped machines. Use

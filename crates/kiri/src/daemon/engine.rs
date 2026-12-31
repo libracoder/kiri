@@ -4373,6 +4373,8 @@ impl Engine {
         }
         // SSH agent forwarding, for containers that mount /run/host-services/ssh-auth.sock.
         vm.listen(super::ports::SSH_AGENT_PORT, Box::new(super::ports::serve_ssh_agent))?;
+        // Opt-in machine host-integration bridge (--host-bridge: open URLs and clipboard).
+        vm.listen(kiri_proto::HOST_BRIDGE_PORT, Box::new(super::hostbridge::serve))?;
         // Per-container Apple Silicon GPU socket channel (`--gpus`, #356).
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         vm.listen(super::ports::GPU_BRIDGE_PORT, Box::new(super::ports::serve_gpu_bridge))?;

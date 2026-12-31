@@ -35,6 +35,7 @@ pub(crate) mod gpu_bridge;
 mod ingest;
 mod grpc;
 mod health;
+pub(crate) mod hostbridge;
 mod hostetc;
 // A Windows host's roots, for the engine in WSL.
 #[cfg(any(target_os = "linux", test))]

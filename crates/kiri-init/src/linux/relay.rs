@@ -151,6 +151,10 @@ pub const MAX_GPU_RELAYS: usize = 64;
 /// a hostile guest cannot exhaust host or PID 1 descriptors.
 pub const MAX_BOX_EGRESS_RELAYS: usize = 32;
 
+/// Maximum concurrent opt-in host-bridge relays accepted by the agent so a
+/// misbehaving machine cannot exhaust PID 1 descriptors or starve other relays.
+pub const MAX_HOST_BRIDGE_RELAYS: usize = 16;
+
 /// Deadline for a non-blocking host vsock connect on a GPU bridge relay.
 const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -164,6 +168,8 @@ pub struct Relay {
     gpu_bridge: bool,
     /// True for sandbox L7 egress relays (tracked against [`MAX_BOX_EGRESS_RELAYS`]).
     box_egress: bool,
+    /// True for opt-in machine host-bridge relays (tracked against [`MAX_HOST_BRIDGE_RELAYS`]).
+    host_bridge: bool,
     header: Vec<u8>,
     /// host → container, container → host.
     up: Pipe,
@@ -206,7 +212,7 @@ pub fn accept(listener: &OwnedFd) -> Option<Relay> {
                     connected: false,
                     host_connecting: false,
                     gpu_bridge: false,
-        box_egress: false,
+        box_egress: false, host_bridge: false,
                     header: Vec::with_capacity(6),
                     up: Pipe::new(),
                     down: Pipe::new(),
@@ -329,6 +335,10 @@ impl Relay {
 
     pub fn is_box_egress(&self) -> bool {
         self.box_egress
+    }
+
+    pub fn is_host_bridge(&self) -> bool {
+        self.host_bridge
     }
 
     pub fn is_host_connecting(&self) -> bool {
@@ -894,7 +904,7 @@ pub fn accept_egress_with(
         connected: true,
         host_connecting: false,
         gpu_bridge: false,
-        box_egress: false,
+        box_egress: false, host_bridge: false,
         header: Vec::new(),
         up: Pipe::new(),
         down: Pipe::new(),
@@ -966,7 +976,7 @@ pub fn accept_host_bound_with(
         connected: true,
         host_connecting: false,
         gpu_bridge: false,
-        box_egress: false,
+        box_egress: false, host_bridge: false,
         header: Vec::new(),
         up: Pipe::new(),
         down: Pipe::new(),
@@ -1032,12 +1042,12 @@ impl Relay {
         if sys::set_nonblocking(host.as_raw_fd()).is_err() {
             return Relay::dead_one(client);
         }
-        Relay { host, target: Some(client), connected: true, host_connecting: false, gpu_bridge: false, box_egress: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None }
+        Relay { host, target: Some(client), connected: true, host_connecting: false, gpu_bridge: false, box_egress: false, host_bridge: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None }
     }
 
     /// A relay that only exists to close `fd` on the next sweep.
     pub fn dead_one(fd: OwnedFd) -> Relay {
-        Relay { host: fd, target: None, connected: false, host_connecting: false, gpu_bridge: false, box_egress: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false, udp_peer: None }
+        Relay { host: fd, target: None, connected: false, host_connecting: false, gpu_bridge: false, box_egress: false, host_bridge: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false, udp_peer: None }
     }
 }
 
@@ -1078,6 +1088,24 @@ pub const GPU_VSOCK_PORT: u32 = kiri_proto::GPU_BRIDGE_PORT;
 
 pub fn listen_gpu_bridge() -> io::Result<OwnedFd> {
     listen_host_relay_sock(GPU_BRIDGE_SOCK, 0o666)
+}
+
+/// Opt-in machine host-integration bridge (`--host-bridge`): bind-mounted ONLY
+/// into machines that explicitly enable host browser/clipboard integration.
+pub const HOST_BRIDGE_SOCK: &str = kiri_proto::HOST_BRIDGE_SOCK;
+pub const HOST_HOST_BRIDGE_SOCK: &str = kiri_proto::HOST_HOST_BRIDGE_SOCK;
+pub const HOST_BRIDGE_VSOCK_PORT: u32 = kiri_proto::HOST_BRIDGE_PORT;
+
+fn host_bridge_sock() -> &'static str {
+    host_bridge_sock_for(super::transport::is_host_process())
+}
+
+fn host_bridge_sock_for(host_process: bool) -> &'static str {
+    if host_process { HOST_HOST_BRIDGE_SOCK } else { HOST_BRIDGE_SOCK }
+}
+
+pub fn listen_host_bridge() -> io::Result<OwnedFd> {
+    listen_host_relay_sock(host_bridge_sock(), 0o666)
 }
 
 fn listen_host_relay_sock(sock_path: &str, mode: libc::mode_t) -> io::Result<OwnedFd> {
@@ -1147,11 +1175,15 @@ fn listen_host_relay_sock(sock_path: &str, mode: libc::mode_t) -> io::Result<Own
 }
 
 pub fn accept_ssh_agent(listener: &OwnedFd) -> Option<Relay> {
-    accept_unix_vsock(listener, SSH_VSOCK_PORT, false)
+    accept_unix_vsock(listener, SSH_VSOCK_PORT, false, false)
 }
 
 pub fn accept_gpu_bridge(listener: &OwnedFd) -> Option<Relay> {
-    accept_unix_vsock(listener, GPU_VSOCK_PORT, true)
+    accept_unix_vsock(listener, GPU_VSOCK_PORT, true, false)
+}
+
+pub fn accept_host_bridge(listener: &OwnedFd) -> Option<Relay> {
+    accept_unix_vsock(listener, HOST_BRIDGE_VSOCK_PORT, false, true)
 }
 
 /// Sandbox (`kiri box`) egress proxy listener inside the VM: binds
@@ -1219,7 +1251,7 @@ pub fn accept_box_egress(listener: &OwnedFd) -> Option<Relay> {
         connected: true,
         host_connecting,
         gpu_bridge: false,
-        box_egress: true,
+        box_egress: true, host_bridge: false,
         header: Vec::new(),
         up: Pipe::new(),
         down: Pipe::new(),
@@ -1230,23 +1262,30 @@ pub fn accept_box_egress(listener: &OwnedFd) -> Option<Relay> {
     })
 }
 
-fn accept_unix_vsock(listener: &OwnedFd, vsock_port: u32, gpu_bridge: bool) -> Option<Relay> {
+fn accept_unix_vsock(listener: &OwnedFd, vsock_port: u32, gpu_bridge: bool, host_bridge: bool) -> Option<Relay> {
     // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
     let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) };
     if fd < 0 {
         let e = io::Error::last_os_error();
         if !would_block(&e) {
-            note_fd_error(if gpu_bridge { "accept gpu bridge" } else { "accept ssh agent" }, &e);
+            let what = if gpu_bridge {
+                "accept gpu bridge"
+            } else if host_bridge {
+                "accept host bridge"
+            } else {
+                "accept ssh agent"
+            };
+            note_fd_error(what, &e);
         }
         return None;
     }
     // SAFETY: fresh descriptor.
     let client = unsafe { OwnedFd::from_raw_fd(fd) };
-    let (host, host_connecting) = if gpu_bridge {
+    let (host, host_connecting) = if gpu_bridge || host_bridge {
         match super::transport::dial_nonblock(vsock_port) {
             Ok(pair) => pair,
             Err(e) => {
-                note_fd_error("gpu bridge dial", &e);
+                note_fd_error(if gpu_bridge { "gpu bridge dial" } else { "host bridge dial" }, &e);
                 return Some(Relay::dead_one(client));
             }
         }
@@ -1264,6 +1303,7 @@ fn accept_unix_vsock(listener: &OwnedFd, vsock_port: u32, gpu_bridge: bool) -> O
         host_connecting,
         gpu_bridge,
         box_egress: false,
+        host_bridge,
         header: Vec::new(),
         up: Pipe::new(),
         down: Pipe::new(),
@@ -1321,7 +1361,7 @@ pub fn accept_engine(listener: &OwnedFd) -> Option<Relay> {
     if sys::set_nonblocking(host.as_raw_fd()).is_err() {
         return Some(Relay::dead_one(client));
     }
-    Some(Relay { host, target: Some(client), connected: true, host_connecting: false, gpu_bridge: false, box_egress: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None })
+    Some(Relay { host, target: Some(client), connected: true, host_connecting: false, gpu_bridge: false, box_egress: false, host_bridge: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false, udp_peer: None })
 }
 
 /// The agent's listener for datagrams to the host's address in the VM, on
@@ -1493,7 +1533,7 @@ impl HostUdp<'_> {
             let mut header = [127, 0, 0, 1, 0, 0];
             header[4..].copy_from_slice(&port.to_be_bytes());
             down.buf.extend_from_slice(&header);
-            let mut relay = Relay { host, target: Some(socket), connected: !connecting, host_connecting: false, gpu_bridge: false, box_egress: false, header: Vec::new(), up: Pipe::new(), down, dead: false, udp: true, framed: false, udp_peer: Some(key) };
+            let mut relay = Relay { host, target: Some(socket), connected: !connecting, host_connecting: false, gpu_bridge: false, box_egress: false, host_bridge: false, header: Vec::new(), up: Pipe::new(), down, dead: false, udp: true, framed: false, udp_peer: Some(key) };
             relay.feed_datagram(&self.buf[..n]);
             relays.push(relay);
         }
@@ -1923,6 +1963,8 @@ mod tests {
         // keeps its docker.proxy.sock there (#420).
         assert_eq!(super::ssh_agent_sock_for(false), "/run/host-services/ssh-auth.sock");
         assert_eq!(super::ssh_agent_sock_for(true), "/run/kiri/host-services/ssh-auth.sock");
+        assert_eq!(super::host_bridge_sock_for(false), "/run/host-services/host-bridge.sock");
+        assert_eq!(super::host_bridge_sock_for(true), "/run/kiri/host-services/host-bridge.sock");
 
         let root = std::path::PathBuf::from(format!("/tmp/kiri-ssh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2417,7 +2459,7 @@ mod tests {
                 connected: true,
                 host_connecting: false,
                 gpu_bridge: false,
-        box_egress: false,
+        box_egress: false, host_bridge: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -2468,7 +2510,7 @@ mod tests {
                 connected: true,
                 host_connecting: false,
                 gpu_bridge: false,
-        box_egress: false,
+        box_egress: false, host_bridge: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -2509,7 +2551,7 @@ mod tests {
                 connected: true,
                 host_connecting: false,
                 gpu_bridge: false,
-        box_egress: false,
+        box_egress: false, host_bridge: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -2545,7 +2587,7 @@ mod tests {
                 connected: true,
                 host_connecting: false,
                 gpu_bridge: false,
-        box_egress: false,
+        box_egress: false, host_bridge: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -2571,7 +2613,7 @@ mod tests {
                 connected: true,
                 host_connecting: false,
                 gpu_bridge: false,
-        box_egress: false,
+        box_egress: false, host_bridge: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -2602,7 +2644,7 @@ mod tests {
                 connected: false,
                 host_connecting: false,
                 gpu_bridge: false,
-        box_egress: false,
+        box_egress: false, host_bridge: false,
                 header: Vec::new(),
                 up: super::Pipe::new(),
                 down: super::Pipe::new(),
@@ -3062,7 +3104,7 @@ mod tests {
             connected: true,
             host_connecting: false,
             gpu_bridge: false,
-        box_egress: false,
+        box_egress: false, host_bridge: false,
             header: Vec::new(),
             up: super::Pipe::new(),
             down: super::Pipe::new(),

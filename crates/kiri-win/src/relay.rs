@@ -159,13 +159,15 @@ fn start(distro: Option<String>, kiri: String) -> io::Result<Arc<Relay>> {
         changed: Condvar::new(),
         dead: AtomicBool::new(false),
     });
-    // Ask WSL immediately to bind 192.168.65.254 and install its nftables DNAT.
+    // Ask WSL immediately to bind 192.168.65.254 and install its nftables DNAT,
+    // and to open `/run/kiri-hostbridge.sock` for opt-in machine host-bridge requests.
     // An older `kiri hostrelay` ignores unknown frame kinds cleanly.
     let _ = hostrelay::send(&relay.out, hostrelay::LISTEN_HOST, 0, &[]);
+    let _ = hostrelay::send(&relay.out, hostrelay::LISTEN_BRIDGE, 0, &[]);
     let r = relay.clone();
     if let Err(e) = crate::win::spawn_thread("kiri-hostrelay", move || {
         let (a, p, h) = (r.clone(), r.clone(), r.clone());
-        let end = hostrelay::dial_side_with_host(
+        let end = hostrelay::dial_side_with_bridge(
             output,
             &r.out,
             // Only explicit proxy OPENs consult this set. OPEN_HOST carries
@@ -189,6 +191,14 @@ fn start(distro: Option<String>, kiri: String) -> io::Result<Arc<Relay>> {
                         hostrelay::WSL_HOST_ADDR_STR
                     ));
                 }
+            },
+            |ok| {
+                if !ok {
+                    log_once("host relay: WSL could not open host-bridge socket".to_owned());
+                }
+            },
+            |id, rx, out, conns| {
+                crate::hostbridge::serve_framed(id, rx, out, conns);
             },
         );
         r.dead.store(true, Ordering::SeqCst);

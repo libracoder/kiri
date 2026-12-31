@@ -1082,18 +1082,22 @@ t("declarative config import and post-create Settings mounts and toggles", () =>
       systemd: true,
       docker: true,
       ssh_agent: true,
+      host_bridge: true,
       mounts: [{ source: "/tmp/repo", target: "/workspace", ro: false }],
       provision: { packages: ["git", "curl"], write_files: [], ssh_authorized_keys: ["ssh-ed25519 AAAA ada@mac"], runcmd: ["echo ok"] },
     },
   });
   if (document.getElementById("r-cfg").hidden) throw new Error("config file row must appear after import");
   if (!document.getElementById("s-cfg").textContent.includes("2 pkg")) throw new Error("config summary missing packages count");
-  if (!document.getElementById("n-docker").checked || !document.getElementById("n-sshagent").checked || !document.getElementById("n-sys").checked) {
+  if (!document.getElementById("n-docker").checked || !document.getElementById("n-sshagent").checked || !document.getElementById("n-bridge").checked || !document.getElementById("n-sys").checked) {
     throw new Error("imported toggles must populate Create dialog");
   }
   const previewCmd = document.querySelector("#n-cmd code").textContent;
   if (!previewCmd.includes("--config /tmp/dev.yaml")) {
     throw new Error("CLI command preview must show --config path");
+  }
+  if (!previewCmd.includes("--host-bridge")) {
+    throw new Error(`CLI command preview must include --host-bridge when enabled: ${previewCmd}`);
   }
   if (previewCmd.includes("--mount /tmp/repo:/workspace")) {
     throw new Error(`CLI preview must not duplicate mounts already in --config: ${previewCmd}`);
@@ -1115,6 +1119,7 @@ t("declarative config import and post-create Settings mounts and toggles", () =>
   eq(createReq?.value?.image, "debian:bookworm", "debian:12 must map to debian:bookworm, not default trixie");
   eq(createReq?.value?.auto, false, "machinecreate must preserve auto_start: false");
   eq(createReq?.value?.autoports, false, "machinecreate must preserve autoports: false");
+  eq(createReq?.value?.hostBridge, true, "machinecreate must pass hostBridge from imported config");
   eq(createReq?.value?.provision?.packages?.length, 2, "machinecreate passes provision packages");
 
   // Retry after a provisioning failure must forward provision payload to machinesetup.
@@ -1384,6 +1389,42 @@ t("declarative config import and post-create Settings mounts and toggles", () =>
   });
   if (mach.restoring.has("dev")) throw new Error("lock must clear once lists delivers mc3");
   eq(mach.openId, "mc3", "openId tracks replacement container after structural machineupdate");
+
+  // 4. Host bridge toggle in Create dialog (off by default) and Settings triggers structural update.
+  newMachine("ubuntu");
+  if (document.getElementById("n-bridge")?.checked) throw new Error("Host bridge must default to OFF");
+  if (document.querySelector("#n-cmd code").textContent.includes("--host-bridge")) {
+    throw new Error("default CLI preview must not include --host-bridge");
+  }
+  document.getElementById("n-bridge").checked = true;
+  document.getElementById("n-bridge").dispatchEvent(new Event("change", { bubbles: true }));
+  if (!document.querySelector("#n-cmd code").textContent.includes("--host-bridge")) {
+    throw new Error("toggling Host bridge on must add --host-bridge to CLI preview");
+  }
+  document.querySelector(".dialog.nm [data-x]")?.click();
+
+  openMachine("dev", "settings");
+  kiri.on({
+    type: "inspect",
+    id: "mc3",
+    info: {
+      Id: "mc3",
+      Name: "/machine-dev",
+      Config: { Labels: { "dev.kiri.machine": "dev", "dev.kiri.machine.distro": "ubuntu", "dev.kiri.machine.home": "local", "dev.kiri.machine.docker": "1" } },
+      HostConfig: {},
+      State: { Running: true },
+    },
+  });
+  const bridgeBox = document.getElementById("ms-bridge");
+  if (!bridgeBox || bridgeBox.checked) throw new Error("Settings Host bridge must default to unchecked");
+  bridgeBox.checked = true;
+  bridgeBox.dispatchEvent(new Event("change", { bubbles: true }));
+  if (!document.getElementById("ms-note").textContent.includes("Restarts this machine in place")) {
+    throw new Error("toggling Host bridge in Settings must warn that machine restarts in place");
+  }
+  document.getElementById("ms-save").click();
+  const bridgeUpd = sent.findLast((x) => x.cmd === "machineupdate");
+  eq(bridgeUpd?.value?.hostBridge, true, "machineupdate sends hostBridge: true");
 });
 
 report(R);

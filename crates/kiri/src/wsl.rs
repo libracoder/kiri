@@ -882,7 +882,7 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
             "usage: kiri k8s start [--use] | stop | status [--json] | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
         ),
         "machine" => Some(
-            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--config|--cloud-init FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start NAME | stop NAME | restart NAME | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--mount HOST:GUEST[:ro|rw]]... [--unmount GUEST]... [--systemd on|off] [--docker on|off] [--ssh-agent on|off] [--rename NEW] | clone SRC DST [--home host|local|DIR] [--cpus N] [--memory SIZE] [--storage SIZE] | snapshot <create NAME SNAP [--force]|list NAME [--json]|restore NAME SNAP|rm NAME SNAP> | export NAME OUT.tar[.gz] | import NAME IN.tar[.gz|.zst] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)] | ssh-config [--enable|--disable|--status] | delete NAME",
+            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--config|--cloud-init FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--host-bridge] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start NAME | stop NAME | restart NAME | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--mount HOST:GUEST[:ro|rw]]... [--unmount GUEST]... [--systemd on|off] [--docker on|off] [--ssh-agent on|off] [--host-bridge on|off] [--rename NEW] | clone SRC DST [--home host|local|DIR] [--cpus N] [--memory SIZE] [--storage SIZE] | snapshot <create NAME SNAP [--force]|list NAME [--json]|restore NAME SNAP|rm NAME SNAP> | export NAME OUT.tar[.gz] | import NAME IN.tar[.gz|.zst] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--host-bridge] [--systemd (elevated privileges)] | ssh-config [--enable|--disable|--status] | delete NAME",
         ),
         "diag" => Some(
             "usage: kiri diag logs [-f] [--ui|--engine|--cli] [--errors] [--op ID] [-n N]\n       kiri diag report [--out PATH] [--send]",
@@ -2226,11 +2226,8 @@ pub(crate) fn translate_machine_args(args: &[String], cwd: &str, engine_distro: 
                 | "--cloud-init"
                 | "--auto"
                 | "--autoports"
-                | "--systemd"
-                | "--docker"
-                | "--ssh-agent"
                 | "--rename"
-        )
+        ) || (verb == "update" && matches!(flag, "--systemd" | "--docker" | "--ssh-agent" | "--host-bridge"))
     };
     let mut i = 2;
     let mut pos = 0usize;
@@ -2388,6 +2385,7 @@ pub(crate) fn distro() -> Option<String> {
 
 const MACHINE_LABEL: &str = "dev.kiri.machine";
 const MACHINE_SSH_AGENT_LABEL: &str = "dev.kiri.machine.ssh_agent";
+const MACHINE_HOST_BRIDGE_LABEL: &str = "dev.kiri.machine.host_bridge";
 const MACHINE_SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
 
 fn validate_machine_name(name: &str) -> io::Result<()> {
@@ -2398,8 +2396,8 @@ fn validate_machine_name(name: &str) -> io::Result<()> {
 }
 
 /// Checks that `machine-{name}` exists, carries Kiri's machine label, and is
-/// running, returning `(container_id, ssh_agent_enabled)`.
-fn ensure_machine_running_with<Req>(name: &str, mut req: Req) -> io::Result<(String, bool)>
+/// running, returning `(container_id, ssh_agent_enabled, host_bridge_enabled)`.
+fn ensure_machine_running_with<Req>(name: &str, mut req: Req) -> io::Result<(String, bool, bool)>
 where
     Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<crate::client::Response>,
 {
@@ -2423,7 +2421,8 @@ where
         .filter(|s| !s.is_empty())
         .ok_or_else(|| io::Error::other(format!("machine {name} inspect response missing container id")))?;
     let ssh_agent = info["Config"]["Labels"][MACHINE_SSH_AGENT_LABEL].as_str() == Some("1");
-    Ok((id.to_owned(), ssh_agent))
+    let host_bridge = info["Config"]["Labels"][MACHINE_HOST_BRIDGE_LABEL].as_str() == Some("1");
+    Ok((id.to_owned(), ssh_agent, host_bridge))
 }
 
 /// `kiri machine shell NAME [-- CMD...]` on Windows: Kiri's docker.exe runs
@@ -2433,7 +2432,7 @@ where
 /// WSL, so the shell is root's, in /root.
 fn machine_shell(name: &str, rest: &[String]) -> io::Result<()> {
     use std::io::IsTerminal;
-    let (id, ssh_agent) = ensure_machine_running_with(name, crate::client::request)?;
+    let (id, ssh_agent, host_bridge) = ensure_machine_running_with(name, crate::client::request)?;
     let tty = if std::io::stdin().is_terminal() { "-it" } else { "-i" };
     let mut args: Vec<String> = [
         "exec", tty, "-u", "root", "-w", "/root", "-e", "HOME=/root", "-e", "USER=root", "-e", "LOGNAME=root",
@@ -2443,6 +2442,10 @@ fn machine_shell(name: &str, rest: &[String]) -> io::Result<()> {
     if ssh_agent {
         args.push("-e".to_owned());
         args.push(format!("SSH_AUTH_SOCK={MACHINE_SSH_AGENT_SOCK}"));
+    }
+    if host_bridge {
+        args.push("-e".to_owned());
+        args.push("BROWSER=/usr/local/bin/kiri-open".to_owned());
     }
     args.push(id);
     match rest {
@@ -2903,7 +2906,7 @@ fn find_windows_editor_cli(editor: &str) -> Option<PathBuf> {
 
 fn machine_code_windows(args: &[String]) -> io::Result<()> {
     let (name, path, editor) = parse_windows_code_args(args)?;
-    let (cid, _) = ensure_machine_running_with(&name, crate::client::request)?;
+    let (cid, _, _) = ensure_machine_running_with(&name, crate::client::request)?;
     let (guest_user, guest_home) = probe_windows_machine_user_and_home(&cid);
     let target_path = path.as_deref().unwrap_or(&guest_home);
     // Verify editor availability and build launch args BEFORE touching %USERPROFILE%\.ssh\config.
@@ -3603,11 +3606,11 @@ mod tests {
         );
         assert_eq!(
             super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"Id":"cid123","State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev"}}}"#))).unwrap(),
-            ("cid123".to_owned(), false)
+            ("cid123".to_owned(), false, false)
         );
         assert_eq!(
-            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"Id":"cid123","State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev","dev.kiri.machine.ssh_agent":"1"}}}"#))).unwrap(),
-            ("cid123".to_owned(), true)
+            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"Id":"cid123","State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev","dev.kiri.machine.ssh_agent":"1","dev.kiri.machine.host_bridge":"1"}}}"#))).unwrap(),
+            ("cid123".to_owned(), true, true)
         );
 
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
@@ -3639,6 +3642,16 @@ mod tests {
             ])
         );
         assert!(super::validate_translated_machine_mounts(&translated).is_ok());
+
+        let imp_translated = super::translate_machine_args(
+            &s(&["machine", "import", "work", "--host-bridge", r"C:\Images\dev.tar"]),
+            r"C:\Users\ada",
+            Some("kiri"),
+        );
+        assert_eq!(
+            imp_translated,
+            s(&["machine", "import", "work", "--host-bridge", "/mnt/c/Images/dev.tar"])
+        );
 
         // Windows drive roots (including C:\ and \\?\C:\) must be rejected after translation.
         for bad_mount in [r"C:\:/workspace", r"\\?\C:\:/workspace", r"C:\Users:/workspace"] {

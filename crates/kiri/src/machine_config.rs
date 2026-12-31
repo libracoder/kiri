@@ -92,8 +92,192 @@ pub(crate) struct MachineConfigFile {
     pub systemd: Option<bool>,
     pub docker: Option<bool>,
     pub ssh_agent: Option<bool>,
+    pub host_bridge: Option<bool>,
     pub provision: ProvisionSpec,
 }
+
+/// Shared POSIX shell snippet embedded into machine init scripts to install or
+/// cleanly remove opt-in host-integration helpers (`kiri-open`, `pbcopy`,
+/// `pbpaste`, `xdg-open`, and `/etc/profile.d/kiri-host-bridge.sh`). Expects
+/// `wanthostbridge` to be `"1"` when `--host-bridge` is enabled.
+pub(crate) const HOST_BRIDGE_INIT_SNIPPET: &str = r#"if [ "$wanthostbridge" = "1" ]; then
+  mkdir -p /etc/profile.d /usr/local/bin
+  if [ ! -L /etc/profile.d/kiri-host-bridge.sh ] && { [ ! -e /etc/profile.d/kiri-host-bridge.sh ] || grep -q '^# kiri-host-bridge$' /etc/profile.d/kiri-host-bridge.sh 2>/dev/null; }; then
+    printf '# kiri-host-bridge\nif [ -S /run/host-services/host-bridge.sock ]; then export BROWSER=/usr/local/bin/kiri-open; fi\n' > /etc/profile.d/kiri-host-bridge.sh
+    chmod 644 /etc/profile.d/kiri-host-bridge.sh
+  fi
+  if [ ! -L /usr/local/bin/kiri-open ] && { [ ! -e /usr/local/bin/kiri-open ] || grep -q '^# kiri-host-bridge$' /usr/local/bin/kiri-open 2>/dev/null; }; then
+    cat <<'KIRI_HB_OPEN' > /usr/local/bin/kiri-open
+#!/bin/sh
+# kiri-host-bridge
+set -e
+if [ "$#" -ne 1 ] || [ -z "$1" ]; then
+  echo "usage: kiri-open <http(s)://url>" >&2
+  exit 2
+fi
+sock="/run/host-services/host-bridge.sock"
+if [ ! -S "$sock" ]; then
+  echo "kiri-open: host bridge is not enabled for this machine" >&2
+  exit 1
+fi
+if command -v curl >/dev/null 2>&1; then
+  umask 077
+  tmp=$(mktemp /tmp/kiri-open.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT INT TERM
+  code=$(printf '%s' "$1" | curl -q -sS --noproxy '*' --unix-socket "$sock" -H 'Expect:' -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- -o "$tmp" -w '%{http_code}' http://localhost/open)
+  if [ "$code" != "200" ]; then
+    msg=$(cat "$tmp" 2>/dev/null || true)
+    echo "kiri-open: ${msg:-HTTP $code}" >&2
+    exit 1
+  fi
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import socket, sys
+sock_path, url = sys.argv[1], sys.argv[2].encode("utf-8")
+req = b"POST /open HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + str(len(url)).encode() + b"\r\nConnection: close\r\n\r\n" + url
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(10)
+s.connect(sock_path)
+s.sendall(req)
+resp = b""
+while True:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    resp += chunk
+s.close()
+head, _, body = resp.partition(b"\r\n\r\n")
+status = head.split(b"\r\n", 1)[0].split(b" ")
+if len(status) < 2 or status[1] != b"200":
+    sys.stderr.write("kiri-open: " + (body.decode("utf-8", "replace").strip() or "HTTP error") + "\n")
+    sys.exit(1)
+' "$sock" "$1"
+else
+  echo "kiri-open: install curl or python3 inside this machine to use the host bridge" >&2
+  exit 1
+fi
+KIRI_HB_OPEN
+    chmod 755 /usr/local/bin/kiri-open
+  fi
+  if [ ! -L /usr/local/bin/pbcopy ] && { [ ! -e /usr/local/bin/pbcopy ] || grep -q '^# kiri-host-bridge$' /usr/local/bin/pbcopy 2>/dev/null; }; then
+    cat <<'KIRI_HB_COPY' > /usr/local/bin/pbcopy
+#!/bin/sh
+# kiri-host-bridge
+set -e
+sock="/run/host-services/host-bridge.sock"
+if [ ! -S "$sock" ]; then
+  echo "pbcopy: host bridge is not enabled for this machine" >&2
+  exit 1
+fi
+if command -v curl >/dev/null 2>&1; then
+  umask 077
+  tmp=$(mktemp /tmp/kiri-pbcopy.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT INT TERM
+  code=$(curl -q -sS --noproxy '*' --unix-socket "$sock" -H 'Expect:' -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- -o "$tmp" -w '%{http_code}' http://localhost/clipboard)
+  if [ "$code" != "200" ]; then
+    msg=$(cat "$tmp" 2>/dev/null || true)
+    echo "pbcopy: ${msg:-HTTP $code}" >&2
+    exit 1
+  fi
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import socket, sys
+sock_path = sys.argv[1]
+data = sys.stdin.buffer.read(1048577)
+req = b"POST /clipboard HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + str(len(data)).encode() + b"\r\nConnection: close\r\n\r\n" + data
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(10)
+s.connect(sock_path)
+s.sendall(req)
+resp = b""
+while True:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    resp += chunk
+s.close()
+head, _, body = resp.partition(b"\r\n\r\n")
+status = head.split(b"\r\n", 1)[0].split(b" ")
+if len(status) < 2 or status[1] != b"200":
+    sys.stderr.write("pbcopy: " + (body.decode("utf-8", "replace").strip() or "HTTP error") + "\n")
+    sys.exit(1)
+' "$sock"
+else
+  echo "pbcopy: install curl or python3 inside this machine to use the host bridge" >&2
+  exit 1
+fi
+KIRI_HB_COPY
+    chmod 755 /usr/local/bin/pbcopy
+  fi
+  if [ ! -L /usr/local/bin/pbpaste ] && { [ ! -e /usr/local/bin/pbpaste ] || grep -q '^# kiri-host-bridge$' /usr/local/bin/pbpaste 2>/dev/null; }; then
+    cat <<'KIRI_HB_PASTE' > /usr/local/bin/pbpaste
+#!/bin/sh
+# kiri-host-bridge
+set -e
+sock="/run/host-services/host-bridge.sock"
+if [ ! -S "$sock" ]; then
+  echo "pbpaste: host bridge is not enabled for this machine" >&2
+  exit 1
+fi
+if command -v curl >/dev/null 2>&1; then
+  umask 077
+  tmp=$(mktemp /tmp/kiri-pbpaste.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT INT TERM
+  code=$(curl -q -sS --noproxy '*' --unix-socket "$sock" -H 'Expect:' -o "$tmp" -w '%{http_code}' http://localhost/clipboard)
+  if [ "$code" != "200" ]; then
+    msg=$(cat "$tmp" 2>/dev/null || true)
+    echo "pbpaste: ${msg:-HTTP $code}" >&2
+    exit 1
+  fi
+  cat "$tmp"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import socket, sys
+sock_path = sys.argv[1]
+req = b"GET /clipboard HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(10)
+s.connect(sock_path)
+s.sendall(req)
+resp = b""
+while True:
+    chunk = s.recv(8192)
+    if not chunk:
+        break
+    resp += chunk
+s.close()
+head, _, body = resp.partition(b"\r\n\r\n")
+status = head.split(b"\r\n", 1)[0].split(b" ")
+if len(status) < 2 or status[1] != b"200":
+    sys.stderr.write("pbpaste: " + (body.decode("utf-8", "replace").strip() or "HTTP error") + "\n")
+    sys.exit(1)
+sys.stdout.buffer.write(body)
+' "$sock"
+else
+  echo "pbpaste: install curl or python3 inside this machine to use the host bridge" >&2
+  exit 1
+fi
+KIRI_HB_PASTE
+    chmod 755 /usr/local/bin/pbpaste
+  fi
+  if [ ! -L /usr/local/bin/xdg-open ] && { { [ ! -e /usr/local/bin/xdg-open ] && ! command -v xdg-open >/dev/null 2>&1; } || grep -q '^# kiri-host-bridge$' /usr/local/bin/xdg-open 2>/dev/null; }; then
+    cat <<'KIRI_HB_XDG' > /usr/local/bin/xdg-open
+#!/bin/sh
+# kiri-host-bridge
+exec /usr/local/bin/kiri-open "$@"
+KIRI_HB_XDG
+    chmod 755 /usr/local/bin/xdg-open
+  fi
+else
+  if [ ! -L /etc/profile.d/kiri-host-bridge.sh ] && [ -f /etc/profile.d/kiri-host-bridge.sh ] && grep -q '^# kiri-host-bridge$' /etc/profile.d/kiri-host-bridge.sh 2>/dev/null; then
+    rm -f /etc/profile.d/kiri-host-bridge.sh
+  fi
+  for hb in /usr/local/bin/kiri-open /usr/local/bin/pbcopy /usr/local/bin/pbpaste /usr/local/bin/xdg-open; do
+    if [ ! -L "$hb" ] && [ -f "$hb" ] && grep -q '^# kiri-host-bridge$' "$hb" 2>/dev/null; then
+      rm -f "$hb"
+    fi
+  done
+fi"#;
 
 fn is_wsl_env() -> bool {
     std::env::var_os("WSL_DISTRO_NAME").is_some() || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
@@ -322,6 +506,7 @@ pub(crate) fn parse_machine_config(text: &str, wsl_env: bool) -> io::Result<Mach
         "systemd",
         "docker",
         "ssh_agent",
+        "host_bridge",
         "ssh_authorized_keys",
         "packages",
         "write_files",
@@ -463,6 +648,7 @@ pub(crate) fn parse_machine_config(text: &str, wsl_env: bool) -> io::Result<Mach
     cfg.systemd = opt_bool(map, "systemd")?;
     cfg.docker = opt_bool(map, "docker")?;
     cfg.ssh_agent = opt_bool(map, "ssh_agent")?;
+    cfg.host_bridge = opt_bool(map, "host_bridge")?;
 
     if let Some(v) = map.get("packages")
         && !v.is_null()
@@ -588,6 +774,7 @@ pub(crate) fn config_to_ui_json(cfg: &MachineConfigFile) -> Value {
         "systemd": cfg.systemd,
         "docker": cfg.docker,
         "ssh_agent": cfg.ssh_agent,
+        "host_bridge": cfg.host_bridge,
         "provision": {
             "packages": cfg.provision.packages,
             "write_files": write_files,
@@ -1545,5 +1732,201 @@ runcmd:
         .unwrap();
         // 220 KiB -> 3 raw chunks (96 + 96 + 28) -> init + 2 appends + finish = 4 exec calls.
         assert_eq!(large_calls.len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_bridge_guest_helpers_execute_cleanly_with_curl_and_python3() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, Mutex};
+
+        let root = std::path::PathBuf::from(format!("/tmp/kiri-hb-h-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let etc_prof = root.join("etc/profile.d");
+        let bin_dir = root.join("usr/local/bin");
+        let run_dir = root.join("run/host-services");
+        std::fs::create_dir_all(&etc_prof).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let sock = run_dir.join("host-bridge.sock");
+
+        // Pre-plant an unmarked profile script: installing and uninstalling must preserve it.
+        let profile = etc_prof.join("kiri-host-bridge.sh");
+        std::fs::write(&profile, "# custom user profile\nexport FOO=1\n").unwrap();
+
+        let localized = HOST_BRIDGE_INIT_SNIPPET
+            .replace("/etc/profile.d", etc_prof.to_str().unwrap())
+            .replace("/usr/local/bin", bin_dir.to_str().unwrap())
+            .replace("/run/host-services/host-bridge.sock", sock.to_str().unwrap());
+
+        let run_snippet = |want: &str| {
+            let st = Command::new("/bin/sh")
+                .args(["-c", &format!("set -e; wanthostbridge={want}\n{localized}")])
+                .status()
+                .unwrap();
+            assert!(st.success(), "snippet failed for wanthostbridge={want}");
+        };
+
+        run_snippet("1");
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), "# custom user profile\nexport FOO=1\n");
+        run_snippet("0");
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), "# custom user profile\nexport FOO=1\n");
+
+        // Removing custom file lets Kiri install and cleanly uninstall its marked profile script.
+        std::fs::remove_file(&profile).unwrap();
+        run_snippet("1");
+        assert!(std::fs::read_to_string(&profile).unwrap().contains("# kiri-host-bridge"));
+
+        // Start a mock Unix-socket HTTP server supporting /open, /clipboard, and a 302 -> 200 redirect target.
+        let listener = UnixListener::bind(&sock).unwrap();
+        let state = Arc::new(Mutex::new((String::new(), Vec::<String>::new(), false, 0usize)));
+        let st_bg = state.clone();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut req = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut cl = 0usize;
+                loop {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos);
+                        let head = String::from_utf8_lossy(&req[..pos]);
+                        for l in head.lines() {
+                            if let Some((k, v)) = l.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                cl = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(pos) = header_end
+                        && req.len() >= pos + 4 + cl
+                    {
+                        break;
+                    }
+                }
+                let Some(pos) = header_end else { continue };
+                let head = String::from_utf8_lossy(&req[..pos]).into_owned();
+                let body = req[pos + 4..pos + 4 + cl].to_vec();
+                let first = head.lines().next().unwrap_or("");
+                let mut guard = st_bg.lock().unwrap();
+                if first.starts_with("POST /quit ") {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    break;
+                }
+                if first.contains(" /open-ok ") {
+                    guard.3 += 1;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n");
+                    continue;
+                }
+                if guard.2 {
+                    let _ = s.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://localhost/open-ok\r\nContent-Length: 8\r\n\r\nredirect");
+                    continue;
+                }
+                if first.starts_with("POST /clipboard ") {
+                    guard.0 = String::from_utf8_lossy(&body).into_owned();
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n");
+                } else if first.starts_with("GET /clipboard ") {
+                    let resp_body = guard.0.as_bytes();
+                    let h = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", resp_body.len());
+                    let _ = s.write_all(h.as_bytes());
+                    let _ = s.write_all(resp_body);
+                } else if first.starts_with("POST /open ") {
+                    guard.1.push(String::from_utf8_lossy(&body).into_owned());
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n");
+                }
+            }
+        });
+
+        // Build a python3-only PATH (no curl) to verify the python3 fallback reads caller stdin!
+        let py_bin = root.join("py-only-bin");
+        std::fs::create_dir_all(&py_bin).unwrap();
+        let py_path = Command::new("/bin/sh")
+            .args(["-c", "command -v python3"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+        let mut test_paths: Vec<(&str, String)> = vec![("default", std::env::var("PATH").unwrap_or_default())];
+        if let Some(py) = py_path {
+            std::os::unix::fs::symlink(&py, py_bin.join("python3")).unwrap();
+            test_paths.push(("python3-only", py_bin.to_string_lossy().into_owned()));
+        }
+
+        // Plant a .curlrc with `location` to prove `-q` prevents curl from following 302 redirects.
+        let fake_home = root.join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::write(fake_home.join(".curlrc"), "location\n").unwrap();
+
+        for (label, path_env) in &test_paths {
+            let sample = format!("caf\u{00e9} \u{2713} {label}\n");
+            let mut copy_child = Command::new(bin_dir.join("pbcopy"))
+                .env("PATH", path_env)
+                .env("HOME", &fake_home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            copy_child.stdin.take().unwrap().write_all(sample.as_bytes()).unwrap();
+            let copy_out = copy_child.wait_with_output().unwrap();
+            assert!(copy_out.status.success(), "{label} pbcopy failed: {}", String::from_utf8_lossy(&copy_out.stderr));
+
+            let paste_out = Command::new(bin_dir.join("pbpaste"))
+                .env("PATH", path_env)
+                .env("HOME", &fake_home)
+                .output()
+                .unwrap();
+            assert!(paste_out.status.success(), "{label} pbpaste failed: {}", String::from_utf8_lossy(&paste_out.stderr));
+            assert_eq!(String::from_utf8(paste_out.stdout).unwrap(), sample, "{label} clipboard round-trip mismatch");
+
+            let open_out = Command::new(bin_dir.join("kiri-open"))
+                .env("PATH", path_env)
+                .env("HOME", &fake_home)
+                .arg("https://example.com/auth?code=1")
+                .output()
+                .unwrap();
+            assert!(open_out.status.success(), "{label} kiri-open failed: {}", String::from_utf8_lossy(&open_out.stderr));
+
+            // HTTP 302 -> 200 destination must be rejected with zero follow-up requests
+            // by both curl (even with ~/.curlrc location) and python3.
+            state.lock().unwrap().2 = true;
+            let redir_out = Command::new(bin_dir.join("kiri-open"))
+                .env("PATH", path_env)
+                .env("HOME", &fake_home)
+                .arg("https://example.com/redir")
+                .output()
+                .unwrap();
+            let followed = {
+                let mut g = state.lock().unwrap();
+                g.2 = false;
+                g.3
+            };
+            assert!(!redir_out.status.success(), "{label} kiri-open must reject HTTP 302");
+            assert_eq!(followed, 0, "{label} kiri-open must NOT follow 302 redirect to /open-ok");
+        }
+
+        // Shutdown mock server.
+        if let Ok(mut c) = std::os::unix::net::UnixStream::connect(&sock) {
+            let _ = c.write_all(b"POST /quit HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        }
+        srv.join().unwrap();
+
+        run_snippet("0");
+        assert!(!profile.exists(), "marked profile script must be removed when disabled");
+        assert!(!bin_dir.join("kiri-open").exists());
+        assert!(!bin_dir.join("pbcopy").exists());
+        assert!(!bin_dir.join("pbpaste").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

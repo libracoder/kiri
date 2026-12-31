@@ -30,11 +30,13 @@ pub(crate) const LABEL_STORAGE: &str = "dev.kiri.machine.storage";
 pub(crate) const LABEL_MOUNTS: &str = "dev.kiri.machine.mounts";
 pub(crate) const LABEL_DOCKER: &str = "dev.kiri.machine.docker";
 pub(crate) const LABEL_SSH_AGENT: &str = "dev.kiri.machine.ssh_agent";
+pub(crate) const LABEL_HOST_BRIDGE: &str = "dev.kiri.machine.host_bridge";
 pub(crate) const LABEL_SNAP: &str = "dev.kiri.machine.snapshot";
 pub(crate) const LABEL_SNAP_MACHINE: &str = "dev.kiri.machine.snapshot.machine";
 
 const DOCKER_SOCK: &str = "/var/run/docker.sock";
 const SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
+const HOST_BRIDGE_SOCK: &str = "/run/host-services/host-bridge.sock";
 const SNAP_REPO_PREFIX: &str = "kiri-machine-snap/";
 const BASE_REPO_PREFIX: &str = "kiri-machine-base/";
 
@@ -111,7 +113,7 @@ fn ok(r: io::Result<client::Response>) -> io::Result<client::Response> {
     if r.ok() { Ok(r) } else { Err(io::Error::other(r.error())) }
 }
 
-pub(crate) const USAGE: &str = "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--config|--cloud-init FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start NAME | stop NAME | restart NAME | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--mount HOST:GUEST[:ro|rw]]... [--unmount GUEST]... [--systemd on|off] [--docker on|off] [--ssh-agent on|off] [--rename NEW] | clone SRC DST [--home host|local|DIR] [--cpus N] [--memory SIZE] [--storage SIZE] | snapshot <create NAME SNAP [--force]|list NAME [--json]|restore NAME SNAP|rm NAME SNAP> | export NAME OUT.tar[.gz] | import NAME IN.tar[.gz|.zst] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--systemd (elevated privileges)] | ssh-config [--enable|--disable|--status] | delete NAME";
+pub(crate) const USAGE: &str = "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--config|--cloud-init FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--host-bridge] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start NAME | stop NAME | restart NAME | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--mount HOST:GUEST[:ro|rw]]... [--unmount GUEST]... [--systemd on|off] [--docker on|off] [--ssh-agent on|off] [--host-bridge on|off] [--rename NEW] | clone SRC DST [--home host|local|DIR] [--cpus N] [--memory SIZE] [--storage SIZE] | snapshot <create NAME SNAP [--force]|list NAME [--json]|restore NAME SNAP|rm NAME SNAP> | export NAME OUT.tar[.gz] | import NAME IN.tar[.gz|.zst] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--host-bridge] [--systemd (elevated privileges)] | ssh-config [--enable|--disable|--status] | delete NAME";
 
 /// Where a machine's user home directory lives.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -188,6 +190,7 @@ pub(crate) struct CreateOptions {
     pub systemd: bool,
     pub docker: bool,
     pub ssh_agent: bool,
+    pub host_bridge: bool,
     pub home: HomeMode,
     pub folder: Option<String>,
     pub mounts: Vec<ExtraMount>,
@@ -248,6 +251,7 @@ pub(crate) struct UpdateOptions {
     pub systemd: Option<bool>,
     pub docker: Option<bool>,
     pub ssh_agent: Option<bool>,
+    pub host_bridge: Option<bool>,
 }
 
 impl UpdateOptions {
@@ -257,6 +261,7 @@ impl UpdateOptions {
             || self.systemd.is_some()
             || self.docker.is_some()
             || self.ssh_agent.is_some()
+            || self.host_bridge.is_some()
     }
 }
 
@@ -593,6 +598,7 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
     let mut cli_systemd = false;
     let mut cli_docker = false;
     let mut cli_ssh_agent = false;
+    let mut cli_host_bridge = false;
     let mut i = 1;
     while i < args.len() {
         let a = args[i].as_str();
@@ -615,6 +621,8 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
             cli_docker = true;
         } else if a == "--ssh-agent" {
             cli_ssh_agent = true;
+        } else if a == "--host-bridge" {
+            cli_host_bridge = true;
         } else if a == "--config" || a == "--cloud-init" {
             config_path = Some(next_val(a, &mut i)?);
         } else if let Some(v) = a.strip_prefix("--config=").or_else(|| a.strip_prefix("--cloud-init=")) {
@@ -705,6 +713,7 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
         opts.systemd = cfg.systemd.unwrap_or(false);
         opts.docker = cfg.docker.unwrap_or(false);
         opts.ssh_agent = cfg.ssh_agent.unwrap_or(false);
+        opts.host_bridge = cfg.host_bridge.unwrap_or(false);
         if !cfg.provision.is_empty() {
             opts.provision = Some(cfg.provision);
         }
@@ -756,6 +765,9 @@ fn parse_create_args(args: &[String]) -> io::Result<(String, String, CreateOptio
     }
     if cli_ssh_agent {
         opts.ssh_agent = true;
+    }
+    if cli_host_bridge {
+        opts.host_bridge = true;
     }
     let eff_distro = if distro.is_some() {
         distro
@@ -852,6 +864,11 @@ fn parse_update_args(args: &[String]) -> io::Result<(String, UpdateOptions)> {
             opts.ssh_agent = Some(parse_bool_flag(&v)?);
         } else if let Some(v) = a.strip_prefix("--ssh-agent=") {
             opts.ssh_agent = Some(parse_bool_flag(v)?);
+        } else if a == "--host-bridge" {
+            let v = next_val("--host-bridge", &mut i)?;
+            opts.host_bridge = Some(parse_bool_flag(&v)?);
+        } else if let Some(v) = a.strip_prefix("--host-bridge=") {
+            opts.host_bridge = Some(parse_bool_flag(v)?);
         } else if a.starts_with('-') {
             return Err(io::Error::other(format!("unknown flag {a}\n{USAGE}")));
         } else if name.is_none() {
@@ -1134,6 +1151,8 @@ fn parse_import_args(args: &[String]) -> io::Result<(String, std::path::PathBuf,
             opts.docker = true;
         } else if a == "--ssh-agent" {
             opts.ssh_agent = true;
+        } else if a == "--host-bridge" {
+            opts.host_bridge = true;
         } else if a == "--home" {
             opts.home = parse_home_mode(&next_val("--home", &mut i)?)?;
         } else if let Some(v) = a.strip_prefix("--home=") {
@@ -1368,8 +1387,8 @@ where
 
 /// Checks that `machine-{name}` exists, is a Kiri machine, and is running,
 /// returning its immutable container ID, configured home mode, and whether
-/// opt-in SSH agent forwarding is enabled.
-fn ensure_machine_running_with<Req>(name: &str, mut req: Req) -> io::Result<(String, HomeMode, bool)>
+/// opt-in SSH agent forwarding and host bridge integration are enabled.
+fn ensure_machine_running_with<Req>(name: &str, mut req: Req) -> io::Result<(String, HomeMode, bool, bool)>
 where
     Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
 {
@@ -1384,7 +1403,8 @@ where
         _ => HomeMode::Host,
     };
     let ssh_agent = info["Config"]["Labels"][LABEL_SSH_AGENT].as_str() == Some("1");
-    Ok((id, home_mode, ssh_agent))
+    let host_bridge = info["Config"]["Labels"][LABEL_HOST_BRIDGE].as_str() == Some("1");
+    Ok((id, home_mode, ssh_agent, host_bridge))
 }
 
 /// Quotes `s` as one POSIX shell word. Safe identifier/path words stay
@@ -1669,11 +1689,13 @@ pub(crate) fn create_body_for(name: &str, image: &str, user: &str, uid: u32, gid
     let want_systemd = if opts.systemd { "1" } else { "0" };
     let want_docker = if opts.docker { "1" } else { "0" };
     let want_ssh_agent = if opts.ssh_agent { "1" } else { "0" };
-    // Dynamic values are passed as positional parameters ($1..$10), never interpolated
+    let want_host_bridge = if opts.host_bridge { "1" } else { "0" };
+    // Dynamic values are passed as positional parameters ($1..$11), never interpolated
     // into shell source. sudo and systemd are installed synchronously before the
     // readiness marker is written so recipes never race the package manager lock.
-    let init = r#"set -e
-u="$1"; uid="$2"; gid="$3"; thome="$4"; homes="$5"; mklocal="$6"; wantsys="$7"; forcehome="$8"; wantdocker="$9"; wantsshagent="${10}"
+    let init_head = r#"set -e
+u="$1"; uid="$2"; gid="$3"; thome="$4"; homes="$5"; mklocal="$6"; wantsys="$7"; forcehome="$8"; wantdocker="$9"; wantsshagent="${10}"; wanthostbridge="${11}""#;
+    let init_mid = r#"
 if ! id -u "$u" >/dev/null 2>&1; then
   old=$(getent passwd "$uid" | cut -d: -f1 || true)
   oldhome=$(getent passwd "$uid" | cut -d: -f6 || true)
@@ -1783,6 +1805,8 @@ if [ "$wantsshagent" = "1" ]; then
 else
   rm -f /etc/profile.d/kiri-ssh-agent.sh
 fi
+"#;
+    let init_tail = r#"
 if ! command -v sudo >/dev/null 2>&1; then
   (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo || apk add -q sudo || dnf -y -q install sudo || pacman -Sy --noconfirm sudo || zypper -n -q in sudo) >/dev/null 2>&1 || true
 fi
@@ -1793,16 +1817,17 @@ if [ "$wantsys" = "1" ]; then
   fi
   for i in /lib/systemd/systemd /usr/lib/systemd/systemd; do
     if [ -x "$i" ]; then
-      printf '%s\n' "${11:-ready}" > /run/kiri-ready
+      printf '%s\n' "${12:-ready}" > /run/kiri-ready
       exec "$i"
     fi
   done
   echo 'no systemd for this distro' >&2
   exit 1
 fi
-printf '%s\n' "${11:-ready}" > /run/kiri-ready
+printf '%s\n' "${12:-ready}" > /run/kiri-ready
 trap 'exit 0' TERM INT
 while :; do sleep 3600 & wait $!; done"#;
+    let init = format!("{init_head}{init_mid}{}{init_tail}", crate::machine_config::HOST_BRIDGE_INIT_SNIPPET);
     // For Host and Local home modes, bind only the current user's host home
     // directory (never all of `/Users` or `/home` for non-root users, so other
     // local users' homes on multi-user hosts are never exposed). In `--home local`,
@@ -1827,6 +1852,9 @@ while :; do sleep 3600 & wait $!; done"#;
     }
     if opts.ssh_agent {
         binds.push(format!("{SSH_AGENT_SOCK}:{SSH_AGENT_SOCK}"));
+    }
+    if opts.host_bridge {
+        binds.push(format!("{HOST_BRIDGE_SOCK}:{HOST_BRIDGE_SOCK}"));
     }
     if let HomeMode::Folder(ref dir) = opts.home {
         mounts.push(json!({"Type": "bind", "Source": dir, "Target": target_home}));
@@ -1875,6 +1903,9 @@ while :; do sleep 3600 & wait $!; done"#;
     if opts.ssh_agent {
         labels.insert(LABEL_SSH_AGENT.to_owned(), "1".into());
     }
+    if opts.host_bridge {
+        labels.insert(LABEL_HOST_BRIDGE.to_owned(), "1".into());
+    }
     if opts.systemd {
         labels.insert(LABEL_SYSTEMD.to_owned(), "1".into());
     }
@@ -1918,7 +1949,7 @@ while :; do sleep 3600 & wait $!; done"#;
         "Image": image,
         "Entrypoint": [],
         "User": "0:0",
-        "Cmd": ["/bin/sh", "-c", init, "--", user, uid.to_string(), gid.to_string(), target_home, HOMES, make_local, want_systemd, force_home, want_docker, want_ssh_agent],
+        "Cmd": ["/bin/sh", "-c", init, "--", user, uid.to_string(), gid.to_string(), target_home, HOMES, make_local, want_systemd, force_home, want_docker, want_ssh_agent, want_host_bridge],
         "Hostname": name,
         "Labels": labels,
         "HostConfig": host_config,
@@ -2000,6 +2031,7 @@ pub(crate) fn opts_from_inspect(info: &serde_json::Value) -> CreateOptions {
         systemd: labels[LABEL_SYSTEMD].as_str() == Some("1"),
         docker: labels[LABEL_DOCKER].as_str() == Some("1"),
         ssh_agent: labels[LABEL_SSH_AGENT].as_str() == Some("1"),
+        host_bridge: labels[LABEL_HOST_BRIDGE].as_str() == Some("1"),
         home,
         folder,
         mounts,
@@ -2513,11 +2545,15 @@ where
         if let Some(v) = opts.ssh_agent {
             next_opts.ssh_agent = v;
         }
+        if let Some(v) = opts.host_bridge {
+            next_opts.host_bridge = v;
+        }
 
         let structural_changed = next_opts.mounts != cur_opts.mounts
             || next_opts.systemd != cur_opts.systemd
             || next_opts.docker != cur_opts.docker
-            || next_opts.ssh_agent != cur_opts.ssh_agent;
+            || next_opts.ssh_agent != cur_opts.ssh_agent
+            || next_opts.host_bridge != cur_opts.host_bridge;
 
         if structural_changed {
             if let Some(c) = opts.cpus {
@@ -3779,7 +3815,7 @@ fn find_editor_cli(editor: EditorKind) -> Option<std::path::PathBuf> {
 }
 
 fn code_open(name: &str, requested_path: Option<&str>, editor: EditorKind) -> io::Result<()> {
-    let (id, home_mode, _) = ensure_machine_running_with(name, client::request)?;
+    let (id, home_mode, _, _) = ensure_machine_running_with(name, client::request)?;
     let (host_user, uid, _) = user();
     let probe_script = shell_probe_script(&host_user, uid, None);
     let probe = client::exec(&id, &["sh", "-c", &probe_script])
@@ -4002,7 +4038,7 @@ fn shell_user_from_probe(probe_output: &str, host_user: &str, cwd: Option<&std::
     shell_user_from_probe_for(probe_output, host_user, cwd, &HomeMode::Host)
 }
 
-fn shell_exec_args(tty: bool, user: &str, home: &str, cwd: &str, ssh_agent: bool, target: &str, cmd: &[&str]) -> Vec<String> {
+fn shell_exec_args(tty: bool, user: &str, home: &str, cwd: &str, ssh_agent: bool, host_bridge: bool, target: &str, cmd: &[&str]) -> Vec<String> {
     let mut args = vec![
         "exec".to_owned(),
         if tty { "-it" } else { "-i" }.to_owned(),
@@ -4021,6 +4057,10 @@ fn shell_exec_args(tty: bool, user: &str, home: &str, cwd: &str, ssh_agent: bool
         args.push("-e".to_owned());
         args.push(format!("SSH_AUTH_SOCK={SSH_AGENT_SOCK}"));
     }
+    if host_bridge {
+        args.push("-e".to_owned());
+        args.push("BROWSER=/usr/local/bin/kiri-open".to_owned());
+    }
     args.push(target.to_owned());
     if cmd.is_empty() {
         // bash when the distro has it, else its sh.
@@ -4034,7 +4074,7 @@ fn shell_exec_args(tty: bool, user: &str, home: &str, cwd: &str, ssh_agent: bool
 /// A login shell as the machine's user (shell_user). The docker CLI handles
 /// the terminal.
 fn shell(name: &str, cmd: &[&str]) -> io::Result<()> {
-    let (id, home_mode, ssh_agent) = ensure_machine_running_with(name, client::request)?;
+    let (id, home_mode, ssh_agent, host_bridge) = ensure_machine_running_with(name, client::request)?;
     let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found (Kiri.app bundles one)"))?;
     let (host_user, uid, _) = user();
     let host_cwd = std::env::current_dir().ok();
@@ -4053,10 +4093,18 @@ fn shell(name: &str, cmd: &[&str]) -> io::Result<()> {
     // was removed or pointed elsewhere) were "No such container".
     c.env("DOCKER_HOST", format!("unix://{}", client::socket()?.display())).env_remove("DOCKER_CONTEXT");
     crate::dockerctx::ensure_cred_helper_path(&mut c, crate::flavor::STATE.get());
+    #[cfg(target_os = "linux")]
+    let _session_bridge = if host_bridge {
+        crate::daemon::hostbridge::LinuxSessionBridge::start()
+    } else {
+        None
+    };
     // SAFETY: isatty has no preconditions.
     let tty = unsafe { libc::isatty(0) } == 1;
-    c.args(shell_exec_args(tty, &user, &home, &cwd, ssh_agent, &id, cmd));
+    c.args(shell_exec_args(tty, &user, &home, &cwd, ssh_agent, host_bridge, &id, cmd));
     let status = c.status()?;
+    #[cfg(target_os = "linux")]
+    drop(_session_bridge);
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
@@ -4449,7 +4497,7 @@ mod tests {
         assert!(init.contains(r#"case "$oldhome" in /|"$homes"|"$homes"/*) oldhome= ;; esac"#), "{init}");
         assert!(init.contains(r#"if [ "$forcehome" = "1" ] || [ -z "$old" ] || [ -z "$oldhome" ] || [ ! -d "$oldhome" ]; then"#), "{init}");
         assert!(init.contains(r#"printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$final" > /etc/sudoers.d/kiri"#), "{init}");
-        assert!(init.contains(r#"printf '%s\n' "${11:-ready}" > /run/kiri-ready"#), "{init}");
+        assert!(init.contains(r#"printf '%s\n' "${12:-ready}" > /run/kiri-ready"#), "{init}");
     }
 
     #[test]
@@ -4700,17 +4748,19 @@ mod tests {
 
     #[test]
     fn shell_exec_args_passes_user_and_logname() {
-        let args = shell_exec_args(false, "alice", "/home/alice", "/home/alice/src", false, "cid123", &["id"]);
+        let args = shell_exec_args(false, "alice", "/home/alice", "/home/alice/src", false, false, "cid123", &["id"]);
         assert!(args.windows(2).any(|w| w == ["-u", "alice"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-e", "HOME=/home/alice"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-e", "USER=alice"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-e", "LOGNAME=alice"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-w", "/home/alice/src"]), "{args:?}");
         assert!(!args.iter().any(|a| a.starts_with("SSH_AUTH_SOCK=")), "ssh-agent must stay off by default: {args:?}");
+        assert!(!args.iter().any(|a| a.starts_with("BROWSER=")), "host-bridge BROWSER must stay off by default: {args:?}");
         assert!(args.contains(&"cid123".to_owned()), "{args:?}");
 
-        let with_agent = shell_exec_args(true, "alice", "/home/alice", "/home/alice/src", true, "cid123", &["ssh-add", "-l"]);
+        let with_agent = shell_exec_args(true, "alice", "/home/alice", "/home/alice/src", true, true, "cid123", &["ssh-add", "-l"]);
         assert!(with_agent.windows(2).any(|w| w == ["-e", "SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock"]), "{with_agent:?}");
+        assert!(with_agent.windows(2).any(|w| w == ["-e", "BROWSER=/usr/local/bin/kiri-open"]), "{with_agent:?}");
     }
 
     #[test]
@@ -4740,12 +4790,12 @@ mod tests {
         );
         assert_eq!(
             ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, labeled_running))).unwrap(),
-            ("cid123".to_owned(), HomeMode::Local, false)
+            ("cid123".to_owned(), HomeMode::Local, false, false)
         );
-        let labeled_with_agent = br#"{"Id":"cid123","State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev","dev.kiri.machine.home":"local","dev.kiri.machine.ssh_agent":"1"}}}"#;
+        let labeled_with_agent = br#"{"Id":"cid123","State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev","dev.kiri.machine.home":"local","dev.kiri.machine.ssh_agent":"1","dev.kiri.machine.host_bridge":"1"}}}"#;
         assert_eq!(
             ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, labeled_with_agent))).unwrap(),
-            ("cid123".to_owned(), HomeMode::Local, true)
+            ("cid123".to_owned(), HomeMode::Local, true, true)
         );
         assert_eq!(
             lifecycle_with("start", "ghost", |_, _, _| Ok(resp(404, br#"{"message":"No such container"}"#))).unwrap_err().to_string(),
@@ -5121,8 +5171,9 @@ mod tests {
         assert_eq!(hc_mounts[1]["Target"], "/data");
         assert_eq!(hc_mounts[1]["ReadOnly"], true);
         let cmd = body["Cmd"].as_array().unwrap();
-        assert_eq!(cmd[cmd.len() - 2], "1", "wantdocker positional arg");
-        assert_eq!(cmd[cmd.len() - 1], "1", "wantsshagent positional arg");
+        assert_eq!(cmd[cmd.len() - 3], "1", "wantdocker positional arg");
+        assert_eq!(cmd[cmd.len() - 2], "1", "wantsshagent positional arg");
+        assert_eq!(cmd[cmd.len() - 1], "0", "wanthostbridge positional arg");
 
         // 4. `kiri machine code` arg parsing, guest path validation, editor launch args, and Zed URI safety.
         let (cn, cp, ce) = parse_code_args(&s(&["code", "dev"])).unwrap();
@@ -5270,6 +5321,7 @@ mod tests {
             systemd: true,
             docker: true,
             ssh_agent: true,
+            host_bridge: true,
             home: HomeMode::Local,
             folder: None,
             mounts: vec![ExtraMount { source: "/tmp/src".into(), target: "/workspace".into(), read_only: true }],
@@ -5831,6 +5883,63 @@ mod tests {
         .unwrap_err();
         assert!(unmount_err.to_string().contains("not configured"), "{unmount_err}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn machine_host_bridge_is_opt_in_and_updatable_across_cli_and_config() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+
+        // 1. Default create does NOT mount host-bridge.sock or set the label.
+        let plain = create_body_for("plain", "ubuntu:24.04", "ada", 501, 20, &default_opts(false));
+        let plain_binds = plain["HostConfig"]["Binds"].as_array().unwrap();
+        assert!(!plain_binds.iter().any(|b| b.as_str().is_some_and(|x| x.contains("host-bridge.sock"))), "{plain_binds:?}");
+        assert!(plain["Labels"].get(LABEL_HOST_BRIDGE).is_none());
+        let plain_cmd = plain["Cmd"].as_array().unwrap();
+        assert_eq!(plain_cmd.last().and_then(|v| v.as_str()), Some("0"));
+
+        // 2. Opt-in `--host-bridge` wires bind, label, init snippet, and positional arg.
+        let (name, _, opts) = parse_create_args(&s(&["create", "work", "--host-bridge"])).unwrap();
+        assert_eq!(name, "work");
+        assert!(opts.host_bridge);
+        let body = create_body_for("work", "ubuntu:24.04", "ada", 501, 20, &opts);
+        let binds = body["HostConfig"]["Binds"].as_array().unwrap();
+        assert!(
+            binds.iter().any(|b| b.as_str() == Some("/run/host-services/host-bridge.sock:/run/host-services/host-bridge.sock")),
+            "{binds:?}"
+        );
+        assert_eq!(body["Labels"][LABEL_HOST_BRIDGE], "1");
+        let cmd = body["Cmd"].as_array().unwrap();
+        assert_eq!(cmd.last().and_then(|v| v.as_str()), Some("1"));
+        let init = cmd[2].as_str().unwrap();
+        assert!(init.contains("/usr/local/bin/kiri-open"), "{init}");
+        assert!(init.contains("/usr/local/bin/pbcopy"), "{init}");
+        assert!(init.contains("/usr/local/bin/pbpaste"), "{init}");
+        assert!(init.contains("/etc/profile.d/kiri-host-bridge.sh"), "{init}");
+
+        // 3. `import --host-bridge` and `update --host-bridge on|off` parse cleanly.
+        let (_, _, imp_opts) = parse_import_args(&s(&["import", "work", "/tmp/rootfs.tar", "--host-bridge"])).unwrap();
+        assert!(imp_opts.host_bridge);
+        let (_, upd_on) = parse_update_args(&s(&["update", "work", "--host-bridge", "on"])).unwrap();
+        assert_eq!(upd_on.host_bridge, Some(true));
+        assert!(upd_on.has_structural_request());
+        let (_, upd_off) = parse_update_args(&s(&["update", "work", "--host-bridge=off"])).unwrap();
+        assert_eq!(upd_off.host_bridge, Some(false));
+
+        // 4. `opts_from_inspect` preserves `host_bridge` across clone/snapshot/update.
+        let inspected = json!({
+            "Config": { "Labels": { LABEL: "work", LABEL_DISTRO: "ubuntu", LABEL_HOME: "local", LABEL_HOST_BRIDGE: "1" } },
+            "HostConfig": { "RestartPolicy": { "Name": "unless-stopped" } }
+        });
+        assert!(opts_from_inspect(&inspected).host_bridge);
+
+        // 5. YAML config file `host_bridge: true` loads cleanly into `parse_create_args`.
+        let dir = std::env::temp_dir().join(format!("kiri-hb-cfg-{}", unique_tag_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_file = dir.join("machine.yaml");
+        std::fs::write(&cfg_file, "distro: ubuntu\nhost_bridge: true\n").unwrap();
+        let (_, _, cfg_opts) = parse_create_args(&s(&["create", "work", "--config", cfg_file.to_str().unwrap()])).unwrap();
+        assert!(cfg_opts.host_bridge);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

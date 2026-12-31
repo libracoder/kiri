@@ -25,10 +25,12 @@ const LABEL_STORAGE: &str = "dev.kiri.machine.storage";
 const LABEL_MOUNTS: &str = "dev.kiri.machine.mounts";
 const LABEL_DOCKER: &str = "dev.kiri.machine.docker";
 const LABEL_SSH_AGENT: &str = "dev.kiri.machine.ssh_agent";
+const LABEL_HOST_BRIDGE: &str = "dev.kiri.machine.host_bridge";
 const LABEL_SNAP: &str = "dev.kiri.machine.snapshot";
 const LABEL_SNAP_MACHINE: &str = "dev.kiri.machine.snapshot.machine";
 const DOCKER_SOCK: &str = "/var/run/docker.sock";
 const SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
+const HOST_BRIDGE_SOCK: &str = "/run/host-services/host-bridge.sock";
 const SSH_MARKER: &str = "# Added by Kiri";
 const SNAP_REPO_PREFIX: &str = "kiri-machine-snap/";
 const BASE_REPO_PREFIX: &str = "kiri-machine-base/";
@@ -1537,6 +1539,7 @@ fn create_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
     let systemd = v["systemd"] == true && distro != "alpine";
     let docker = v["docker"] == true;
     let ssh_agent = v["sshAgent"] == true;
+    let host_bridge = v["hostBridge"] == true;
     let intel = v["intel"] == true;
     let cpus = v["cpus"].as_f64();
     let mem_mb = v["memmb"].as_u64();
@@ -1823,8 +1826,10 @@ fn create_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
     let want_systemd = if systemd { "1" } else { "0" };
     let want_docker = if docker { "1" } else { "0" };
     let want_ssh_agent = if ssh_agent { "1" } else { "0" };
-    let init = r#"set -e
-u="$1"; uid="$2"; gid="$3"; thome="$4"; homes="$5"; mklocal="$6"; wantsys="$7"; forcehome="$8"; wantdocker="$9"; wantsshagent="${10}"
+    let want_host_bridge = if host_bridge { "1" } else { "0" };
+    let init_head = r#"set -e
+u="$1"; uid="$2"; gid="$3"; thome="$4"; homes="$5"; mklocal="$6"; wantsys="$7"; forcehome="$8"; wantdocker="$9"; wantsshagent="${10}"; wanthostbridge="${11}""#;
+    let init_mid = r#"
 if ! id -u "$u" >/dev/null 2>&1; then
   old=$(getent passwd "$uid" | cut -d: -f1 || true)
   oldhome=$(getent passwd "$uid" | cut -d: -f6 || true)
@@ -1924,6 +1929,8 @@ if [ "$wantsshagent" = "1" ]; then
 else
   rm -f /etc/profile.d/kiri-ssh-agent.sh
 fi
+"#;
+    let init_tail = r#"
 if ! command -v sudo >/dev/null 2>&1; then
   (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo || apk add -q sudo || dnf -y -q install sudo || pacman -Sy --noconfirm sudo || zypper -n -q in sudo) >/dev/null 2>&1 || true
 fi
@@ -1934,16 +1941,17 @@ if [ "$wantsys" = "1" ]; then
   fi
   for i in /lib/systemd/systemd /usr/lib/systemd/systemd; do
     if [ -x "$i" ]; then
-      printf '%s\n' "${11:-ready}" > /run/kiri-ready
+      printf '%s\n' "${12:-ready}" > /run/kiri-ready
       exec "$i"
     fi
   done
   echo 'no systemd for this distro' >&2
   exit 1
 fi
-printf '%s\n' "${11:-ready}" > /run/kiri-ready
+printf '%s\n' "${12:-ready}" > /run/kiri-ready
 trap 'exit 0' TERM INT
 while :; do sleep 3600 & wait $!; done"#;
+    let init = format!("{init_head}{init_mid}{}{init_tail}", crate::machine_config::HOST_BRIDGE_INIT_SNIPPET);
 
     // For host and local home modes on Unix, bind only the current user's host
     // home directory (never all of `/Users` or `/home` for non-root users) so
@@ -1966,6 +1974,9 @@ while :; do sleep 3600 & wait $!; done"#;
     }
     if ssh_agent {
         binds.push(format!("{SSH_AGENT_SOCK}:{SSH_AGENT_SOCK}"));
+    }
+    if host_bridge {
+        binds.push(format!("{HOST_BRIDGE_SOCK}:{HOST_BRIDGE_SOCK}"));
     }
     if home_kind == "folder" && !folder.is_empty() {
         mounts.push(json!({"Type": "bind", "Source": to_engine_bind_path(&folder), "Target": target_home}));
@@ -2007,6 +2018,9 @@ while :; do sleep 3600 & wait $!; done"#;
     }
     if ssh_agent {
         labels.insert(LABEL_SSH_AGENT.to_owned(), "1".into());
+    }
+    if host_bridge {
+        labels.insert(LABEL_HOST_BRIDGE.to_owned(), "1".into());
     }
     if systemd {
         labels.insert(LABEL_SYSTEMD.to_owned(), "1".into());
@@ -2053,6 +2067,7 @@ while :; do sleep 3600 & wait $!; done"#;
         force_home.to_owned(),
         want_docker.to_owned(),
         want_ssh_agent.to_owned(),
+        want_host_bridge.to_owned(),
     ];
     if let Some(ref tok) = boot_token {
         cmd_vec.push(tok.clone());
@@ -2301,7 +2316,8 @@ fn update_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
     let has_structural = v.get("mounts").is_some()
         || v.get("systemd").is_some()
         || v.get("docker").is_some()
-        || v.get("sshAgent").is_some();
+        || v.get("sshAgent").is_some()
+        || v.get("hostBridge").is_some();
 
     if has_structural {
         let old_info = match client::request("GET", &format!("/containers/{}/json", urlish(&id)), None) {
@@ -2340,11 +2356,15 @@ fn update_machine(v: Value, emit: fn(String), refresh: impl FnOnce()) {
         if let Some(a) = v.get("sshAgent").and_then(Value::as_bool) {
             next_spec.ssh_agent = a;
         }
+        if let Some(b) = v.get("hostBridge").and_then(Value::as_bool) {
+            next_spec.host_bridge = b;
+        }
 
         let structural_changed = next_spec.extra_mounts != cur_spec.extra_mounts
             || next_spec.systemd != cur_spec.systemd
             || next_spec.docker != cur_spec.docker
-            || next_spec.ssh_agent != cur_spec.ssh_agent;
+            || next_spec.ssh_agent != cur_spec.ssh_agent
+            || next_spec.host_bridge != cur_spec.host_bridge;
 
         if structural_changed {
             if next_spec.systemd && next_spec.distro == "alpine" {
@@ -2883,6 +2903,7 @@ struct MachineSpecFromInspect {
     extra_mounts: Vec<(String, String, bool)>,
     docker: bool,
     ssh_agent: bool,
+    host_bridge: bool,
     systemd: bool,
     arch: Option<String>,
     cpus: Option<f64>,
@@ -2924,6 +2945,7 @@ fn spec_from_inspect(info: &Value) -> MachineSpecFromInspect {
         extra_mounts,
         docker: labels[LABEL_DOCKER].as_str() == Some("1"),
         ssh_agent: labels[LABEL_SSH_AGENT].as_str() == Some("1"),
+        host_bridge: labels[LABEL_HOST_BRIDGE].as_str() == Some("1"),
         systemd: labels[LABEL_SYSTEMD].as_str() == Some("1"),
         arch: labels[LABEL_ARCH].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
         cpus,
@@ -3031,8 +3053,10 @@ fn build_container_body_from_spec(name: &str, image: &str, spec: &MachineSpecFro
     let want_systemd = if spec.systemd { "1" } else { "0" };
     let want_docker = if spec.docker { "1" } else { "0" };
     let want_ssh_agent = if spec.ssh_agent { "1" } else { "0" };
-    let init = r#"set -e
-u="$1"; uid="$2"; gid="$3"; thome="$4"; homes="$5"; mklocal="$6"; wantsys="$7"; forcehome="$8"; wantdocker="$9"; wantsshagent="${10}"
+    let want_host_bridge = if spec.host_bridge { "1" } else { "0" };
+    let init_head = r#"set -e
+u="$1"; uid="$2"; gid="$3"; thome="$4"; homes="$5"; mklocal="$6"; wantsys="$7"; forcehome="$8"; wantdocker="$9"; wantsshagent="${10}"; wanthostbridge="${11}""#;
+    let init_mid = r#"
 if [ "$u" != "root" ] && ! id -u "$u" >/dev/null 2>&1; then
   old=$(getent passwd "$uid" | cut -d: -f1 || true)
   oldhome=$(getent passwd "$uid" | cut -d: -f6 || true)
@@ -3142,6 +3166,8 @@ if [ "$wantsshagent" = "1" ]; then
 else
   rm -f /etc/profile.d/kiri-ssh-agent.sh
 fi
+"#;
+    let init_tail = r#"
 if ! command -v sudo >/dev/null 2>&1; then
   (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo || apk add -q sudo || dnf -y -q install sudo || pacman -Sy --noconfirm sudo || zypper -n -q in sudo) >/dev/null 2>&1 || true
 fi
@@ -3151,16 +3177,17 @@ if [ "$wantsys" = "1" ]; then
   fi
   for i in /lib/systemd/systemd /usr/lib/systemd/systemd; do
     if [ -x "$i" ]; then
-      printf '%s\n' "${11:-ready}" > /run/kiri-ready
+      printf '%s\n' "${12:-ready}" > /run/kiri-ready
       exec "$i"
     fi
   done
   echo 'no systemd for this distro' >&2
   exit 1
 fi
-printf '%s\n' "${11:-ready}" > /run/kiri-ready
+printf '%s\n' "${12:-ready}" > /run/kiri-ready
 trap 'exit 0' TERM INT
 while :; do sleep 3600 & wait $!; done"#;
+    let init = format!("{init_head}{init_mid}{}{init_tail}", crate::machine_config::HOST_BRIDGE_INIT_SNIPPET);
 
     let mut binds: Vec<String> = Vec::new();
     let mut mounts: Vec<Value> = Vec::new();
@@ -3177,6 +3204,9 @@ while :; do sleep 3600 & wait $!; done"#;
     }
     if spec.ssh_agent {
         binds.push(format!("{SSH_AGENT_SOCK}:{SSH_AGENT_SOCK}"));
+    }
+    if spec.host_bridge {
+        binds.push(format!("{HOST_BRIDGE_SOCK}:{HOST_BRIDGE_SOCK}"));
     }
     if spec.home_kind == "folder" && !spec.folder.is_empty() {
         mounts.push(json!({"Type": "bind", "Source": to_engine_bind_path(&spec.folder), "Target": target_home}));
@@ -3219,6 +3249,9 @@ while :; do sleep 3600 & wait $!; done"#;
     if spec.ssh_agent {
         labels.insert(LABEL_SSH_AGENT.to_owned(), "1".into());
     }
+    if spec.host_bridge {
+        labels.insert(LABEL_HOST_BRIDGE.to_owned(), "1".into());
+    }
     if spec.systemd {
         labels.insert(LABEL_SYSTEMD.to_owned(), "1".into());
     }
@@ -3250,7 +3283,7 @@ while :; do sleep 3600 & wait $!; done"#;
         "Image": image,
         "Entrypoint": [],
         "User": "0:0",
-        "Cmd": ["/bin/sh", "-c", init, "--", user, uid.to_string(), gid.to_string(), target_home, homes, make_local, want_systemd, force_home, want_docker, want_ssh_agent, boot_token],
+        "Cmd": ["/bin/sh", "-c", init, "--", user, uid.to_string(), gid.to_string(), target_home, homes, make_local, want_systemd, force_home, want_docker, want_ssh_agent, want_host_bridge, boot_token],
         "Hostname": name,
         "Labels": labels,
         "HostConfig": host_config,
@@ -3899,6 +3932,7 @@ mod tests {
                     LABEL_HOME: "local",
                     LABEL_DOCKER: "1",
                     LABEL_SSH_AGENT: "1",
+                    LABEL_HOST_BRIDGE: "1",
                     LABEL_AUTOPORTS: "off",
                     LABEL_STORAGE: "10240",
                 }
@@ -3913,12 +3947,21 @@ mod tests {
         assert_eq!(spec.home_kind, "local");
         assert!(spec.docker);
         assert!(spec.ssh_agent);
+        assert!(spec.host_bridge);
         assert!(spec.autoports_off);
         assert!(!spec.auto_start);
         assert_eq!(spec.storage_mb, Some(10240));
         assert_eq!(spec.cpus, Some(2.0));
         let body = build_container_body_from_spec("dev", "kiri-machine-base/dev:clone-1", &spec, "kiri-boot-1");
         assert_eq!(body["Labels"][LABEL_AUTOPORTS], "off");
+        assert_eq!(body["Labels"][LABEL_HOST_BRIDGE], "1");
+        assert!(
+            body["HostConfig"]["Binds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b.as_str() == Some("/run/host-services/host-bridge.sock:/run/host-services/host-bridge.sock"))
+        );
         assert_eq!(body["Cmd"].as_array().unwrap().last().and_then(Value::as_str), Some("kiri-boot-1"));
 
         // Verify user_networks_from_inspect preserves short hex aliases like "db" or "a"

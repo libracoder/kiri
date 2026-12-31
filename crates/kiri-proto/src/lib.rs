@@ -784,6 +784,19 @@ pub const GPU_BRIDGE_PORT: u32 = 1043;
 /// `127.0.0.1:1044` and relays each TCP connection to this vsock port.
 pub const BOX_EGRESS_PORT: u32 = 1044;
 
+/// vsock / host-transport port for the opt-in machine host-integration bridge
+/// (`--host-bridge`): opens strictly validated `http(s)://` URLs on the host
+/// browser and exchanges UTF-8 clipboard text (`kiri-open`, `pbcopy`, `pbpaste`).
+pub const HOST_BRIDGE_PORT: u32 = 1045;
+
+/// Container-visible socket path for the opt-in machine host-integration bridge.
+/// Bind-mounted ONLY into machines created/updated with `--host-bridge`.
+pub const HOST_BRIDGE_SOCK: &str = "/run/host-services/host-bridge.sock";
+
+/// Linux host-mode listener path for the machine host-integration bridge, kept
+/// under `/run/kiri/host-services` (matching `HOST_SSH_AGENT_SOCK`, #420).
+pub const HOST_HOST_BRIDGE_SOCK: &str = "/run/kiri/host-services/host-bridge.sock";
+
 /// Path where the guest agent listens for GPU bridge connections (inside a
 /// root-only `0700` directory in the VM). Bind-mounted ONLY into containers
 /// created with `--gpus`, never visible to other containers.

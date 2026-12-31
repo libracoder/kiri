@@ -331,7 +331,11 @@ fn distro_unix_source(
     wsl: Option<&Wsl>,
 ) -> Result<String, Error> {
     let cleaned = clean(src);
-    if ENGINE_SOCKS.contains(&cleaned.as_str()) || is_wsl_engine_socket(&cleaned) || cleaned == SSH_AGENT_SOCK {
+    if ENGINE_SOCKS.contains(&cleaned.as_str())
+        || is_wsl_engine_socket(&cleaned)
+        || cleaned == SSH_AGENT_SOCK
+        || cleaned == HOST_BRIDGE_SOCK
+    {
         return Ok(cleaned);
     }
     if cleaned == distro_root || cleaned.strip_prefix(distro_root).is_some_and(|r| r.starts_with('/')) {
@@ -344,6 +348,7 @@ fn distro_unix_source(
     if ENGINE_SOCKS.contains(&lex.as_str())
         || is_wsl_engine_socket(&lex)
         || lex == SSH_AGENT_SOCK
+        || lex == HOST_BRIDGE_SOCK
         || lex == "/sys"
         || lex.starts_with("/sys/")
     {
@@ -566,6 +571,7 @@ pub(super) const VM_ENGINE_SOCK: &str = "/run/host-services/docker.sock";
 /// mounts into Ryuk).
 const ENGINE_SOCKS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock", "/private/var/run/docker.sock"];
 const SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
+const HOST_BRIDGE_SOCK: &str = kiri_proto::HOST_BRIDGE_SOCK;
 
 /// Where a path really is: its links followed, and the file it leads to
 /// as device and inode, which also matches a hard link or another mount of
@@ -1067,6 +1073,10 @@ mod tests {
         assert_eq!(
             split_for("/run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock", Some(&w), Some("Ubuntu"), false).unwrap(),
             t("/run/host-services/ssh-auth.sock", "/run/host-services/ssh-auth.sock", "")
+        );
+        assert_eq!(
+            split_for("/run/host-services/host-bridge.sock:/run/host-services/host-bridge.sock", Some(&w), Some("Ubuntu"), false).unwrap(),
+            t("/run/host-services/host-bridge.sock", "/run/host-services/host-bridge.sock", "")
         );
         assert_eq!(
             split_for("/sys/fs/cgroup:/sys/fs/cgroup", Some(&w), Some("Ubuntu"), false).unwrap(),
