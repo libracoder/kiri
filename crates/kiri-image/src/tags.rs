@@ -23,28 +23,28 @@ pub fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
         }
         out
     }
+    // Pre-release tokens (e.g. `-rc1`, `a`, `b`, `rc`, `.dev`, `dev`) must
+    // sort below both end-of-tag and non-pre-release tokens (like `.`), so
+    // the comparator stays a strict total order (e.g. `2026.11.0b5 < 2026.11.0 < 2026.11.0.1`).
+    fn is_pre(t: &str) -> bool {
+        t.starts_with('-') || matches!(t, "a" | "b" | "rc" | ".dev" | "dev")
+    }
+    fn rank(p: Option<&Result<u64, String>>) -> (u8, Option<&str>, Option<u64>) {
+        match p {
+            Some(Err(t)) if is_pre(t) => (0u8, Some(t.as_str()), None),
+            None => (1u8, None, None),
+            Some(Err(t)) => (2u8, Some(t.as_str()), None),
+            Some(Ok(n)) => (3u8, None, Some(*n)),
+        }
+    }
     let (pa, pb) = (parts(a), parts(b));
-    for (x, y) in pa.iter().zip(&pb) {
-        let o = match (x, y) {
-            (Ok(m), Ok(n)) => m.cmp(n),
-            (Err(m), Err(n)) => m.cmp(n),
-            // A number sorts after text: `1.2` is newer than `1.2-rc`'s "-".
-            (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
-            (Err(_), Ok(_)) => std::cmp::Ordering::Less,
-        };
+    for i in 0..pa.len().max(pb.len()) {
+        let o = rank(pa.get(i)).cmp(&rank(pb.get(i)));
         if o.is_ne() {
             return o;
         }
     }
-    // One is the other and more: `1.2-rc1` (a pre-release) is older than
-    // `1.2`, and `1.2.1` newer.
-    // So is `2026.11.0b6` (PEP 440's a/b/rc, as Home Assistant tags them).
-    let pre = |longer: &[Result<u64, String>], at: usize| matches!(longer.get(at), Some(Err(t)) if t.starts_with('-') || ["a", "b", "rc", ".dev", "dev"].contains(&t.as_str()));
-    match pa.len().cmp(&pb.len()) {
-        std::cmp::Ordering::Greater if pre(&pa, pb.len()) => std::cmp::Ordering::Less,
-        std::cmp::Ordering::Less if pre(&pb, pa.len()) => std::cmp::Ordering::Greater,
-        o => o,
-    }
+    std::cmp::Ordering::Equal
 }
 
 #[cfg(test)]
@@ -56,5 +56,51 @@ mod tests {
         let mut tags = ["2026.11.0b5", "2026.11.1", "2026.11.0", "2026.11.0b6", "2026.11.0rc1", "2026.10.4"].map(String::from).to_vec();
         tags.sort_by(|a, b| version_order(b, a));
         assert_eq!(tags, ["2026.11.1", "2026.11.0", "2026.11.0rc1", "2026.11.0b6", "2026.11.0b5", "2026.10.4"]);
+    }
+
+    #[test]
+    fn version_order_is_transitive_across_pre_release_and_patch_tags() {
+        use std::cmp::Ordering::{Greater, Less};
+        // Pre-release (`b`), bare release, and dotted patch (`.1`) must form
+        // a strict total order rather than the cycle b5 < bare < .1 < b5.
+        assert_eq!(version_order("2026.11.0b5", "2026.11.0"), Less);
+        assert_eq!(version_order("2026.11.0", "2026.11.0.1"), Less);
+        assert_eq!(version_order("2026.11.0b5", "2026.11.0.1"), Less);
+        assert_eq!(version_order("2026.11.0.1", "2026.11.0b5"), Greater);
+
+        // Exhaustive transitivity check across pre-release, release, and patch tags.
+        let mut tags = [
+            "1.0",
+            "1.0.0",
+            "1.0.1",
+            "1.0-rc1",
+            "1.0a1",
+            "1.0b2",
+            "1.0rc1",
+            "1.0.dev1",
+            "1.0dev1",
+            "2026.11.0",
+            "2026.11.0.1",
+            "2026.11.0b5",
+            "2026.11.0rc1",
+            "2026.11.1",
+            "latest",
+            "main",
+        ]
+        .map(String::from)
+        .to_vec();
+        for a in &tags {
+            assert_eq!(version_order(a, a), std::cmp::Ordering::Equal, "{a}");
+            for b in &tags {
+                assert_eq!(version_order(a, b), version_order(b, a).reverse(), "{a} vs {b}");
+                for c in &tags {
+                    if version_order(a, b) == Less && version_order(b, c) == Less {
+                        assert_eq!(version_order(a, c), Less, "cycle: {a} < {b} < {c}");
+                    }
+                }
+            }
+        }
+        tags.sort_by(|a, b| version_order(b, a));
+        assert!(tags.windows(2).all(|w| version_order(&w[0], &w[1]) != Less));
     }
 }
