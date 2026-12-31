@@ -43,12 +43,16 @@ pub(crate) fn on_stop(
     closing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     vsock: std::sync::Arc<vsock::VsockHost>,
     events: std::sync::mpsc::Sender<crate::Event>,
+    stop_cv: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 ) -> Box<dyn FnOnce(Option<String>) + Send> {
     Box::new(move |err| {
         *reason.lock().unwrap_or_else(|e| e.into_inner()) =
             why_stopped(err.as_deref(), closing.load(std::sync::atomic::Ordering::Acquire));
         vsock.set_guest_stopped();
         let _ = events.send(crate::Event::Stopped(err));
+        let (lock, cv) = &*stop_cv;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
     })
 }
 
@@ -362,6 +366,7 @@ pub struct HvfVm {
     memory_target: AtomicU64,
     closing: Arc<AtomicBool>,
     stop_reason: Arc<Mutex<Option<String>>>,
+    stop_cv: Arc<(Mutex<bool>, Condvar)>,
     destroyed: bool,
 }
 
@@ -648,6 +653,7 @@ impl HvfVm {
 
             let vsock_irq = vsock_mmio.lock().unwrap_or_else(|e| e.into_inner()).irq_handle();
             let net_irq = net_mmio.as_ref().map(|n| n.lock().unwrap_or_else(|e| e.into_inner()).irq_handle());
+            let stop_cv = Arc::new((Mutex::new(false), Condvar::new()));
             let shared = Arc::new(VmShared {
                 stop: AtomicBool::new(false),
                 mem: Arc::clone(&mem),
@@ -669,6 +675,7 @@ impl HvfVm {
                     Arc::clone(&closing),
                     Arc::clone(&vsock_host),
                     events_tx,
+                    Arc::clone(&stop_cv),
                 ))),
             });
 
@@ -719,6 +726,7 @@ impl HvfVm {
                 memory_target: AtomicU64::new(ram_bytes),
                 closing,
                 stop_reason,
+                stop_cv,
                 destroyed: false,
             })
         })();
@@ -761,13 +769,39 @@ impl HvfVm {
         }
     }
 
+    fn wait_graceful(&self, graceful: Duration) {
+        if graceful.is_zero() {
+            return;
+        }
+        let grace_deadline = Instant::now() + graceful;
+        let (lock, cv) = &*self.stop_cv;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*stopped && self.is_running() {
+            let left = grace_deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (guard, res) = cv.wait_timeout(stopped, left).unwrap_or_else(|e| e.into_inner());
+            stopped = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
     pub fn retire(&mut self, graceful: Duration, forced: Duration) -> io::Result<()> {
         self.closing.store(true, Ordering::Release);
-        let grace_deadline = Instant::now() + graceful;
-        while self.is_running() && Instant::now() < grace_deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        self.teardown_with_timeout(forced)
+        self.wait_graceful(graceful);
+        self.teardown_with_timeout(forced, true)
+    }
+
+    /// Stops the VM and joins all vCPU and host I/O worker threads (closing
+    /// all VirtioFS/VirtioBlk descriptors) while leaving guest RAM and the
+    /// HVF VM slot for the OS to reclaim on imminent process exit.
+    pub fn quiesce_for_exit(&mut self, graceful: Duration, forced: Duration) -> io::Result<()> {
+        self.closing.store(true, Ordering::Release);
+        self.wait_graceful(graceful);
+        self.teardown_with_timeout(forced, false)
     }
 
     pub fn set_memory_target(&self, bytes: u64) -> Option<u64> {
@@ -833,14 +867,16 @@ impl HvfVm {
         }
     }
 
-    fn teardown_with_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+    fn teardown_with_timeout(&mut self, timeout: Duration, release_vm_resources: bool) -> io::Result<()> {
         if self.destroyed {
             if let Some(done) = &self.reap_done {
                 return Self::wait_reap_done(done, timeout);
             }
             return Ok(());
         }
-        self.destroyed = true;
+        if release_vm_resources {
+            self.destroyed = true;
+        }
         self.force_stop();
 
         // Drain open VirtioFS file descriptors off the retiring thread and close
@@ -888,8 +924,6 @@ impl HvfVm {
             .unwrap_or_default();
         let net_host = self.net_host.take();
         let shared = self.shared.take();
-        let mem = self.mem.take();
-        let slot_guard = self.slot_guard.take();
 
         if all_exited && !fs_close_spawn_failed {
             for h in vcpu_threads {
@@ -910,9 +944,15 @@ impl HvfVm {
             if let Some(h) = fs_close_thread {
                 let _ = h.join();
             }
-            // Drop all `Arc<GuestMemory>` and host owners before `hv_vm_destroy()`.
+            // Drop all host I/O owners first; only unmap `GuestMemory` and
+            // call `hv_vm_destroy()` when releasing full VM resources.
             drop(net_host);
             drop(shared);
+            if !release_vm_resources {
+                return Ok(());
+            }
+            let mem = self.mem.take();
+            let slot_guard = self.slot_guard.take();
             drop(mem);
             let destroy_res = finish_destroy_and_release_slot(slot_guard);
             if let Err(ref e) = destroy_res {
@@ -928,6 +968,9 @@ impl HvfVm {
         // `GuestMemory`, and `slot_guard` into a background reaper so guest RAM
         // stays mapped and valid while the stuck worker finishes, and return
         // `TimedOut` immediately instead of hanging `sleep_if_idle`/`vm()`.
+        self.destroyed = true;
+        let mem = self.mem.take();
+        let slot_guard = self.slot_guard.take();
         let done = Arc::new((Mutex::new(None), Condvar::new()));
         self.reap_done = Some(Arc::clone(&done));
         if let Some(ref g) = slot_guard {
@@ -992,7 +1035,7 @@ impl HvfVm {
 impl Drop for HvfVm {
     fn drop(&mut self) {
         if !self.destroyed {
-            let _ = self.teardown_with_timeout(Duration::from_secs(5));
+            let _ = self.teardown_with_timeout(Duration::from_secs(5), true);
         }
     }
 }

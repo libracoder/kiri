@@ -272,6 +272,16 @@ impl Vm {
         }
     }
 
+    /// Stops the VM and joins all host I/O worker threads for a process that is
+    /// about to exit, deferring guest RAM and hypervisor VM teardown to the OS.
+    pub fn quiesce_for_exit(&mut self, graceful: Duration, forced: Duration) -> io::Result<()> {
+        match &mut self.0 {
+            VmBackend::Vz(v) => v.retire(graceful, forced),
+            #[cfg(target_arch = "aarch64")]
+            VmBackend::Hvf(h) => h.quiesce_for_exit(graceful, forced),
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         match &self.0 {
             VmBackend::Vz(v) => v.is_running(),

@@ -477,6 +477,16 @@ impl Vm {
         }
     }
 
+    /// Stops the VM and joins all host I/O worker threads for a process that is
+    /// about to exit, deferring guest RAM and KVM fd teardown to the OS.
+    pub fn quiesce_for_exit(&mut self, graceful: Duration, forced: Duration) -> io::Result<()> {
+        match &mut self.backend {
+            VmBackend::Process(_) => self.retire(graceful, forced),
+            #[cfg(target_os = "linux")]
+            VmBackend::Kvm(k) => k.quiesce_for_exit(graceful, forced),
+        }
+    }
+
     /// Sets the guest balloon target for KVM microVMs; returns `None` for
     /// host-process agents that share the host kernel's memory directly.
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]

@@ -1692,8 +1692,18 @@ impl VmLink {
     /// Success confirms both shutdown and release of the old generation's
     /// resources, even while relay threads retain this link.
     pub fn retire(&self) -> io::Result<()> {
-        self._vm.lock().unwrap_or_else(|e| e.into_inner())
-            .retire(std::time::Duration::from_secs(10), std::time::Duration::from_secs(10))
+        self.retire_with(std::time::Duration::from_secs(10), std::time::Duration::from_secs(10))
+    }
+
+    pub fn retire_with(&self, graceful: std::time::Duration, forced: std::time::Duration) -> io::Result<()> {
+        self._vm.lock().unwrap_or_else(|e| e.into_inner()).retire(graceful, forced)
+    }
+
+    /// Stops the guest and joins all host I/O worker threads before an
+    /// immediate `process::exit`, letting the OS reclaim guest RAM and KVM/HVF
+    /// handles asynchronously after the caller is acknowledged.
+    pub fn quiesce_for_exit(&self, graceful: std::time::Duration, forced: std::time::Duration) -> io::Result<()> {
+        self._vm.lock().unwrap_or_else(|e| e.into_inner()).quiesce_for_exit(graceful, forced)
     }
 
     #[cfg(test)]
@@ -1721,12 +1731,16 @@ impl VmLink {
     pub fn wait_stopped(&self, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let vm = self._vm.lock().unwrap_or_else(|e| e.into_inner());
+        let mut step = std::time::Duration::from_micros(200);
+        let cap = std::time::Duration::from_millis(10);
         while vm.is_running() {
-            if std::time::Instant::now() >= deadline {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
                 vm.force_stop();
                 return false;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(left.min(step));
+            step = (step * 2).min(cap);
         }
         true
     }

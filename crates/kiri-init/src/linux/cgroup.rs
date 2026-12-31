@@ -236,13 +236,20 @@ pub fn apply_unified(dir: &Path, entries: &[(String, String)]) -> io::Result<()>
 pub fn freeze(dir: &Path, frozen: bool) -> io::Result<()> {
     fs::write(dir.join("cgroup.freeze"), if frozen { "1" } else { "0" })?;
     let want = if frozen { "frozen 1" } else { "frozen 0" };
-    for _ in 0..200 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let mut step = std::time::Duration::from_micros(100);
+    let cap = std::time::Duration::from_millis(5);
+    loop {
         if fs::read_to_string(dir.join("cgroup.events"))?.lines().any(|l| l == want) {
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "the container did not freeze in time"));
+        }
+        std::thread::sleep(left.min(step));
+        step = (step * 2).min(cap);
     }
-    Err(io::Error::new(io::ErrorKind::TimedOut, "the container did not freeze in time"))
 }
 
 /// Whether everything in the cgroup is frozen, by its own freeze or one above it.

@@ -305,6 +305,7 @@ mod vm {
         closing: Arc<AtomicBool>,
         stop_reason: Arc<Mutex<Option<String>>>,
         stop_hook: Arc<Mutex<StopHookState>>,
+        stop_cv: Arc<(Mutex<bool>, Condvar)>,
         destroyed: bool,
     }
 
@@ -634,11 +635,18 @@ mod vm {
             let cb_closing = Arc::clone(&closing);
             let cb_vsock = Arc::clone(&vsock_host);
             let cb_hook = Arc::clone(&stop_hook);
+            let stop_cv = Arc::new((Mutex::new(false), Condvar::new()));
+            let cb_cv = Arc::clone(&stop_cv);
             let on_stop_cb: StopCallback = Box::new(move |err| {
                 *cb_reason.lock().unwrap_or_else(|e| e.into_inner()) =
                     why_stopped(err.as_deref(), cb_closing.load(Ordering::Acquire));
                 cb_vsock.set_guest_stopped();
                 let _ = events_tx.send(crate::Event::Stopped(err));
+                {
+                    let (lock, cv) = &*cb_cv;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cv.notify_all();
+                }
                 let hook = {
                     let mut g = cb_hook.lock().unwrap_or_else(|e| e.into_inner());
                     g.stopped = true;
@@ -713,6 +721,7 @@ mod vm {
                 closing,
                 stop_reason,
                 stop_hook,
+                stop_cv,
                 destroyed: false,
             })
         }
@@ -750,13 +759,39 @@ mod vm {
             }
         }
 
+        fn wait_graceful(&self, graceful: Duration) {
+            if graceful.is_zero() {
+                return;
+            }
+            let grace_deadline = Instant::now() + graceful;
+            let (lock, cv) = &*self.stop_cv;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*stopped && self.is_running() {
+                let left = grace_deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let (guard, res) = cv.wait_timeout(stopped, left).unwrap_or_else(|e| e.into_inner());
+                stopped = guard;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+
         pub fn retire(&mut self, graceful: Duration, forced: Duration) -> io::Result<()> {
             self.closing.store(true, Ordering::Release);
-            let grace_deadline = Instant::now() + graceful;
-            while self.is_running() && Instant::now() < grace_deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-            self.teardown_with_timeout(forced)
+            self.wait_graceful(graceful);
+            self.teardown_with_timeout(forced, true)
+        }
+
+        /// Stops the VM and joins all vCPU and host I/O worker threads (closing
+        /// all VirtioFS/VirtioBlk descriptors) while leaving guest RAM and KVM
+        /// fds for the OS to reclaim on imminent process exit.
+        pub fn quiesce_for_exit(&mut self, graceful: Duration, forced: Duration) -> io::Result<()> {
+            self.closing.store(true, Ordering::Release);
+            self.wait_graceful(graceful);
+            self.teardown_with_timeout(forced, false)
         }
 
         pub fn set_memory_target(&self, bytes: u64) -> Option<u64> {
@@ -813,14 +848,16 @@ mod vm {
             }
         }
 
-        fn teardown_with_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        fn teardown_with_timeout(&mut self, timeout: Duration, release_vm_resources: bool) -> io::Result<()> {
             if self.destroyed {
                 if let Some(done) = &self.reap_done {
                     return Self::wait_reap_done(done, timeout);
                 }
                 return Ok(());
             }
-            self.destroyed = true;
+            if release_vm_resources {
+                self.destroyed = true;
+            }
             self.force_stop();
 
             if let Some(s) = &self.shared {
@@ -839,20 +876,24 @@ mod vm {
                 .map(|fs| fs.dev().take_fds_for_close())
                 .unwrap_or_default();
             let fs_fds_slot = Arc::new(Mutex::new((!fs_fds.is_empty()).then_some(fs_fds)));
-            let fs_close_thread = if fs_fds_slot.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                let guard = self.exit_tracker.track();
-                let slot = Arc::clone(&fs_fds_slot);
-                thread::Builder::new()
-                    .name("kiri-kvm-fs-close".into())
-                    .spawn(move || {
+            let (fs_close_thread, fs_close_spawn_failed) =
+                if fs_fds_slot.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    let guard = self.exit_tracker.track();
+                    let slot = Arc::clone(&fs_fds_slot);
+                    match thread::Builder::new().name("kiri-kvm-fs-close".into()).spawn(move || {
                         let _guard = guard;
                         let fds = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
                         drop(fds);
-                    })
-                    .ok()
-            } else {
-                None
-            };
+                    }) {
+                        Ok(h) => (Some(h), false),
+                        Err(e) => {
+                            eprintln!("[kiri-vmm/kvm] failed to spawn kiri-kvm-fs-close thread: {e}");
+                            (None, true)
+                        }
+                    }
+                } else {
+                    (None, false)
+                };
 
             let deadline = Instant::now() + timeout;
             let all_exited = self.exit_tracker.wait_zero(deadline);
@@ -869,13 +910,8 @@ mod vm {
                 .unwrap_or_default();
             let net_host = self.net_host.take();
             let shared = self.shared.take();
-            let mem = self.mem.take();
-            #[cfg(target_arch = "aarch64")]
-            let gic = self._gic.take();
-            let vm_fd = self._vm_fd.take();
-            let kvm_fd = self._kvm_fd.take();
 
-            if all_exited {
+            if all_exited && !fs_close_spawn_failed {
                 for h in vcpu_threads {
                     let _ = h.join();
                 }
@@ -896,18 +932,33 @@ mod vm {
                 }
                 drop(net_host);
                 drop(shared);
-                #[cfg(target_arch = "aarch64")]
-                drop(gic);
-                drop(vm_fd);
-                drop(kvm_fd);
-                drop(mem);
+                if release_vm_resources {
+                    #[cfg(target_arch = "aarch64")]
+                    let gic = self._gic.take();
+                    let vm_fd = self._vm_fd.take();
+                    let kvm_fd = self._kvm_fd.take();
+                    let mem = self.mem.take();
+                    #[cfg(target_arch = "aarch64")]
+                    drop(gic);
+                    drop(vm_fd);
+                    drop(kvm_fd);
+                    drop(mem);
+                }
                 return Ok(());
             }
 
+            self.destroyed = true;
+            let mem = self.mem.take();
+            #[cfg(target_arch = "aarch64")]
+            let gic = self._gic.take();
+            let vm_fd = self._vm_fd.take();
+            let kvm_fd = self._kvm_fd.take();
+
             let done = Arc::new((Mutex::new(None), Condvar::new()));
             self.reap_done = Some(Arc::clone(&done));
+            let fs_fds_keep = Arc::clone(&fs_fds_slot);
             let done_bg = Arc::clone(&done);
-            let _ = thread::Builder::new().name("kiri-kvm-reap".into()).spawn(move || {
+            let reap_res = thread::Builder::new().name("kiri-kvm-reap".into()).spawn(move || {
                 for h in vcpu_threads {
                     let _ = h.join();
                 }
@@ -939,6 +990,18 @@ mod vm {
                 *f = Some(Ok(()));
                 done_bg.1.notify_all();
             });
+            if let Err(e) = reap_res {
+                if fs_close_spawn_failed {
+                    std::mem::forget(fs_fds_keep);
+                }
+                let msg = format!("failed to spawn KVM reaper thread: {e}");
+                eprintln!("[kiri-vmm/kvm] {msg}");
+                let mut f = done.0.lock().unwrap_or_else(|e| e.into_inner());
+                *f = Some(Err(msg.clone()));
+                done.1.notify_all();
+                return Err(io::Error::other(msg));
+            }
+            drop(fs_fds_keep);
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "KVM VM teardown timed out waiting for blocked host I/O",
@@ -949,7 +1012,7 @@ mod vm {
     impl Drop for KvmVm {
         fn drop(&mut self) {
             if !self.destroyed {
-                let _ = self.teardown_with_timeout(Duration::from_secs(5));
+                let _ = self.teardown_with_timeout(Duration::from_secs(5), true);
             }
         }
     }

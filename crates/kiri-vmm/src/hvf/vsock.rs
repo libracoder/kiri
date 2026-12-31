@@ -1959,8 +1959,10 @@ mod tests {
     /// Runs what the engine runs when the VM stops by itself.
     fn vm_stops(host: &Arc<VsockHost>, reason: &Arc<Mutex<Option<String>>>) -> Receiver<Event> {
         let (tx, events) = mpsc::channel();
-        let on_stop = on_stop(Arc::clone(reason), Arc::default(), Arc::clone(host), tx);
+        let stop_cv = Arc::new((Mutex::new(false), Condvar::new()));
+        let on_stop = on_stop(Arc::clone(reason), Arc::default(), Arc::clone(host), tx, Arc::clone(&stop_cv));
         on_stop(Some("failed to remap".into()));
+        assert!(*stop_cv.0.lock().unwrap(), "on_stop must signal stop_cv");
         events
     }
 

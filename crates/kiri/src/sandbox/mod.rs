@@ -939,8 +939,10 @@ fn stop_box(key: &str) -> io::Result<()> {
     })?;
     let (_, _, s) = open(key)?;
     call_on(s, &Request { op: "halt".into(), ..Default::default() })?;
+    let mut step = Duration::from_millis(1);
     while pool::alive(&dir) {
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(step);
+        step = (step * 2).min(Duration::from_millis(10));
     }
     println!("{}", info.name);
     Ok(())
@@ -1130,8 +1132,11 @@ fn stop(dir: &Path) -> io::Result<()> {
     }
     // Wait up to 10 s for the serve process to release `serve.lock`.
     let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let mut step = Duration::from_millis(1);
     while pool::alive(dir) && Instant::now() < wait_deadline {
-        std::thread::sleep(Duration::from_millis(25));
+        let left = wait_deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(left.min(step));
+        step = (step * 2).min(Duration::from_millis(10));
     }
     // If still alive (e.g. wedged or EMFILE), send SIGKILL only while `serve.lock`
     // proves the serve process is live, then wait again before wiping state.

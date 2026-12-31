@@ -136,6 +136,96 @@ struct Job {
     code: Option<i32>,
 }
 
+/// Coordinates primary shutdown election and secondary waiter registration
+/// under one mutex so a concurrent `"stop"` / `"halt"` caller cannot observe
+/// shutdown without being counted before the primary exits the process.
+struct ShutdownState {
+    started: bool,
+    done: Option<Result<(), String>>,
+    waiters: usize,
+}
+
+struct ShutdownCoordinator {
+    flag: AtomicBool,
+    state: Mutex<ShutdownState>,
+    cv: Condvar,
+}
+
+impl ShutdownCoordinator {
+    fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            state: Mutex::new(ShutdownState { started: false, done: None, waiters: 0 }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    /// Elects the first caller as primary (`true`, leaving `reply` intact).
+    /// Later callers register as waiters under the same lock, wait for
+    /// `finish`, send their reply on `reply`, and release their waiter count
+    /// (`false`).
+    fn begin_or_wait(&self, reply: &mut Option<UnixStream>) -> bool {
+        let res = {
+            let mut st = lock(&self.state);
+            if !st.started {
+                st.started = true;
+                self.flag.store(true, Ordering::Release);
+                return true;
+            }
+            st.waiters += 1;
+            while st.done.is_none() {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.done.clone().unwrap_or(Ok(()))
+        };
+        if let Some(ref mut w) = reply.take() {
+            send_shutdown_reply(w, &res);
+        }
+        let mut st = lock(&self.state);
+        st.waiters = st.waiters.saturating_sub(1);
+        self.cv.notify_all();
+        false
+    }
+
+    /// Elects the caller as primary without registering as a waiter if another
+    /// shutdown is already in progress.
+    fn try_begin(&self) -> bool {
+        let mut st = lock(&self.state);
+        if st.started {
+            return false;
+        }
+        st.started = true;
+        self.flag.store(true, Ordering::Release);
+        true
+    }
+
+    fn finish(&self, res: Result<(), String>) {
+        let mut st = lock(&self.state);
+        st.done = Some(res);
+        self.cv.notify_all();
+    }
+
+    fn wait_waiters(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut st = lock(&self.state);
+        while st.waiters > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (next, res) = self.cv.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner());
+            st = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
 /// One box: its VM link and everything the request handlers share.
 struct Box_ {
     id: String,
@@ -149,10 +239,7 @@ struct Box_ {
     layers: Vec<String>,
     guest_opts: Vec<String>,
     paused: AtomicBool,
-    shutting_down: AtomicBool,
-    /// Signaled once ordered teardown completes so concurrent `"stop"` callers
-    /// wait and receive the same teardown result instead of an early success.
-    shutdown_done: (Mutex<Option<Result<(), String>>>, Condvar),
+    shutdown: ShutdownCoordinator,
     /// Cached last known-good `BoxInfo` so transient/EMFILE read errors never
     /// reset `max_duration` or `idle_timeout` to 0.
     last_info: Mutex<BoxInfo>,
@@ -168,6 +255,8 @@ struct Box_ {
     /// True when backed by a microVM (macOS VZ/HVF or Linux KVM) rather than
     /// a host-kernel `kiri-init --box` namespace sandbox.
     use_microvm: bool,
+    /// True when any host bind mount (including `--clone` workspace) is writable.
+    has_rw_mounts: bool,
     /// Held for the lifetime of `serve` (released automatically by OS on exit).
     _serve_lock: File,
 }
@@ -401,7 +490,7 @@ pub fn serve(id: &str) -> io::Result<()> {
                     }
                 }
                 Event::Exited { id, code, .. } if id == box_id => {
-                    if !b.shutting_down.load(Ordering::Acquire) {
+                    if !b.shutdown.is_shutting_down() {
                         eprintln!("kiri box: the box's shell exited ({code}); stopping");
                         b.abort_unexpected(1);
                     }
@@ -412,7 +501,7 @@ pub fn serve(id: &str) -> io::Result<()> {
                     }
                 }
                 Event::Lost => {
-                    if !b.shutting_down.load(Ordering::Acquire) {
+                    if !b.shutdown.is_shutting_down() {
                         eprintln!("kiri box: the VM stopped");
                         b.abort_unexpected(1);
                     }
@@ -440,8 +529,8 @@ pub fn serve(id: &str) -> io::Result<()> {
         guest_opts: guest_opts.clone(),
         paused: AtomicBool::new(false),
         use_microvm,
-        shutting_down: AtomicBool::new(false),
-        shutdown_done: (Mutex::new(None), Condvar::new()),
+        has_rw_mounts: info.mounts.iter().any(|m| m.rw),
+        shutdown: ShutdownCoordinator::new(),
         last_info: Mutex::new(info.clone()),
         active: Mutex::new(Instant::now()),
         lifetime_start: Mutex::new(Instant::now()),
@@ -544,9 +633,10 @@ pub fn serve(id: &str) -> io::Result<()> {
         };
         lock(&b.routes).remove(&init_ca_id);
         if let Err(e) = init_res {
+            let _ = b.shutdown.try_begin();
             b.egress.close_permanently();
             b.link.shutdown();
-            b.link.wait_stopped(Duration::from_secs(5));
+            let _ = b.link.retire_with(Duration::from_secs(5), Duration::from_secs(5));
             return Err(e);
         }
     }
@@ -603,6 +693,114 @@ pub fn serve(id: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Flushes the final teardown acknowledgement and waits up to `timeout` for the
+/// client to read it and close its end, avoiding a fixed 50 ms exit sleep
+/// while preventing an immediate `exit(0)` from resetting unread bytes.
+fn drain_ack_close_with_timeout(w: &mut UnixStream, timeout: Duration) {
+    let _ = w.flush();
+    let _ = w.shutdown(std::net::Shutdown::Write);
+    let _ = w.set_read_timeout(Some(timeout));
+    let mut buf = [0u8; 1];
+    let _ = w.read(&mut buf);
+}
+
+fn drain_ack_close(w: &mut UnixStream) {
+    drain_ack_close_with_timeout(w, Duration::from_millis(50));
+}
+
+/// Returns `true` when guest teardown must freeze and request a graceful guest
+/// power-off (to flush writable host bind mounts / `--clone` workspaces or let
+/// host-kernel `kiri-init` sweep Linux namespaces), and `false` for microVMs
+/// with no writable mounts where direct hypervisor stop is safe and faster.
+fn needs_graceful_guest_shutdown(use_microvm: bool, has_rw_mounts: bool) -> bool {
+    !use_microvm || has_rw_mounts
+}
+
+fn combine_teardown_results(quiesce: Result<(), String>, cleanup: Result<(), String>) -> Result<(), String> {
+    match (quiesce, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(q), Ok(())) => Err(q),
+        (Ok(()), Err(c)) => Err(c),
+        (Err(q), Err(c)) => Err(format!("{q}; {c}")),
+    }
+}
+
+/// Streams an uncompressed tar layer from `reader` into `dest`, computing its
+/// SHA-256 digest and failing closed (removing `dest`) if shutdown interrupts
+/// the stream or the archive lacks its 1024-byte zero-block end-of-archive
+/// trailer.
+fn stream_commit_tar(reader: &mut impl Read, dest: &Path, shutting_down: &AtomicBool) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut out = File::create(dest)?;
+    let res = (|| -> io::Result<String> {
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 256 << 10];
+        let mut total: u64 = 0;
+        let mut tail = [0u8; 1024];
+        let mut tail_len: usize = 0;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_COMMIT_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "commit layer exceeded 4 GiB limit",
+                ));
+            }
+            let chunk = &buf[..n];
+            h.update(chunk);
+            out.write_all(chunk)?;
+            if chunk.len() >= 1024 {
+                tail.copy_from_slice(&chunk[chunk.len() - 1024..]);
+                tail_len = 1024;
+            } else {
+                let keep = (tail_len + chunk.len()).min(1024);
+                let drop_old = (tail_len + chunk.len()).saturating_sub(1024);
+                if drop_old > 0 && drop_old < tail_len {
+                    tail.copy_within(drop_old..tail_len, 0);
+                }
+                let start = tail_len.saturating_sub(drop_old);
+                tail[start..start + chunk.len()].copy_from_slice(chunk);
+                tail_len = keep;
+            }
+        }
+        if shutting_down.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "box stopped during commit"));
+        }
+        if total < 1024 || total % 512 != 0 || tail_len < 1024 || tail != [0u8; 1024] {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "commit stream truncated before end of tar archive",
+            ));
+        }
+        out.sync_all()?;
+        Ok(format!(
+            "sha256:{}",
+            h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ))
+    })();
+    if res.is_err() {
+        drop(out);
+        let _ = std::fs::remove_file(dest);
+    }
+    res
+}
+
+fn send_shutdown_reply(w: &mut UnixStream, res: &Result<(), String>) {
+    match res {
+        Ok(()) => {
+            let _ = write_frame(w, b'x', &0i32.to_le_bytes());
+        }
+        Err(msg) => {
+            let _ = write_frame(w, b'!', msg.as_bytes());
+        }
+    }
+    drain_ack_close(w);
+}
+
 impl Box_ {
     /// Reads current `box.json`, updating the cached copy on success and
     /// falling back to the last known-good `BoxInfo` on transient error so
@@ -629,7 +827,7 @@ impl Box_ {
     /// Unexpected VM stop or box shell exit: immediately revoke egress & wipe
     /// secrets on disk before exiting so credentials never linger.
     fn abort_unexpected(&self, code: i32) -> ! {
-        if self.shutting_down.swap(true, Ordering::AcqRel) {
+        if !self.shutdown.try_begin() {
             std::thread::sleep(Duration::from_secs(60));
             std::process::exit(code);
         }
@@ -637,45 +835,46 @@ impl Box_ {
         super::net::wipe_secrets_on_disk(&self.dir);
         self.notify_routes_lost();
         let _ = std::fs::remove_file(self.dir.join("sock"));
-        std::thread::sleep(Duration::from_millis(50));
+        self.shutdown.finish(Err("box exited unexpectedly".to_owned()));
+        self.shutdown.wait_waiters(Duration::from_millis(50));
         std::process::exit(code);
     }
 
+    /// Stops the box's VM/agent and joins all host I/O worker threads before
+    /// `serve` exits. MicroVMs with no writable host mounts have no persistent
+    /// disk or dirty FUSE cache to flush, so hypervisor `force_stop` halts
+    /// vCPUs immediately; writable mounts and Linux namespace boxes perform a
+    /// graceful freeze + guest shutdown first.
+    fn quiesce_vm_for_exit(&self) -> Result<(), String> {
+        let res = if needs_graceful_guest_shutdown(self.use_microvm, self.has_rw_mounts) {
+            let _ = self.link.freeze(&self.id, true);
+            self.link.shutdown();
+            self.link.quiesce_for_exit(Duration::from_secs(10), Duration::from_secs(10))
+        } else {
+            self.link.quiesce_for_exit(Duration::ZERO, Duration::from_secs(10))
+        };
+        res.map_err(|e| {
+            let msg = format!("VM teardown failed: {e}");
+            eprintln!("kiri box: {msg}");
+            msg
+        })
+    }
+
     /// Strict ordered teardown (Slide 7):
-    /// 1. Mark `shutting_down` (concurrent callers wait on `shutdown_done`)
+    /// 1. Mark `shutting_down` (concurrent callers wait on `shutdown`)
     /// 2. Immediately close egress + sever active streams + wipe secrets/CA key on disk
-    /// 3. Freeze guest container
-    /// 4. Shut down microVM and wait until stopped
+    /// 3. Halt guest (graceful freeze + shutdown when writable mounts or host-namespace; direct hypervisor stop otherwise)
+    /// 4. Wait until vCPUs and host I/O workers have joined
     /// 5. Remove entire box directory (recording any error)
     /// 6. Acknowledge completion to caller ONLY AFTER teardown finished, then exit
     fn shut(&self, mut reply: Option<UnixStream>) -> ! {
-        if self.shutting_down.swap(true, Ordering::AcqRel) {
-            let mut done = lock(&self.shutdown_done.0);
-            while done.is_none() {
-                done = self.shutdown_done.1.wait(done).unwrap_or_else(|e| e.into_inner());
-            }
-            let res = done.clone().unwrap_or(Ok(()));
-            drop(done);
-            if let Some(ref mut w) = reply {
-                match res {
-                    Ok(()) => {
-                        let _ = write_frame(w, b'x', &0i32.to_le_bytes());
-                    }
-                    Err(msg) => {
-                        let _ = write_frame(w, b'!', msg.as_bytes());
-                    }
-                }
-                let _ = w.flush();
-                let _ = w.shutdown(std::net::Shutdown::Both);
-            }
+        if !self.shutdown.begin_or_wait(&mut reply) {
             std::thread::sleep(Duration::from_secs(60));
             std::process::exit(0);
         }
         self.egress.close_permanently();
         super::net::wipe_secrets_on_disk(&self.dir);
-        let _ = self.link.freeze(&self.id, true);
-        self.link.shutdown();
-        self.link.wait_stopped(Duration::from_secs(10));
+        let quiesce_res = self.quiesce_vm_for_exit();
         self.notify_routes_lost();
         // Retry briefly if an exiting worker thread was closing a log/history file.
         let mut rm_res = std::fs::remove_dir_all(&self.dir);
@@ -684,60 +883,42 @@ impl Box_ {
                 rm_res = Ok(());
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(2));
             rm_res = std::fs::remove_dir_all(&self.dir);
         }
         let rm_res = rm_res.map_err(|e| format!("teardown cleanup failed: {e}"));
         if let Err(ref msg) = rm_res {
             eprintln!("kiri box: teardown remove_dir_all {}: {msg}", self.dir.display());
         }
-        {
-            let mut done = lock(&self.shutdown_done.0);
-            *done = Some(rm_res.clone());
-            self.shutdown_done.1.notify_all();
-        }
+        let final_res = combine_teardown_results(quiesce_res, rm_res);
+        self.shutdown.finish(final_res.clone());
         if let Some(ref mut w) = reply {
-            match rm_res {
-                Ok(()) => {
-                    let _ = write_frame(w, b'x', &0i32.to_le_bytes());
-                }
-                Err(msg) => {
-                    let _ = write_frame(w, b'!', msg.as_bytes());
-                }
-            }
-            let _ = w.flush();
-            let _ = w.shutdown(std::net::Shutdown::Both);
+            send_shutdown_reply(w, &final_res);
         }
-        std::thread::sleep(Duration::from_millis(50));
-        std::process::exit(0);
+        self.shutdown.wait_waiters(Duration::from_millis(50));
+        std::process::exit(if final_res.is_ok() { 0 } else { 1 });
     }
 
     /// Stops an expired cloned box without deleting its `workspace/`: closes
     /// egress, wipes on-disk credentials/CA keys, powers off the VM, removes
     /// the socket, and marks `stopped = true` in `box.json`.
     fn stop_preserve_workspace(&self) -> ! {
-        if self.shutting_down.swap(true, Ordering::AcqRel) {
+        if !self.shutdown.try_begin() {
             std::thread::sleep(Duration::from_secs(60));
             std::process::exit(0);
         }
         self.egress.close_permanently();
         super::net::wipe_secrets_on_disk(&self.dir);
-        let _ = self.link.freeze(&self.id, true);
-        self.link.shutdown();
-        self.link.wait_stopped(Duration::from_secs(10));
+        let quiesce_res = self.quiesce_vm_for_exit();
         self.notify_routes_lost();
         let _ = std::fs::remove_file(self.dir.join("sock"));
         let _ = update_info(&self.dir, |i| {
             i.stopped = true;
             Ok(())
         });
-        {
-            let mut done = lock(&self.shutdown_done.0);
-            *done = Some(Ok(()));
-            self.shutdown_done.1.notify_all();
-        }
-        std::thread::sleep(Duration::from_millis(50));
-        std::process::exit(0);
+        self.shutdown.finish(quiesce_res.clone());
+        self.shutdown.wait_waiters(Duration::from_millis(50));
+        std::process::exit(if quiesce_res.is_ok() { 0 } else { 1 });
     }
 
     /// The idle timeout and the box's lifetime (measured from latest boot or
@@ -779,7 +960,7 @@ impl Box_ {
     }
 
     fn history(&self, line: serde_json::Value) {
-        if self.shutting_down.load(Ordering::Acquire) {
+        if self.shutdown.is_shutting_down() {
             return;
         }
         let p = self.dir.join("history.jsonl");
@@ -829,41 +1010,20 @@ impl Box_ {
             "cp_out" => self.copy_out(&req.path, &mut w),
             "stop" => self.shut(Some(w)),
             "halt" => {
-                if self.shutting_down.swap(true, Ordering::AcqRel) {
-                    let mut done = lock(&self.shutdown_done.0);
-                    while done.is_none() {
-                        done = self.shutdown_done.1.wait(done).unwrap_or_else(|e| e.into_inner());
-                    }
-                    let res = done.clone().unwrap_or(Ok(()));
-                    drop(done);
-                    match res {
-                        Ok(()) => {
-                            let _ = write_frame(&mut w, b'x', &0i32.to_le_bytes());
-                        }
-                        Err(msg) => {
-                            let _ = write_frame(&mut w, b'!', msg.as_bytes());
-                        }
-                    }
-                    let _ = w.flush();
-                    let _ = w.shutdown(std::net::Shutdown::Both);
+                let mut reply = Some(w);
+                if !self.shutdown.begin_or_wait(&mut reply) {
                     return Ok(());
                 }
                 self.egress.close_permanently();
-                let _ = self.link.freeze(&self.id, true);
-                self.link.shutdown();
-                self.link.wait_stopped(Duration::from_secs(10));
+                let quiesce_res = self.quiesce_vm_for_exit();
                 self.notify_routes_lost();
                 let _ = std::fs::remove_file(self.dir.join("sock"));
-                {
-                    let mut done = lock(&self.shutdown_done.0);
-                    *done = Some(Ok(()));
-                    self.shutdown_done.1.notify_all();
+                self.shutdown.finish(quiesce_res.clone());
+                if let Some(ref mut w) = reply {
+                    send_shutdown_reply(w, &quiesce_res);
                 }
-                let _ = write_frame(&mut w, b'x', &0i32.to_le_bytes());
-                let _ = w.flush();
-                let _ = w.shutdown(std::net::Shutdown::Both);
-                std::thread::sleep(Duration::from_millis(50));
-                std::process::exit(0);
+                self.shutdown.wait_waiters(Duration::from_millis(50));
+                std::process::exit(if quiesce_res.is_ok() { 0 } else { 1 });
             }
             "revoke_egress" => {
                 let revoked = self.egress.revoke_all();
@@ -1219,7 +1379,6 @@ impl Box_ {
     }
 
     fn commit(&self, dest: &Path) -> io::Result<String> {
-        use sha2::{Digest, Sha256};
         self.touch();
         let (_stream, mut f) = self.copy_stream(copy_op::COMMIT, "/", 0)?;
         match guest_msg(&mut f)? {
@@ -1227,30 +1386,7 @@ impl Box_ {
             GuestReply::Error(m) => return Err(io::Error::other(m)),
             GuestReply::Stat => return Err(io::Error::other("unexpected copy reply")),
         }
-        let mut out = File::create(dest)?;
-        let mut h = Sha256::new();
-        let mut buf = vec![0u8; 256 << 10];
-        let mut total: u64 = 0;
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n as u64);
-            if total > MAX_COMMIT_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "commit layer exceeded 4 GiB limit",
-                ));
-            }
-            h.update(&buf[..n]);
-            out.write_all(&buf[..n])?;
-        }
-        out.sync_all()?;
-        Ok(format!(
-            "sha256:{}",
-            h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
-        ))
+        stream_commit_tar(&mut f, dest, &self.shutdown.flag)
     }
 
     fn copy_in(&self, path: &str, reader: &mut impl Read) -> io::Result<()> {
@@ -1299,6 +1435,9 @@ impl Box_ {
                 break;
             }
             write_frame(w, b'o', &buf[..n])?;
+        }
+        if self.shutdown.is_shutting_down() {
+            return write_frame(w, b'!', b"box stopped during copy");
         }
         write_frame(w, b'x', &0i32.to_le_bytes())
     }
@@ -1463,5 +1602,130 @@ mod tests {
                 "tmpfs\t/tmp\ttmpfs,noexec,nosuid,nodev,size=128m".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn drain_ack_close_exits_promptly_when_client_reads_and_closes() {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).unwrap();
+            got
+        });
+        let t0 = Instant::now();
+        write_frame(&mut server, b'x', &0i32.to_le_bytes()).unwrap();
+        drain_ack_close_with_timeout(&mut server, Duration::from_millis(500));
+        let elapsed = t0.elapsed();
+        let got = reader.join().unwrap();
+        assert!(!got.is_empty(), "client must receive teardown ack frame");
+        assert!(elapsed < Duration::from_millis(250), "drain_ack_close waited for timeout: {elapsed:?}");
+    }
+
+    #[test]
+    fn graceful_guest_shutdown_policy_protects_rw_mounts_and_namespace_boxes() {
+        // MicroVM without writable host mounts has no persistent state to flush.
+        assert!(!needs_graceful_guest_shutdown(true, false));
+        // MicroVM with writable host mounts (or `--clone` workspace) must flush cleanly.
+        assert!(needs_graceful_guest_shutdown(true, true));
+        // Linux host-namespace boxes must always run graceful guest cleanup.
+        assert!(needs_graceful_guest_shutdown(false, false));
+        assert!(needs_graceful_guest_shutdown(false, true));
+    }
+
+    #[test]
+    fn combine_teardown_results_propagates_quiesce_and_cleanup_errors() {
+        assert_eq!(combine_teardown_results(Ok(()), Ok(())), Ok(()));
+        assert_eq!(
+            combine_teardown_results(Err("VM teardown failed: timed out".into()), Ok(())),
+            Err("VM teardown failed: timed out".into())
+        );
+        assert_eq!(
+            combine_teardown_results(Ok(()), Err("teardown cleanup failed: EBUSY".into())),
+            Err("teardown cleanup failed: EBUSY".into())
+        );
+        assert_eq!(
+            combine_teardown_results(Err("vm err".into()), Err("rm err".into())),
+            Err("vm err; rm err".into())
+        );
+    }
+
+    #[test]
+    fn shutdown_coordinator_delivers_result_to_secondary_waiter_before_primary_exits() {
+        let coord = Arc::new(ShutdownCoordinator::new());
+        let (p_srv, _p_cli) = UnixStream::pair().unwrap();
+        let (s_srv, mut s_cli) = UnixStream::pair().unwrap();
+
+        let mut p_reply = Some(p_srv);
+        assert!(coord.begin_or_wait(&mut p_reply), "first caller must win primary election");
+        assert!(p_reply.is_some(), "primary must retain its reply socket");
+
+        let coord2 = Arc::clone(&coord);
+        let secondary = std::thread::spawn(move || {
+            let mut s_reply = Some(s_srv);
+            assert!(!coord2.begin_or_wait(&mut s_reply), "second caller must register as waiter");
+        });
+
+        // Wait until the secondary caller is registered under the shared lock.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&coord.state).waiters == 0 {
+            assert!(Instant::now() < deadline, "secondary did not register as waiter");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Publish a failure result; primary must wait until secondary finishes sending its reply.
+        coord.finish(Err("VM teardown failed: timed out".to_owned()));
+        let reader = std::thread::spawn(move || read_frame(&mut s_cli).unwrap());
+        coord.wait_waiters(Duration::from_secs(2));
+        secondary.join().unwrap();
+        let (kind, body) = reader.join().unwrap();
+        assert_eq!(kind, b'!');
+        assert_eq!(String::from_utf8(body).unwrap(), "VM teardown failed: timed out");
+    }
+
+    #[test]
+    fn stream_commit_tar_rejects_truncated_archive_and_shutdown_interruption() {
+        let dir = std::env::temp_dir().join(format!("kiri-commit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid empty tar archive (two 512-byte zero blocks from tar::Builder).
+        let mut valid_empty = Vec::new();
+        tar::Builder::new(&mut valid_empty).finish().unwrap();
+        let flag = AtomicBool::new(false);
+        let dest = dir.join("empty.tar");
+        let digest = stream_commit_tar(&mut valid_empty.as_slice(), &dest, &flag).unwrap();
+        assert!(digest.starts_with("sha256:"));
+        assert!(dest.is_file());
+
+        // 2. Valid tar archive with a file entry.
+        let mut valid_file = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut valid_file);
+            let payload = b"hello sandbox";
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(payload.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "hi.txt", &payload[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let dest_ok = dir.join("ok.tar");
+        let digest_ok = stream_commit_tar(&mut valid_file.as_slice(), &dest_ok, &flag).unwrap();
+        assert!(digest_ok.starts_with("sha256:"));
+
+        // 3. Truncated 15-byte archive must fail closed and delete the partial file.
+        let dest_trunc = dir.join("trunc.tar");
+        let err = stream_commit_tar(&mut &b"partial-tar-15!"[..], &dest_trunc, &flag).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!dest_trunc.exists(), "partial commit file must be removed on error");
+
+        // 4. Stream ending while shutting_down is set must fail closed even on zero blocks.
+        flag.store(true, Ordering::Release);
+        let dest_shut = dir.join("shut.tar");
+        let err = stream_commit_tar(&mut valid_file.as_slice(), &dest_shut, &flag).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!dest_shut.exists(), "interrupted commit file must be removed on error");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
