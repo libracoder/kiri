@@ -132,7 +132,7 @@ fn platform(ps: &[kiri_api_proto::containerd::types::Platform]) -> kiri_image::P
     match ps.first() {
         Some(p) if !p.architecture.is_empty() => {
             let os = if p.os.is_empty() || p.os == "darwin" || p.os == "windows" { "linux".to_owned() } else { p.os.clone() };
-            kiri_image::Platform { os, architecture: p.architecture.clone() }
+            kiri_image::Platform::with_variant(os, p.architecture.clone(), (!p.variant.is_empty()).then_some(p.variant.as_str()))
         }
         _ => host,
     }

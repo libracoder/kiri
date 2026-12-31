@@ -234,6 +234,7 @@ fn job(sock: OwnedFd, chan: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Pa
         copy_op::LAYER_UNPACK => layer_unpack(&mut conn, &spec, paths),
         copy_op::LAYER_XATTRS => layer_xattrs(&mut conn, &spec, paths),
         copy_op::PACK_LAYER => pack_layer_job(&mut conn, &spec, paths),
+        copy_op::BINFMT => super::binfmt::serve(&mut conn, &spec),
         _ => {
             let mounts = match enter(&spec, running, paths, &chan) {
                 Ok(m) => m,

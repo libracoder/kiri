@@ -144,14 +144,17 @@ the Mac supports it. It selects `vz` on Intel Macs, on macOS versions earlier th
 
 | Capability | `hvf` | `vz` |
 |------------|-------|------|
-| amd64 containers on Apple silicon | Not supported | Supported through Rosetta |
+| amd64 containers on Apple silicon | Supported through on-demand QEMU 10.2.3 | Supported through Rosetta (faster) or on-demand QEMU |
 | Nested virtualization (`/dev/kvm`) | Not supported | Apple M3 or later, macOS 15 or later |
 | VM network | Userspace NAT (always) | macOS shared NAT by default, userspace NAT optional |
 | Memory returned to macOS | While the VM runs, and when it stops | When the VM stops |
 | Fast cores setting | Supported | No effect |
 
-**To run amd64 containers on Apple silicon, use the `vz` backend with Rosetta
-installed.** Under `hvf`, an amd64 container fails with `exec format error`:
+On `hvf`, running an `amd64`, `386`, or `arm` container or machine downloads a
+SHA-256-verified static QEMU 10.2.3 binary on first use into Kiri's app data
+directory (or reads from `KIRI_QEMU_DIR` in the daemon environment offline) and
+registers it in the guest VM's `binfmt_misc`. For faster `amd64` translation on
+Apple silicon, you can also switch to `vz` with Rosetta installed:
 
 ```sh
 softwareupdate --install-rosetta
@@ -328,11 +331,15 @@ Host folders are shared with the VM over virtiofs.
   includes `docker-credential-osxkeychain` for the macOS Keychain and, on `main`
   **(unreleased)**, `docker-credential-wincred` for Windows Credential Manager.
 - **Foreign architectures**:
-  - Apple silicon: amd64 images run through Rosetta with the `vz` backend only. See
+  - Apple silicon: `amd64` images run through Rosetta on `vz` (never shadowed
+    by QEMU) and through on-demand static QEMU 10.2.3 on `hvf` or `vz` without
+    Rosetta; `386` and `arm` images also run through on-demand QEMU. See
     [macOS VM backends](#macos-vm-backends).
-  - Intel Macs: amd64 images run natively. Images without an amd64 variant are
-    refused.
-  - Linux and WSL 2: foreign images require a registered `binfmt_misc` emulator.
+  - Intel Macs: `amd64` images run natively; `arm64`, `arm`, and `386` images
+    run through on-demand static QEMU 10.2.3 (`KIRI_QEMU_DIR` in the daemon
+    environment overrides the download cache for offline environments).
+  - Linux and WSL 2: foreign images use any host-registered `binfmt_misc`
+    emulator (Kiri does not modify the host kernel's `binfmt_misc`).
 
 ### Insecure registries and mirrors
 
@@ -752,10 +759,14 @@ then restart Kiri:
 
 ## Known issues
 
-### amd64 containers fail with `exec format error` on Apple silicon
+### amd64 or arm64 containers fail to download QEMU or run slowly under `hvf`
 
-The `hvf` backend does not support Rosetta. Select the `vz` backend and install
-Rosetta, as described in [macOS VM backends](#macos-vm-backends).
+On macOS, Kiri downloads static QEMU 10.2.3 binaries on first foreign-arch
+container or build run (verified by SHA-256). Offline hosts can set
+`KIRI_QEMU_DIR` in the daemon environment to a folder containing the static
+`qemu-*` binaries. On Apple silicon, switching to `vz` with Rosetta installed
+provides faster `amd64` translation, as described in
+[macOS VM backends](#macos-vm-backends).
 
 ### USB devices disconnect while a Mac sleeps
 

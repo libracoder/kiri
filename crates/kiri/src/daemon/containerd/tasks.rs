@@ -555,6 +555,9 @@ fn create_inner(ctx: &Ctx, ns: &str, r: CreateTaskRequest, peer: Option<Peer>, o
     }
     // The snapshot's layers, top first, in the guest.
     let layers = ctx.meta.read(ns, |s| if snap.parent.is_empty() { Ok(Vec::new()) } else { super::snapshots::layers_of(s, &snap.parent) }).map_err(status)?;
+    if spec.platform.is_empty() || spec.image_id.is_empty() {
+        resolve_containerd_image_identity(ctx, ns, &mut spec, &layers);
+    }
     // The guest checks what it unpacks against the diffID Kiri computed
     // from the blob; that must be the one this namespace recorded.
     let got = ctx.engine.ensure_layers_of(&layers).map_err(engine_status)?;
@@ -1342,4 +1345,241 @@ impl tasks_server::Tasks for Service {
 /// Hooks the task service into the engine, once.
 pub fn install(ctx: &Ctx) {
     ctx.engine.set_owned_hooks(Arc::new(Hooks(ctx.engine.bus.clone())));
+}
+
+/// Resolves `spec.image_id` and `spec.platform` for containerd/CRI tasks from
+/// the namespace's own image record (`super::images::get`) and stored OCI
+/// manifests/configs so direct containerd clients in non-`moby` namespaces and
+/// full canonical image references (`docker.io/library/...`) get on-demand
+/// multi-arch emulation on macOS.
+fn resolve_containerd_image_identity(ctx: &Ctx, ns: &str, spec: &mut crate::daemon::engine::Spec, layers: &[String]) {
+    let read_cfg_platform = |digest: &str, desc_variant: Option<&str>| -> Option<String> {
+        let bytes = ctx.engine.store.read_config(digest).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let os = v["os"].as_str().filter(|s| !s.is_empty())?;
+        let arch = v["architecture"].as_str().filter(|s| !s.is_empty())?;
+        let variant = v["variant"].as_str().filter(|s| !s.is_empty()).or(desc_variant);
+        Some(kiri_image::format_platform_spec(os, arch, variant))
+    };
+
+    if !spec.image_id.is_empty() {
+        if spec.platform.is_empty()
+            && let Some(p) = read_cfg_platform(&spec.image_id, None)
+        {
+            spec.platform = p;
+        }
+        return;
+    }
+
+    if spec.image.is_empty() {
+        return;
+    }
+
+    if let Some(img_rec) = super::images::get(ctx, ns, &spec.image)
+        && let Some((cfg_digest, plat)) = resolve_manifest_identity(&ctx.engine.store, &img_rec.target.digest, layers, None, 0)
+    {
+        spec.image_id = cfg_digest;
+        if spec.platform.is_empty() {
+            spec.platform = plat;
+        }
+        return;
+    }
+
+    let short = super::moby::short_name(&spec.image);
+    if let Ok(Some((img_id, plat))) = ctx.engine.store.with_images(|imgs| {
+        imgs.iter()
+            .find(|i| i.name == spec.image || i.name == short)
+            .map(|i| (i.config_digest.clone(), i.platform.clone()))
+    }) {
+        spec.image_id = img_id;
+        if spec.platform.is_empty() {
+            spec.platform = read_cfg_platform(&spec.image_id, None).unwrap_or(plat);
+        }
+    }
+}
+
+/// Walks a stored OCI manifest or multi-arch index (`digest`) to find the
+/// `(config_digest, platform)` matching `layers` (or the first valid image
+/// manifest when `layers` is empty).
+fn resolve_manifest_identity(
+    store: &kiri_image::Store,
+    digest: &str,
+    layers: &[String],
+    desc_variant: Option<&str>,
+    depth: usize,
+) -> Option<(String, String)> {
+    resolve_manifest_with_layer_match(store, digest, layers, desc_variant, depth).map(|(c, p, _)| (c, p))
+}
+
+fn resolve_manifest_with_layer_match(
+    store: &kiri_image::Store,
+    digest: &str,
+    layers: &[String],
+    desc_variant: Option<&str>,
+    depth: usize,
+) -> Option<(String, String, bool)> {
+    if depth > kiri_image::oci::MAX_INDEX_DEPTH {
+        return None;
+    }
+    let bytes = store.read_config(digest).ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if let Some(manifests) = doc["manifests"].as_array() {
+        let mut fallback = None;
+        for entry in manifests {
+            let Some(d) = entry["digest"].as_str().filter(|s| !s.is_empty()) else { continue };
+            let ev = entry["platform"]["variant"].as_str().filter(|s| !s.is_empty()).or(desc_variant);
+            if let Some((cfg_d, plat, matched)) = resolve_manifest_with_layer_match(store, d, layers, ev, depth + 1) {
+                if matched {
+                    return Some((cfg_d, plat, true));
+                }
+                if fallback.is_none() {
+                    fallback = Some((cfg_d, plat, false));
+                }
+            }
+        }
+        return fallback;
+    }
+    let cfg_digest = doc["config"]["digest"].as_str().filter(|s| !s.is_empty())?;
+    let cfg_bytes = store.read_config(cfg_digest).ok()?;
+    let cfg: serde_json::Value = serde_json::from_slice(&cfg_bytes).ok()?;
+    let os = cfg["os"].as_str().filter(|s| !s.is_empty())?;
+    let arch = cfg["architecture"].as_str().filter(|s| !s.is_empty())?;
+    let variant = cfg["variant"].as_str().filter(|s| !s.is_empty()).or(desc_variant);
+    let plat = kiri_image::format_platform_spec(os, arch, variant);
+    let manifest_layers: Vec<&str> = doc["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["digest"].as_str())
+        .collect();
+    let matched = !layers.is_empty()
+        && manifest_layers.len() == layers.len()
+        && manifest_layers.iter().rev().zip(layers.iter()).all(|(a, b)| a == b);
+    Some((cfg_digest.to_owned(), plat, matched))
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn containerd_non_moby_namespace_resolves_multiarch_platform_and_config_digest() {
+        let dir = std::env::temp_dir().join(format!("kiri-ctrd-plat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = crate::daemon::engine::boot_without_vm(&dir);
+        let ctx = super::super::Ctx {
+            meta: engine.meta.clone(),
+            engine: engine.clone(),
+            uuid: "test-uuid".into(),
+            cri: crate::daemon::cri::State::open(engine.store.root()),
+            streams: super::super::streaming::Registry::default(),
+            cgroups: super::super::Cgroups::default(),
+            keepers: Arc::new(crate::daemon::keepers::Keepers::default()),
+        };
+
+        let write_blob = |data: &[u8]| -> String {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(data).unwrap();
+            w.finish().unwrap().0
+        };
+
+        let arm_layer = write_blob(b"arm-layer");
+        let amd_layer = write_blob(b"amd-layer");
+        let arm_cfg = write_blob(
+            serde_json::to_vec(&serde_json::json!({"os": "linux", "architecture": "arm64"})).unwrap().as_slice(),
+        );
+        let amd_cfg = write_blob(
+            serde_json::to_vec(&serde_json::json!({"os": "linux", "architecture": "amd64"})).unwrap().as_slice(),
+        );
+        let arm_man = write_blob(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "config": {"digest": arm_cfg, "size": 1},
+                "layers": [{"digest": arm_layer, "size": 1}]
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        let amd_man = write_blob(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "config": {"digest": amd_cfg, "size": 1},
+                "layers": [{"digest": amd_layer, "size": 1}]
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        let index_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [
+                {"digest": arm_man, "size": 1, "platform": {"os": "linux", "architecture": "arm64"}},
+                {"digest": amd_man, "size": 1, "platform": {"os": "linux", "architecture": "amd64"}}
+            ]
+        }))
+        .unwrap();
+        let index_d = write_blob(&index_bytes);
+
+        // Store image ONLY in containerd's "default" namespace (never in Docker's store).
+        let target = crate::daemon::meta::Target {
+            media_type: "application/vnd.oci.image.index.v1+json".into(),
+            digest: index_d,
+            size: index_bytes.len() as i64,
+            annotations: Default::default(),
+        };
+        super::super::images::put(&ctx, "default", "docker.io/library/alpine:latest", target, Default::default(), None, true).unwrap();
+
+        let mut spec = crate::daemon::engine::Spec {
+            image: "docker.io/library/alpine:latest".into(),
+            ..Default::default()
+        };
+        resolve_containerd_image_identity(&ctx, "default", &mut spec, std::slice::from_ref(&amd_layer));
+        assert_eq!(spec.image_id, amd_cfg);
+        assert_eq!(spec.platform, "linux/amd64");
+
+        // Nested OCI index: a non-matching first sub-index must NOT short-circuit
+        // as matched=true ahead of a later sub-index or manifest matching `layers`.
+        let sub_arm = write_blob(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "manifests": [{"digest": arm_man, "size": 1, "platform": {"os": "linux", "architecture": "arm64"}}]
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        let sub_amd = write_blob(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "manifests": [{"digest": amd_man, "size": 1, "platform": {"os": "linux", "architecture": "amd64"}}]
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        let nested_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [
+                {"digest": sub_arm, "size": 1},
+                {"digest": sub_amd, "size": 1}
+            ]
+        }))
+        .unwrap();
+        let nested_d = write_blob(&nested_bytes);
+        let nested_target = crate::daemon::meta::Target {
+            media_type: "application/vnd.oci.image.index.v1+json".into(),
+            digest: nested_d,
+            size: nested_bytes.len() as i64,
+            annotations: Default::default(),
+        };
+        super::super::images::put(&ctx, "default", "docker.io/library/nested:latest", nested_target, Default::default(), None, true).unwrap();
+        let mut nested_spec = crate::daemon::engine::Spec {
+            image: "docker.io/library/nested:latest".into(),
+            ..Default::default()
+        };
+        resolve_containerd_image_identity(&ctx, "default", &mut nested_spec, std::slice::from_ref(&amd_layer));
+        assert_eq!(nested_spec.image_id, amd_cfg);
+        assert_eq!(nested_spec.platform, "linux/amd64");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

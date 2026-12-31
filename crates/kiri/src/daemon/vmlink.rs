@@ -160,6 +160,14 @@ pub struct VmLink {
     /// Layer `digest -> diff_id` confirmed unpacked in this guest instance,
     /// avoiding repeated `LayerQuery` round-trips across `create` and `start`.
     layers: Mutex<HashMap<String, String>>,
+    /// Foreign `binfmt_misc` handler names (`rosetta`, `qemu-x86_64`, `qemu-i386`,
+    /// `qemu-aarch64`, `qemu-arm`) confirmed enabled in this VM boot, plus
+    /// whether the initial live `status` query has completed.
+    #[cfg(target_os = "macos")]
+    binfmt: Mutex<(bool, std::collections::HashSet<String>)>,
+    /// Serializes on-demand `binfmt_misc` queries and registrations on this VM.
+    #[cfg(target_os = "macos")]
+    binfmt_lock: Mutex<()>,
     /// Kept so the VM lives as long as the link. Behind a mutex only so the
     /// link can be shared between threads; nothing touches it after boot.
     _vm: Mutex<Vm>,
@@ -1088,6 +1096,10 @@ impl VmLink {
             rpc,
             store_id,
             layers: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "macos")]
+            binfmt: Mutex::new((false, std::collections::HashSet::new())),
+            #[cfg(target_os = "macos")]
+            binfmt_lock: Mutex::new(()),
             connector: vm.connector(),
             _vm: Mutex::new(vm),
             stop_reason,
@@ -1112,6 +1124,92 @@ impl VmLink {
         if !diff_id.is_empty() {
             self.layers.lock().unwrap_or_else(|e| e.into_inner()).insert(digest.to_owned(), diff_id.to_owned());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_binfmt(&self, name: &str) -> bool {
+        self.binfmt.lock().unwrap_or_else(|e| e.into_inner()).1.contains(name)
+    }
+
+    /// Queries the live guest's `/proc/sys/fs/binfmt_misc` once per VM boot and
+    /// caches the enabled handlers so the host knows whether `rosetta` (or any
+    /// QEMU handler) is actually registered in this running VM rather than
+    /// guessing from host-side `rosetta_installed()`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sync_guest_binfmt(&self) -> io::Result<()> {
+        if self.binfmt.lock().unwrap_or_else(|e| e.into_inner()).0 {
+            return Ok(());
+        }
+        let _guard = self.binfmt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.binfmt.lock().unwrap_or_else(|e| e.into_inner()).0 {
+            return Ok(());
+        }
+        let handlers = self.query_binfmt()?;
+        let mut st = self.binfmt.lock().unwrap_or_else(|e| e.into_inner());
+        for h in handlers {
+            st.1.insert(h);
+        }
+        st.0 = true;
+        Ok(())
+    }
+
+    /// Whether Apple's Rosetta `binfmt_misc` handler is actually enabled inside
+    /// this running VM. Falls back to `kiri_vmm::rosetta_installed()` only when
+    /// talking to an older guest agent that does not recognize `copy_op::BINFMT`
+    /// (which returns either `"unknown copy op"` or `"container status: no such
+    /// container"` before reaching the op match), never on transient transport
+    /// or I/O errors.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn rosetta_active_in_guest(&self) -> io::Result<bool> {
+        match self.sync_guest_binfmt() {
+            Ok(()) => Ok(self.has_binfmt("rosetta")),
+            Err(e) if is_unsupported_binfmt_op_error(&e) => Ok(kiri_vmm::rosetta_installed()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Re-queries the live guest's `/proc/sys/fs/binfmt_misc` handlers and
+    /// updates this VM's cache (used if a cached/offline start checks for
+    /// user-registered emulators added after initial boot).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn refresh_guest_binfmt(&self) -> io::Result<()> {
+        let _guard = self.binfmt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let handlers = self.query_binfmt()?;
+        let mut st = self.binfmt.lock().unwrap_or_else(|e| e.into_inner());
+        st.1.clear();
+        for h in handlers {
+            st.1.insert(h);
+        }
+        st.0 = true;
+        Ok(())
+    }
+
+    /// Streams a static QEMU binary into this VM over `COPY_PORT`
+    /// (`copy_op::BINFMT`), waits for guest kernel `binfmt_misc` registration,
+    /// and caches `name` for the rest of this VM boot.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn install_binfmt(&self, name: &str, binary_path: &Path) -> io::Result<()> {
+        if self.has_binfmt(name) {
+            return Ok(());
+        }
+        let _guard = self.binfmt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.has_binfmt(name) {
+            return Ok(());
+        }
+        let stream = self.connect(kiri_proto::COPY_PORT)?;
+        let mut f = File::from(stream.fd.try_clone()?);
+        install_binfmt_over_stream(&mut f, name, binary_path)?;
+        self.binfmt.lock().unwrap_or_else(|e| e.into_inner()).1.insert(name.to_owned());
+        Ok(())
+    }
+
+    /// Queries enabled `binfmt_misc` handlers in this VM over `COPY_PORT`
+    /// (`copy_op::BINFMT`, `id = "status"`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn query_binfmt(&self) -> io::Result<Vec<String>> {
+        let stream = self.connect(kiri_proto::COPY_PORT)?;
+        let mut f = File::from(stream.fd.try_clone()?);
+        query_binfmt_over_stream(&mut f)
     }
 
     pub(crate) fn pack_layer(&self, digest: &str, out: &mut dyn Write) -> io::Result<u64> {
@@ -1782,6 +1880,107 @@ fn read_frame(conn: &mut File, buf: &mut Vec<u8>) -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
     buf.resize(len.max(HEADER), 0);
     read_exact_blocking(fd, &mut buf[4..])
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn write_all_blocking(fd: std::os::fd::RawFd, buf: &[u8], timeout: std::time::Duration) -> io::Result<()> {
+    write_all_timeout_tracked(fd, buf, timeout).map_err(|we| we.err)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn install_binfmt_over_stream(stream: &mut File, name: &str, binary_path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let timeout = std::time::Duration::from_secs(60);
+    let mut req = Vec::new();
+    kiri_proto::encode_copy::<&str>(
+        &mut req,
+        kiri_proto::copy_op::BINFMT,
+        name,
+        "",
+        kiri_proto::copy_flags::CHUNKED,
+        &[],
+        &[],
+    );
+    write_all_blocking(fd, &req, timeout)?;
+
+    let mut file = File::open(binary_path)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let send_res = (|| -> io::Result<()> {
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            write_all_blocking(fd, &(n as u32).to_le_bytes(), timeout)?;
+            write_all_blocking(fd, &buf[..n], timeout)?;
+        }
+        write_all_blocking(fd, &0u32.to_le_bytes(), timeout)
+    })();
+
+    let mut frame = Vec::new();
+    if let Err(write_err) = send_res {
+        // If the guest rejected the request early (e.g. sandbox mode, unsupported
+        // handler, or bad ELF header) and closed the socket, surface its Error
+        // frame instead of a raw EPIPE / ECONNRESET.
+        if read_frame(stream, &mut frame).is_ok()
+            && let Ok(Msg::Error(e)) = kiri_proto::decode(&frame)
+        {
+            return Err(io::Error::other(e.to_owned()));
+        }
+        return Err(write_err);
+    }
+
+    read_frame(stream, &mut frame)?;
+    match kiri_proto::decode(&frame) {
+        Ok(Msg::CopyDone) => Ok(()),
+        Ok(Msg::Error(e)) => Err(io::Error::other(e.to_owned())),
+        Ok(other) => Err(io::Error::other(format!("expected CopyDone for binfmt {name}, got {other:?}"))),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad binfmt reply: {e:?}"))),
+    }
+}
+
+/// Returns whether a `query_binfmt` error indicates an older guest agent that
+/// does not recognize `copy_op::BINFMT` (either `"unknown copy op"` or
+/// `"container status: no such container"` from entering the legacy container
+/// copy path with `id = "status"`).
+#[cfg(any(target_os = "macos", test))]
+fn is_unsupported_binfmt_op_error(e: &io::Error) -> bool {
+    let msg = e.to_string();
+    msg.contains("unknown copy op") || msg.contains("container status: no such container")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn query_binfmt_over_stream(stream: &mut File) -> io::Result<Vec<String>> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let timeout = std::time::Duration::from_secs(30);
+    let mut req = Vec::new();
+    kiri_proto::encode_copy::<&str>(&mut req, kiri_proto::copy_op::BINFMT, "status", "", 0, &[], &[]);
+    write_all_blocking(fd, &req, timeout)?;
+
+    let mut frame = Vec::new();
+    read_frame(stream, &mut frame)?;
+    match kiri_proto::decode(&frame) {
+        Ok(Msg::CopyDone) => {}
+        Ok(Msg::Error(e)) => return Err(io::Error::other(e.to_owned())),
+        Ok(other) => return Err(io::Error::other(format!("expected CopyDone for binfmt status, got {other:?}"))),
+        Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad binfmt status reply: {e:?}"))),
+    }
+    let mut raw = Vec::new();
+    io::copy(&mut CopyChunks(stream, 0, false).take(4096), &mut raw)?;
+    read_frame(stream, &mut frame)?;
+    match kiri_proto::decode(&frame) {
+        Ok(Msg::CopyDone) => Ok(String::from_utf8_lossy(&raw)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        Ok(Msg::Error(e)) => Err(io::Error::other(e.to_owned())),
+        Ok(other) => Err(io::Error::other(format!("expected trailing CopyDone for binfmt status, got {other:?}"))),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad binfmt status trailer: {e:?}"))),
+    }
 }
 
 #[cfg(test)]
@@ -3007,5 +3206,80 @@ mod tests {
         assert_eq!(parse_agent_timeout_secs(Some("90")), Duration::from_secs(90));
         assert_eq!(parse_agent_timeout_secs(Some(" 120 ")), Duration::from_secs(120));
         assert_eq!(parse_agent_timeout_secs(Some("9999")), Duration::from_secs(MAX_AGENT_TIMEOUT_SECS));
+    }
+
+    #[test]
+    fn binfmt_install_and_status_stream_round_trip() {
+        use std::os::unix::net::UnixStream;
+        let tmp = std::env::temp_dir().join(format!("kiri-vmlink-binfmt-{}", std::process::id()));
+        let payload = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00payload-bytes";
+        std::fs::write(&tmp, payload).unwrap();
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut host = File::from(std::os::fd::OwnedFd::from(a));
+        let mut guest = File::from(std::os::fd::OwnedFd::from(b));
+        let srv = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut guest, &mut frame).unwrap();
+            let Msg::Copy(spec) = kiri_proto::decode(&frame).unwrap() else { panic!("expected Copy") };
+            assert_eq!(spec.op, kiri_proto::copy_op::BINFMT);
+            assert_eq!(spec.id, "qemu-x86_64");
+            assert_ne!(spec.flags & kiri_proto::copy_flags::CHUNKED, 0);
+            let mut got = Vec::new();
+            io::copy(&mut CopyChunks(&mut guest, 0, false), &mut got).unwrap();
+            let mut out = Vec::new();
+            Msg::CopyDone.encode(&mut out);
+            guest.write_all(&out).unwrap();
+            got
+        });
+        install_binfmt_over_stream(&mut host, "qemu-x86_64", &tmp).unwrap();
+        assert_eq!(srv.join().unwrap(), payload);
+        let _ = std::fs::remove_file(&tmp);
+
+        let (a2, b2) = UnixStream::pair().unwrap();
+        let mut host2 = File::from(std::os::fd::OwnedFd::from(a2));
+        let mut guest2 = File::from(std::os::fd::OwnedFd::from(b2));
+        let srv2 = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut guest2, &mut frame).unwrap();
+            let Msg::Copy(spec) = kiri_proto::decode(&frame).unwrap() else { panic!("expected Copy") };
+            assert_eq!((spec.op, spec.id), (kiri_proto::copy_op::BINFMT, "status"));
+            let mut out = Vec::new();
+            Msg::CopyDone.encode(&mut out);
+            guest2.write_all(&out).unwrap();
+            let body = b"rosetta\nqemu-i386\n";
+            guest2.write_all(&(body.len() as u32).to_le_bytes()).unwrap();
+            guest2.write_all(body).unwrap();
+            guest2.write_all(&0u32.to_le_bytes()).unwrap();
+            guest2.write_all(&out).unwrap();
+        });
+        let handlers = query_binfmt_over_stream(&mut host2).unwrap();
+        srv2.join().unwrap();
+        assert_eq!(handlers, vec!["rosetta", "qemu-i386"]);
+
+        // Early guest refusal while streaming a large payload must surface
+        // the guest's Msg::Error rather than EPIPE/ECONNRESET.
+        let big = std::env::temp_dir().join(format!("kiri-vmlink-binfmt-big-{}", std::process::id()));
+        std::fs::write(&big, vec![0x41u8; 2 * 1024 * 1024]).unwrap();
+        let (a3, b3) = UnixStream::pair().unwrap();
+        let mut host3 = File::from(std::os::fd::OwnedFd::from(a3));
+        let mut guest3 = File::from(std::os::fd::OwnedFd::from(b3));
+        let srv3 = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut guest3, &mut frame).unwrap();
+            let mut out = Vec::new();
+            Msg::Error("binfmt registration is disabled inside kiri box sandboxes").encode(&mut out);
+            guest3.write_all(&out).unwrap();
+            drop(guest3);
+        });
+        let err = install_binfmt_over_stream(&mut host3, "qemu-x86_64", &big).unwrap_err();
+        srv3.join().unwrap();
+        let _ = std::fs::remove_file(&big);
+        assert!(err.to_string().contains("disabled inside kiri box sandboxes"), "got: {err}");
+
+        assert!(is_unsupported_binfmt_op_error(&io::Error::other("unknown copy op 17")));
+        assert!(is_unsupported_binfmt_op_error(&io::Error::other("container status: no such container")));
+        assert!(!is_unsupported_binfmt_op_error(&io::Error::new(io::ErrorKind::ConnectionReset, "connection reset by peer")));
+        assert!(!is_unsupported_binfmt_op_error(&io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF")));
     }
 }

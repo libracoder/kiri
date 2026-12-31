@@ -412,3 +412,18 @@ pub const GUEST_FS_TOOLS_X86_64: &[GuestApkFile] = &[
 /// for the GPL-2.0 / LGPL-2.1 user-space filesystem tools in `initramfs.cpio`.
 pub const E2FSPROGS_SOURCE: (&str, &str) = ("1.47.4", "fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b");
 pub const UTIL_LINUX_SOURCE: (&str, &str) = ("2.42.3", "66ac7c0e725278eb2b039e3104f2c91119341d941b41bac7a285c695f940bd57");
+
+/// On-demand static QEMU user-mode emulators from `tonistiigi/binfmt`
+/// (`deploy/v10.2.3-68`), downloaded on first foreign-architecture container
+/// or build run on macOS (Apple Silicon HVF `amd64`/`386`/`arm`, Intel Mac
+/// `arm64`/`arm`/`386`), verified against SHA-256 before extraction.
+pub const QEMU_VERSION: &str = "10.2.3";
+pub const QEMU_RELEASE_TAG: &str = "deploy/v10.2.3-68";
+pub const QEMU_LINUX_ARM64: (&str, &str) = (QEMU_VERSION, "ca19f8d202b977904f70fa6464b5ef9439740951d40f89730d2f2981f853bfaa");
+pub const QEMU_LINUX_AMD64: (&str, &str) = (QEMU_VERSION, "8e7d8f4c0c7809fc3fea0085199fd6b16f671e7c73d9bf6bec711e1cb535920a");
+
+pub fn qemu_url(version: &str, linux_go_arch: &str) -> String {
+    format!(
+        "https://github.com/tonistiigi/binfmt/releases/download/{QEMU_RELEASE_TAG}/qemu_v{version}_linux-{linux_go_arch}.tar.gz"
+    )
+}

@@ -55,8 +55,9 @@ When you write a check:
 - If the correct result differs by system, such as the default bridge's nameserver, state
   the expected result for each one.
 
-On macOS, amd64 container checks are skipped under the `hvf` backend, which does not
-support Rosetta. To run them, start the daemon with `KIRI_VMM=vz`.
+On macOS, amd64 containers run through Rosetta under `vz` and through on-demand
+static QEMU 10.2.3 under `hvf`. To test the Rosetta path specifically, start the
+daemon with `KIRI_VMM=vz`.
 
 ### Test images
 

@@ -1010,6 +1010,10 @@ pub struct RestartPolicy {
 pub struct Spec {
     pub image: String,
     pub image_id: String,
+    /// OCI platform of the image (`linux/amd64`, `linux/arm64`, `linux/arm/v7`, ...),
+    /// preserved so on-demand multi-arch emulation works even after image untagging.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub platform: String,
     pub entrypoint: Vec<String>,
     pub cmd: Vec<String>,
     pub env: Vec<String>,
@@ -7653,7 +7657,7 @@ impl Engine {
     pub(super) fn image_pinned_for_platform(
         &self,
         name: &str,
-        platform: Option<&(String, String, Option<String>)>,
+        platform: Option<&kiri_image::Platform>,
     ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>)>> {
         self.pinned(|images| image_named_for_platform(images, name, platform))
     }
@@ -7661,7 +7665,7 @@ impl Engine {
     pub(super) fn image_pinned_with_layers_for_platform(
         &self,
         name: &str,
-        platform: Option<&(String, String, Option<String>)>,
+        platform: Option<&kiri_image::Platform>,
     ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>, LayerPin<'_>)>> {
         self.store.with_images(|images| {
             let image = image_named_for_platform(images, name, platform)?;
@@ -8661,8 +8665,9 @@ impl Engine {
             if reason != Start::User && (self.is_stopped() || self.parking.load(std::sync::atomic::Ordering::SeqCst)) {
                 return Err(Error::Io(io::Error::new(io::ErrorKind::WouldBlock, STOPPED)));
             }
-            c.link
+            (c.link, c.spec.platform.clone(), c.spec.image_id.clone(), c.spec.image.clone())
         };
+        let (link, spec_platform, spec_image_id, spec_image) = link;
         drop(_starting);
         let _awake = self.hold_awake();
         // Retirement and boot own no container lock. A manual action can
@@ -8672,11 +8677,34 @@ impl Engine {
         } else {
             self.link_of(link)
         };
+        // Prepare on-demand multi-arch QEMU BEFORE acquiring the container's
+        // lifecycle lock so a first-time download never blocks stop/kill/rm.
+        #[cfg(target_os = "macos")]
+        let emu_err = if let Ok(ContainerLink::Vm(ref agent_vm)) = prepared {
+            let platform = self.resolve_container_platform(&spec_platform, &spec_image_id, &spec_image);
+            if !platform.is_empty() {
+                super::qemu::ensure_for_platform(agent_vm, &platform).err()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = (&spec_platform, &spec_image_id, &spec_image);
         let starting = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         if *starting != generation {
             // Removed meanwhile: "No such container", as on Docker.
             self.resolve(key)?;
             return Err(Error::Conflict("container start was canceled".into()));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(e) = emu_err {
+            if reason != Start::VmRecovery {
+                let (id, spec) = self.with(key, |c| (c.id.clone(), c.spec.clone()))?;
+                self.fail_start(&id, &spec, &e);
+            }
+            return Err(e);
         }
         let vm = match prepared {
             Ok(vm) => vm,
@@ -10124,6 +10152,64 @@ impl Engine {
             Ok(kiri_proto::Msg::Error(m)) => Err(Error::BadRequest(m.to_owned())),
             other => Err(Error::Io(io::Error::other(format!("unexpected reply: {other:?}")))),
         }
+    }
+
+    /// Resolves a container's actual OCI platform, preferring the stored image
+    /// config blob (`os`/`architecture`/`variant`) so even pre-existing
+    /// single-manifest images whose stored `image.platform` was misrecorded
+    /// still get on-demand emulation on macOS.
+    #[cfg(target_os = "macos")]
+    fn resolve_container_platform(&self, spec_platform: &str, image_id: &str, image_name: &str) -> String {
+        let from_config = |digest: &str| -> Option<String> {
+            if digest.is_empty() {
+                return None;
+            }
+            let bytes = self.store.read_config(digest).ok()?;
+            let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            let os = v["os"].as_str().filter(|s| !s.is_empty())?;
+            let arch = v["architecture"].as_str().filter(|s| !s.is_empty())?;
+            let variant = v["variant"].as_str().filter(|s| !s.is_empty());
+            Some(kiri_image::format_platform_spec(os, arch, variant))
+        };
+        if let Some(p) = from_config(image_id) {
+            return p;
+        }
+        if !spec_platform.is_empty() {
+            return spec_platform.to_owned();
+        }
+        self.store
+            .with_images(|imgs| {
+                imgs.iter()
+                    .find(|i| (!image_id.is_empty() && i.config_digest == image_id) || (!image_name.is_empty() && i.name == image_name))
+                    .map(|i| from_config(&i.config_digest).unwrap_or_else(|| i.platform.clone()))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// Ensures on-demand multi-arch emulation is registered in the macOS VM
+    /// for each platform in `platforms` before executing build steps.
+    pub(crate) fn ensure_emulation_for_platforms(&self, platforms: &[String]) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        {
+            self.sync_vmm_if_asleep();
+            let host_arch = std::env::consts::ARCH;
+            let may_need_qemu = platforms
+                .iter()
+                .any(|p| matches!(super::qemu::need_for_platform(p, host_arch, false), super::qemu::EmulationNeed::Qemu(_)));
+            if !may_need_qemu {
+                return Ok(());
+            }
+            let _awake = self.hold_awake();
+            let vm = self.vm()?;
+            for p in platforms {
+                super::qemu::ensure_for_platform(&vm, p)?;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = platforms;
+        Ok(())
     }
 
     /// Commits staged build layers (`+digest`) with one `syncfs` barrier and/or
@@ -12655,16 +12741,18 @@ fn image_is(i: &Image, name: &str, short: &str, reference: Option<&kiri_image::R
 fn image_named_for_platform(
     images: &[Image],
     name: &str,
-    platform: Option<&(String, String, Option<String>)>,
+    platform: Option<&kiri_image::Platform>,
 ) -> Option<Image> {
     match platform {
         None => image_named(images.to_vec(), name),
         Some(wanted) => {
-            let matching: Vec<Image> = images
+            let mut ranked: Vec<(u8, usize, Image)> = images
                 .iter()
-                .filter(|i| kiri_image::Platform::matches_spec(&i.platform, wanted))
-                .cloned()
+                .enumerate()
+                .filter_map(|(idx, i)| Some((wanted.match_rank(&i.platform)?, idx, i.clone())))
                 .collect();
+            ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+            let matching: Vec<Image> = ranked.into_iter().map(|(_, _, i)| i).collect();
             image_named(matching, name)
         }
     }
@@ -20021,6 +20109,7 @@ mod volume_remove_tests {
         let spec = Spec {
             image: "registry.example.com/team/service:1.2.3".into(),
             image_id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            platform: String::new(),
             entrypoint: vec!["/usr/local/bin/entrypoint".into(), "--strict".into()],
             cmd: vec!["serve".into(), "--port=8080".into()],
             env: vec!["RUST_LOG=info".into(), "APP_ENV=production".into()],

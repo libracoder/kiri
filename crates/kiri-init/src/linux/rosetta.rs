@@ -47,6 +47,11 @@ pub fn set_registered() {
     REGISTERED.store(true, Ordering::Relaxed);
 }
 
+/// Whether Rosetta was registered in this guest's `binfmt_misc` at boot.
+pub fn is_registered() -> bool {
+    REGISTERED.load(Ordering::Relaxed)
+}
+
 /// The line written to `/proc/sys/fs/binfmt_misc/register`. `F` opens the
 /// interpreter now, so it works inside every container's mounts. `P` keeps
 /// the original argv[0], including the leading dash for a login shell.

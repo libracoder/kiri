@@ -55,8 +55,8 @@ This produces:
 - `Kiri-<version>-x86_64.dmg` and `.tar.gz`, with the feed `latest-mac-x86_64.json`
 
 Kiri ships one app per architecture, because a universal app would contain two copies of
-the Docker tools. Intel Macs run amd64 images natively and refuse images without an amd64
-variant.
+the Docker tools. Intel Macs run amd64 images natively and emulate `arm64`, `arm`, and
+`386` images via on-demand static QEMU 10.2.3.
 
 ### Windows
 
@@ -102,8 +102,8 @@ KIRI_VMM=vz ./target/release/kiri daemon    # Virtualization.framework
 ```
 
 `KIRI_VMM` overrides the `vmm` key in `~/.kiri/vm.json`. `kiri vm status` prints the
-configured and running backends. `tests/e2e.sh` skips amd64 container checks under
-`hvf`, which does not support Rosetta. See
+configured and running backends. On Apple silicon, `amd64` containers run via on-demand
+static QEMU 10.2.3 under `hvf` and via Rosetta under `vz`. See
 [macOS VM backends](features.md#macos-vm-backends) for the selection rules.
 
 ### VM disk and swap

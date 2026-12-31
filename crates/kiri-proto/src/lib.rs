@@ -888,6 +888,18 @@ pub mod copy_op {
     /// it, with `peer_open` flags; `CopyDone` (or `Error`), then the bytes
     /// both ways until either side closes.
     pub const PEER_OPEN: u8 = 16;
+    /// VM-only on-demand multi-arch `binfmt_misc` handler installation and
+    /// status query. With `id = "status"` (no body), answers `CopyDone`,
+    /// chunked newline-separated enabled handler names (`len: u32 LE | bytes`,
+    /// `0u32`), then `CopyDone`. With `id` in `qemu-x86_64`, `qemu-i386`,
+    /// `qemu-aarch64`, `qemu-arm` and `copy_flags::CHUNKED`, streams the
+    /// static interpreter binary (`len: u32 LE | bytes`, `0u32`), validates
+    /// ELF magic and native guest machine, installs atomically under
+    /// `/run/kiri/binfmt/`, registers in `/proc/sys/fs/binfmt_misc/register`
+    /// with `PF` flags (never shadowing an active `rosetta` handler), and
+    /// answers `CopyDone` (or `Error`). Refused on Linux hosts and in sandbox
+    /// mode.
+    pub const BINFMT: u8 = 17;
 }
 
 pub mod peer_open {
@@ -2871,6 +2883,13 @@ mod tests {
         encode_copy::<&str>(&mut copy_buf, copy_op::PACK_LAYER, "sha256:0123", "", 0, &[], &[]);
         let Msg::Copy(spec) = decode(&copy_buf).unwrap() else { panic!() };
         assert_eq!((spec.op, spec.id, spec.path, spec.flags, spec.storage_bytes), (copy_op::PACK_LAYER, "sha256:0123", "", 0, 0));
+
+        // copy_op::BINFMT Copy frame round-trip.
+        assert_eq!(copy_op::BINFMT, 17);
+        let mut binfmt_buf = Vec::new();
+        encode_copy::<&str>(&mut binfmt_buf, copy_op::BINFMT, "qemu-x86_64", "", copy_flags::CHUNKED, &[], &[]);
+        let Msg::Copy(bspec) = decode(&binfmt_buf).unwrap() else { panic!() };
+        assert_eq!((bspec.op, bspec.id, bspec.path, bspec.flags), (copy_op::BINFMT, "qemu-x86_64", "", copy_flags::CHUNKED));
 
         // Copy frame with non-zero storage_bytes round-trips through encode/decode.
         let mut sized_buf = Vec::new();

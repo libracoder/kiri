@@ -788,26 +788,16 @@ fn go_arch() -> &'static str {
     }
 }
 
-/// On an Intel Mac the VM is x86-64 and there is no Rosetta for Linux:
-/// amd64 images run natively, and Kiri does not emulate Arm (no qemu), so
-/// an image with no amd64 build is refused with the reason rather than
-/// failing later with `exec format error`. `None` elsewhere, and when
-/// `platforms` has a linux/amd64 one.
+/// On macOS, Kiri runs native Linux images directly, amd64 through Rosetta on
+/// Apple Silicon VZ, and foreign supported Linux architectures (`amd64`, `386`,
+/// `arm64`, `arm`) through on-demand static QEMU 10.2.3. Refuse only images
+/// with no platform Kiri can run so the caller gets a clear error instead of
+/// `exec format error`.
 fn intel_mac_refusal(image: &str, platforms: &[String]) -> Option<String> {
-    if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    if !cfg!(target_os = "macos") {
         return None;
     }
-    amd64_only_refusal(image, platforms)
-}
-
-fn amd64_only_refusal(image: &str, platforms: &[String]) -> Option<String> {
-    if platforms.iter().any(|p| p == "linux/amd64" || p.starts_with("linux/amd64/")) {
-        return None;
-    }
-    let built = if platforms.is_empty() { "no platform Kiri can run".to_owned() } else { platforms.join(", ") };
-    Some(format!(
-        "{image} is built for {built}, and this Intel Mac runs linux/amd64 images (Kiri does not emulate Arm): use an image with a linux/amd64 build"
-    ))
+    super::qemu::mac_unsupported_refusal_for(image, platforms, std::env::consts::ARCH)
 }
 
 fn hvf_amd64_pull_hint(backend: &str, wanted: &Platform, platforms: &[String]) -> Option<&'static str> {
@@ -821,7 +811,7 @@ fn hvf_amd64_pull_hint_for(backend: &str, wanted: &Platform, platforms: &[String
     let has_amd64 = platforms.iter().any(|p| p == "linux/amd64" || p.starts_with("linux/amd64/"));
     let has_arm64 = platforms.iter().any(|p| p == "linux/arm64" || p.starts_with("linux/arm64/"));
     if backend == "hvf" && wanted.os == "linux" && wanted.architecture == "arm64" && has_amd64 && !has_arm64 {
-        Some("Apple Silicon amd64 emulation requires Rosetta on the vz backend: run `kiri vm set --vmm vz && kiri engine restart`")
+        Some("For faster Rosetta translation instead of QEMU on Apple Silicon, switch to vz: `kiri vm set --vmm vz && kiri engine restart`")
     } else {
         None
     }
@@ -1451,7 +1441,12 @@ fn platform_value(v: &Value) -> Option<Platform> {
     }
     let arch = v["architecture"].as_str().filter(|s| !s.is_empty())?;
     let os = v["os"].as_str().filter(|s| !s.is_empty()).unwrap_or("linux");
-    Platform::parse(&format!("{os}/{arch}"))
+    let variant = v["variant"].as_str().filter(|s| !s.is_empty());
+    let spec = match variant {
+        Some(var) => format!("{os}/{arch}/{var}"),
+        None => format!("{os}/{arch}"),
+    };
+    Platform::parse(&spec)
 }
 
 /// Platforms asked for by `POST /images/load?platform=...`, accepting both
@@ -1668,22 +1663,12 @@ fn tar_header(block: &[u8]) -> bool {
     want == Some(sum)
 }
 
-fn platform_spec_value(v: &Value) -> Option<(String, String, Option<String>)> {
-    if let Some(s) = v.as_str() {
-        return Platform::parse_with_variant(s);
-    }
-    let arch = v["architecture"].as_str().filter(|s| !s.is_empty())?;
-    let os = v["os"].as_str().filter(|s| !s.is_empty()).unwrap_or("linux");
-    let variant = v["variant"].as_str().filter(|s| !s.is_empty());
-    Some(kiri_image::registry::normalize_platform_spec(os, arch, variant))
-}
-
 /// Platform asked for by a `platform` query parameter (`docker save
 /// --platform`, `docker history --platform`). Docker API v1.48 accepts at
 /// most a single platform (JSON `ocispec.Platform` object or
 /// `os/arch[/variant]` string) and rejects repeated `platform` query
 /// parameters or multi-platform arrays.
-pub(super) fn parse_platform_query(req: &Request) -> Result<Option<(String, String, Option<String>)>, Error> {
+pub(super) fn parse_platform_query(req: &Request) -> Result<Option<Platform>, Error> {
     let raw_params: Vec<&str> = req.queries("platform").collect();
     if raw_params.len() > 1 {
         return Err(Error::BadRequest("invalid platform: multiple platform parameters are not supported".into()));
@@ -1700,12 +1685,12 @@ pub(super) fn parse_platform_query(req: &Request) -> Result<Option<(String, Stri
         if list.len() != 1 {
             return Err(Error::BadRequest(format!("invalid platform: {raw}")));
         }
-        platform_spec_value(&list[0]).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
+        platform_value(&list[0]).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
     } else if trimmed.starts_with('{') {
         let v: Value = serde_json::from_str(trimmed).map_err(|_| Error::BadRequest(format!("invalid platform: {raw}")))?;
-        platform_spec_value(&v).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
+        platform_value(&v).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
     } else {
-        Platform::parse_with_variant(trimmed).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
+        Platform::parse(trimmed).map(Some).ok_or_else(|| Error::BadRequest(format!("invalid platform: {raw}")))
     }
 }
 
@@ -2444,13 +2429,35 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
     let tee_owner = engine.pull_tee(!loopback);
     let tee = tee_owner.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee);
     let mut result = client.pull_tee(&engine.store, reference, wanted, &on_progress, &job.cancel, tee);
-    // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
+    // An image built only for a foreign architecture supported by Rosetta,
+    // on-demand QEMU (macOS), or host binfmt_misc (Linux/WSL 2) falls back
+    // automatically when the caller did not pin `--platform`.
     if let Err(kiri_image::registry::Error::NoPlatform { available, .. }) = &result {
         engine.sync_vmm_if_asleep();
-        let amd64 = Platform { os: "linux".into(), architecture: "amd64".into() };
-        if req.query("platform").is_none_or(str::is_empty) && *wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && amd64_runs() {
-            line(json!({"status": format!("{} has no {wanted} image; using linux/amd64 through Rosetta", reference.short())}));
-            result = client.pull_tee(&engine.store, reference, &amd64, &on_progress, &job.cancel, tee);
+        if req.query("platform").is_none_or(str::is_empty) {
+            if cfg!(target_os = "macos") {
+                if let Some((fallback, via)) = super::qemu::mac_pull_fallback_for(
+                    wanted,
+                    available,
+                    std::env::consts::ARCH,
+                    kiri_vmm::rosetta_installed(),
+                ) {
+                    let mut note = format!("{} has no {wanted} image; using {fallback} through {via}", reference.short());
+                    if via != "Rosetta"
+                        && let Some(tip) = hvf_amd64_pull_hint(engine.vmm_backend(), wanted, available)
+                    {
+                        note = format!("{note} ({tip})");
+                    }
+                    line(json!({"status": note}));
+                    result = client.pull_tee(&engine.store, reference, &fallback, &on_progress, &job.cancel, tee);
+                }
+            } else {
+                let amd64 = Platform::new("linux", "amd64");
+                if *wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && amd64_runs() {
+                    line(json!({"status": format!("{} has no {wanted} image; using linux/amd64 through Rosetta", reference.short())}));
+                    result = client.pull_tee(&engine.store, reference, &amd64, &on_progress, &job.cancel, tee);
+                }
+            }
         }
     }
     // Release stream-unpack guards and layer pins right after `pull_tee` has
@@ -2473,10 +2480,10 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
             crate::diag::warn!("image pull failed", image = reference.short(), error = e);
             let mut message = e.to_string();
             if let kiri_image::registry::Error::NoPlatform { available, .. } = &e {
-                if let Some(why) = intel_mac_refusal(&reference.short(), available) {
+                if req.query("platform").is_none_or(str::is_empty)
+                    && let Some(why) = intel_mac_refusal(&reference.short(), available)
+                {
                     message = why;
-                } else if let Some(why) = hvf_amd64_pull_hint(engine.vmm_backend(), wanted, available) {
-                    message = format!("{message}. {why}");
                 }
             }
             let eff = super::proxy::effective();
@@ -5322,21 +5329,26 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         parse_signal(s)?;
     }
 
-    let (image, _blob_pins, _layer_pin) = engine
-        .image_pinned_with_layers(image_name)?
-        .ok_or_else(|| Error::NotFound(format!("No such image: {image_name}")))?;
-    if let Some(why) = intel_mac_refusal(image_name, std::slice::from_ref(&image.platform)) {
-        return Err(Error::BadRequest(why));
-    }
     // A local image for another platform is not the one asked for: the CLI
-    // pulls the right one when told there is none.
-    if let Some(raw_p) = req.query("platform").filter(|p| !p.is_empty())
-        && let Some(spec) = Platform::parse_with_variant(raw_p)
-    {
-        if !Platform::matches_spec(&image.platform, &spec) {
-            return Err(Error::NotFound(format!("No such image: {image_name} for {raw_p}")));
+    // pulls the right one when told there is none. Compatible variants (e.g.
+    // amd64/v2 for linux/amd64, arm64/v9 for linux/arm64, arm/v6 for
+    // linux/arm/v7) match consistently with pull ranking, and filtering during
+    // lookup lets a later compatible image win when multiple local images share
+    // an index digest.
+    let raw_platform = req.query("platform").filter(|p| !p.is_empty());
+    let want_platform = raw_platform.and_then(Platform::parse);
+    let (image, _blob_pins, _layer_pin) = match engine.image_pinned_with_layers_for_platform(image_name, want_platform.as_ref())? {
+        Some(found) => found,
+        None => {
+            if let Some(raw_p) = raw_platform
+                && want_platform.is_some()
+                && engine.image_pinned_with_layers(image_name)?.is_some()
+            {
+                return Err(Error::NotFound(format!("No such image: {image_name} for {raw_p}")));
+            }
+            return Err(Error::NotFound(format!("No such image: {image_name}")));
         }
-    }
+    };
     // The image's own config, for what Kiri's image model does not keep.
     let image_cfg = image_config_json(engine, &image.config_digest);
     // Checked before mounts, which may create volumes.
@@ -5403,9 +5415,27 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         env.retain(|x| x.split('=').next() != Some(key.as_str()));
         env.push(e);
     }
+    let resolved_platform = match (
+        image_cfg["os"].as_str().filter(|s| !s.is_empty()),
+        image_cfg["architecture"].as_str().filter(|s| !s.is_empty()),
+    ) {
+        (Some(os), Some(arch)) => {
+            let cfg_var = image_cfg["variant"].as_str().filter(|s| !s.is_empty());
+            let fallback_var = if cfg_var.is_none() {
+                kiri_image::Platform::parse(&image.platform)
+                    .filter(|p| p.os.eq_ignore_ascii_case(os) && p.architecture.eq_ignore_ascii_case(arch))
+                    .and_then(|p| p.variant)
+            } else {
+                None
+            };
+            kiri_image::format_platform_spec(os, arch, cfg_var.or(fallback_var.as_deref()))
+        }
+        _ => image.platform.clone(),
+    };
     let spec = Spec {
         image: image_name.to_owned(),
         image_id: image.config_digest.clone(),
+        platform: resolved_platform,
         volume_layers: Vec::new(),
         entrypoint,
         cmd,
@@ -10220,13 +10250,16 @@ mod tests {
     #[test]
     fn intel_macs_refuse_images_without_amd64() {
         let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(amd64_only_refusal("alpine", &p(&["linux/amd64"])), None);
-        assert_eq!(amd64_only_refusal("x", &p(&["linux/arm64", "linux/amd64/v3"])), None);
-        let why = amd64_only_refusal("arm-only:1", &p(&["linux/arm64", "linux/arm/v7"])).unwrap();
-        assert!(why.starts_with("arm-only:1 is built for linux/arm64, linux/arm/v7, and this Intel Mac runs linux/amd64"), "{why}");
-        // Everywhere but an Intel Mac this never refuses.
-        if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-            assert_eq!(intel_mac_refusal("arm-only", &p(&["linux/arm64"])), None);
+        // With on-demand static QEMU 10.2.3, Intel Macs run amd64 natively and
+        // emulate arm64, arm, and 386 (#59, #116); only unsupported platforms
+        // such as s390x or windows/amd64 are refused.
+        assert_eq!(super::super::qemu::mac_unsupported_refusal_for("alpine", &p(&["linux/amd64"]), "x86_64"), None);
+        assert_eq!(super::super::qemu::mac_unsupported_refusal_for("arm-only:1", &p(&["linux/arm64", "linux/arm/v7"]), "x86_64"), None);
+        assert_eq!(super::super::qemu::mac_unsupported_refusal_for("x", &p(&["linux/arm64", "linux/amd64/v3"]), "x86_64"), None);
+        let why = super::super::qemu::mac_unsupported_refusal_for("z:1", &p(&["linux/s390x"]), "x86_64").unwrap();
+        assert!(why.contains("linux/s390x") && why.contains("Intel Mac"), "{why}");
+        if !cfg!(target_os = "macos") {
+            assert_eq!(intel_mac_refusal("z:1", &p(&["linux/s390x"])), None);
         }
     }
 
@@ -14583,8 +14616,8 @@ mod ps_port_filter_tests {
         assert!(!super::is_ryuk_container(&json!({"Image": "testcontainers/ryuk-helper:1", "Labels": {}})));
         assert!(!super::is_ryuk_container(&json!({"Image": "nginx:alpine", "Labels": {}})));
 
-        let arm64_want = kiri_image::Platform { os: "linux".into(), architecture: "arm64".into() };
-        let amd64_want = kiri_image::Platform { os: "linux".into(), architecture: "amd64".into() };
+        let arm64_want = kiri_image::Platform::new("linux", "arm64");
+        let amd64_want = kiri_image::Platform::new("linux", "amd64");
         let amd64 = vec!["linux/amd64".to_owned()];
         let both = vec!["linux/amd64".to_owned(), "linux/arm64".to_owned()];
         let arm64 = vec!["linux/arm64".to_owned()];
@@ -14727,5 +14760,115 @@ mod ps_port_filter_tests {
         ] {
             assert!(super::parse_storage_opt(&bad).is_err(), "{bad} must be rejected");
         }
+    }
+
+    #[test]
+    fn platform_value_preserves_json_variant() {
+        let p = super::platform_value(&json!({"os": "linux", "architecture": "arm", "variant": "v6"})).unwrap();
+        assert_eq!(p.os, "linux");
+        assert_eq!(p.architecture, "arm");
+        assert_eq!(p.variant.as_deref(), Some("v6"));
+        assert_eq!(p.to_string(), "linux/arm/v6");
+
+        // Explicit amd64/v1 stays explicit so it matches baseline amd64 and
+        // rejects amd64/v3 rather than losing the baseline constraint.
+        let p2 = super::platform_value(&json!({"os": "linux", "architecture": "amd64", "variant": "v1"})).unwrap();
+        assert_eq!(p2.variant.as_deref(), Some("v1"));
+        assert_eq!(p2.match_rank("linux/amd64"), Some(0));
+        assert_eq!(p2.match_rank("linux/amd64/v3"), None);
+
+        // End-to-end create accepts compatible-variant local images
+        // (amd64/v2 for linux/amd64, arm64/v9 for linux/arm64, arm/v6 for
+        // linux/arm/v7) and still rejects incompatible explicit variants
+        // (arm/v7 for linux/arm/v6, amd64/v2 for linux/amd64/v1).
+        let dir = std::env::temp_dir().join(format!("kiri-create-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&dir);
+        engine.skip_prepare_layers_for_test();
+        let put_img = |name: &str, platform: &str, arch: &str, var: Option<&str>| {
+            let mut w_l = engine.store.ingest().unwrap();
+            std::io::Write::write_all(&mut w_l, platform.as_bytes()).unwrap();
+            let (layer_digest, layer_size) = w_l.finish().unwrap();
+            let mut cfg_obj = json!({
+                "created": "2026-01-01T00:00:00Z",
+                "os": "linux",
+                "architecture": arch,
+                "config": {"Cmd": ["sh"]},
+                "rootfs": {"type": "layers", "diff_ids": [&layer_digest]},
+            });
+            if let Some(v) = var {
+                cfg_obj["variant"] = json!(v);
+            }
+            let cfg_bytes = serde_json::to_vec(&cfg_obj).unwrap();
+            let mut w = engine.store.ingest().unwrap();
+            std::io::Write::write_all(&mut w, &cfg_bytes).unwrap();
+            let (cfg_digest, _) = w.finish().unwrap();
+            let mut img = kiri_image::archive::from_config(
+                name.to_owned(),
+                &cfg_digest,
+                &cfg_obj,
+                vec![kiri_image::Layer::new(layer_digest, layer_size, "application/vnd.oci.image.layer.v1.tar".into())],
+            );
+            img.platform = platform.into();
+            engine.store.put_image(img).unwrap();
+        };
+        put_img("compat/v2:1", "linux/amd64/v2", "amd64", Some("v2"));
+        put_img("compat/v9:1", "linux/arm64/v9", "arm64", Some("v9"));
+        put_img("compat/v6:1", "linux/arm/v6", "arm", Some("v6"));
+        put_img("compat/v7:1", "linux/arm/v7", "arm", Some("v7"));
+
+        let try_create = |img: &str, plat: &str| {
+            let req = Request::internal(
+                "POST",
+                "/containers/create",
+                &[("platform", plat)],
+                serde_json::to_vec(&json!({"Image": img, "Cmd": ["sh"]})).unwrap(),
+            );
+            super::create(&req, &engine)
+        };
+        assert!(try_create("compat/v2:1", "linux/amd64").is_ok());
+        assert!(try_create("compat/v9:1", "linux/arm64").is_ok());
+        assert!(try_create("compat/v6:1", "linux/arm/v7").is_ok());
+        assert!(try_create("compat/v6:1", "linux/arm").is_ok());
+        assert!(matches!(try_create("compat/v7:1", "linux/arm/v6"), Err(super::Error::NotFound(_))));
+        assert!(matches!(try_create("compat/v2:1", "linux/amd64/v1"), Err(super::Error::NotFound(_))));
+
+        // Two local images sharing an index_digest: create with ?platform= must
+        // select the matching platform even when the other platform appears first.
+        let shared_index = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for (name, platform, arch) in [
+            ("shared/idx:arm64", "linux/arm64", "arm64"),
+            ("shared/idx:amd64", "linux/amd64", "amd64"),
+        ] {
+            let mut w_l = engine.store.ingest().unwrap();
+            std::io::Write::write_all(&mut w_l, name.as_bytes()).unwrap();
+            let (layer_digest, layer_size) = w_l.finish().unwrap();
+            let cfg_obj = json!({
+                "created": "2026-01-01T00:00:00Z",
+                "os": "linux",
+                "architecture": arch,
+                "config": {"Cmd": ["sh"]},
+                "rootfs": {"type": "layers", "diff_ids": [&layer_digest]},
+            });
+            let cfg_bytes = serde_json::to_vec(&cfg_obj).unwrap();
+            let mut w = engine.store.ingest().unwrap();
+            std::io::Write::write_all(&mut w, &cfg_bytes).unwrap();
+            let (cfg_digest, _) = w.finish().unwrap();
+            let mut img = kiri_image::archive::from_config(
+                name.to_owned(),
+                &cfg_digest,
+                &cfg_obj,
+                vec![kiri_image::Layer::new(layer_digest, layer_size, "application/vnd.oci.image.layer.v1.tar".into())],
+            );
+            img.platform = platform.into();
+            img.index_digest = Some(shared_index.into());
+            engine.store.put_image(img).unwrap();
+        }
+        assert!(try_create(&format!("shared/idx@{shared_index}"), "linux/amd64").is_ok());
+        assert!(try_create(&format!("shared/idx@{shared_index}"), "linux/arm64").is_ok());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

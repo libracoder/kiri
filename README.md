@@ -120,7 +120,7 @@ docker, compose ──┘                       owns the VM              clone3 
 |---|---|---|
 | Framework | Hypervisor.framework (Kiri's own VMM) | Apple Virtualization.framework |
 | Default on `main` **(unreleased)** | Apple silicon with macOS 15 or later | Intel Macs, macOS earlier than 15, or nested virtualization enabled |
-| amd64 images on Apple silicon | Not supported | Supported through Rosetta |
+| amd64 images on Apple silicon | Supported through on-demand QEMU 10.2.3 | Supported through Rosetta (faster) or on-demand QEMU |
 | Nested virtualization (`/dev/kvm`) | Not supported | Apple M3 or later, macOS 15 or later |
 | VM network | Kiri userspace NAT (always) | macOS shared NAT by default, userspace NAT optional |
 | Memory returned to macOS | While the VM runs (virtio balloon) and when it stops | When the VM stops |
@@ -208,7 +208,7 @@ Kiri starts containers 8x faster than Docker Desktop via `docker run` on macOS. 
 
 ## Limitations
 
-- **amd64 on Apple silicon (`hvf`)**: `hvf` does not support Rosetta, so amd64 containers fail with `exec format error`. Switch to `vz` (`kiri vm set --vmm vz && kiri engine restart`) with Rosetta installed. Intel Macs refuse images without an amd64 variant.
+- **Foreign architectures on macOS**: Apple silicon `vz` translates `amd64` through Rosetta (faster); Apple silicon `hvf` (`amd64`, `386`, `arm`) and Intel Macs (`arm64`, `arm`, `386`) download a SHA-256-verified static QEMU 10.2.3 binary on first use (or read `KIRI_QEMU_DIR` in the daemon environment offline). Switch to `vz` (`kiri vm set --vmm vz && kiri engine restart`) with Rosetta installed for faster `amd64` translation on Apple silicon.
 - **Nested virtualization on macOS**: requires Apple M3 or later, macOS 15 or later, and `vz` (refused under `hvf`).
 - **Published port throughput on Linux**: slower than Docker Engine on loopback ([`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md)).
 - **Builds**: `--platform` accepts one platform per build; multi-platform manifest lists cannot be loaded directly via the `docker` exporter. Forge does not build from Git URLs or `ADD <git>` (falls back to BuildKit).

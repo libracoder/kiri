@@ -65,6 +65,7 @@ pub mod peer;
 pub(crate) mod pool;
 pub(crate) mod ports;
 mod pulls;
+pub(crate) mod qemu;
 pub(crate) mod rofs;
 mod seccomp;
 mod seccomp_names;

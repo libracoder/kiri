@@ -1634,6 +1634,7 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     let cg_parent = super::pods::effective_cgroup_parent(&pod.cgroup_parent)?;
     let cg_parent_saved = cg_parent.clone();
     let id = c.id.clone();
+    let cri_image_id = c.image_id.clone();
     #[cfg(target_os = "linux")]
     let (link_id, keeper_pod_id) = if crate::node::node_mode() {
         let lid = ctx
@@ -1656,6 +1657,9 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
         stdin: c.stdin,
         adjust: Box::new(move |spec: &mut engine::Spec| {
             apply_start_spec(spec, &oci, &user, &pod_id, ipc_join, pid_join, stop_signal);
+            if spec.image_id.is_empty() && !cri_image_id.is_empty() {
+                spec.image_id = cri_image_id;
+            }
             spec.pod_id = keeper_pod_id;
             if !spec.host_opts.is_object() {
                 spec.host_opts = json!({});

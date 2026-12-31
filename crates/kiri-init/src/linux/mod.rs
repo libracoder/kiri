@@ -1,5 +1,6 @@
 mod agent;
 mod apparmor;
+mod binfmt;
 mod cgroup;
 mod container;
 mod devices;

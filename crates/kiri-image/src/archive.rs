@@ -304,16 +304,22 @@ fn descriptor_blob(files: &HashMap<String, (String, u64)>, descriptor: &Value) -
     Ok((actual, size))
 }
 
-/// The os/architecture an OCI image config says it runs on.
-fn config_platform(store: &Store, config_digest: &str) -> io::Result<(String, String)> {
+/// The os/architecture/variant an OCI image config says it runs on.
+fn config_platform(store: &Store, config_digest: &str) -> io::Result<(String, String, Option<String>)> {
     let config: Value = serde_json::from_slice(&store.read_config(config_digest)?).map_err(|e| invalid(format!("image config: {e}")))?;
-    Ok((config["os"].as_str().unwrap_or("linux").to_owned(), config["architecture"].as_str().unwrap_or_default().to_owned()))
+    Ok((
+        config["os"].as_str().unwrap_or("linux").to_owned(),
+        config["architecture"].as_str().unwrap_or_default().to_owned(),
+        config["variant"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+    ))
 }
 
 #[derive(Debug, Clone)]
 struct Candidate {
     manifest: String,
     tag: Option<String>,
+    variant: Option<String>,
+    platform: Option<(String, String, Option<String>)>,
 }
 
 /// Whether `descriptor` is a non-image artifact or Buildx provenance attestation.
@@ -341,8 +347,19 @@ fn descriptor_tag(descriptor: &Value, parent_tag: Option<&str>) -> io::Result<Op
     }
 }
 
+fn platform_rank(p: &Value, target: &Platform) -> Option<u8> {
+    let os = p["os"].as_str()?;
+    let arch = p["architecture"].as_str()?;
+    crate::registry::platform_match_rank(os, arch, p["variant"].as_str(), target)
+}
+
 fn platform_matches(p: &Value, target: &Platform) -> bool {
-    p["os"].as_str() == Some(target.os.as_str()) && p["architecture"].as_str() == Some(target.architecture.as_str())
+    platform_rank(p, target).is_some()
+}
+
+fn candidate_rank(c: &Candidate, target: &Platform) -> Option<u8> {
+    let (os, arch, var) = c.platform.as_ref()?;
+    crate::registry::platform_match_rank(os, arch, var.as_deref(), target)
 }
 
 fn resolve_index(
@@ -355,7 +372,7 @@ fn resolve_index(
     steps: &mut usize,
 ) -> io::Result<Vec<Candidate>> {
     if !platforms.is_empty() {
-        let mut found = Vec::new();
+        let mut raw = Vec::new();
         for child in descriptors {
             if is_attestation(child) {
                 continue;
@@ -366,13 +383,46 @@ fn resolve_index(
             {
                 continue;
             }
-            found.extend(oci_candidates(store, files, child, platforms, parent_tag, depth, steps)?);
+            raw.extend(oci_candidates(store, files, child, platforms, parent_tag, depth, steps)?);
+        }
+        // Keep only the best-ranked compatible variant per (tag, requested platform)
+        // so an exact match (e.g. arm/v7 or baseline amd64) is never overwritten by
+        // a later lower-ranked compatible variant (e.g. arm/v6 or amd64/v3).
+        let mut groups: Vec<(Option<String>, Vec<Candidate>)> = Vec::new();
+        for c in raw {
+            match groups.iter_mut().find(|(t, _)| *t == c.tag) {
+                Some((_, list)) => list.push(c),
+                None => groups.push((c.tag.clone(), vec![c])),
+            }
+        }
+        let mut found = Vec::new();
+        for (tag, group) in groups {
+            let mut picked = vec![false; group.len()];
+            for want in platforms {
+                let Some(best) = group.iter().filter_map(|c| candidate_rank(c, want)).min() else {
+                    continue;
+                };
+                for (i, c) in group.iter().enumerate() {
+                    if candidate_rank(c, want) == Some(best) {
+                        picked[i] = true;
+                        if tag.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            for (i, c) in group.into_iter().enumerate() {
+                if picked[i] {
+                    found.push(c);
+                }
+            }
         }
         return Ok(found);
     }
     // Group descriptors by their resolved image tag (preserving order) so that
     // multiple distinct images in one archive all load, while multiple
-    // platforms for the same image (or untagged multi-arch) prefer the host.
+    // platforms for the same image (or untagged multi-arch) prefer the host's
+    // best-ranked match.
     let mut groups: Vec<(Option<String>, Vec<&Value>)> = Vec::new();
     for child in descriptors {
         if is_attestation(child) {
@@ -387,10 +437,57 @@ fn resolve_index(
     let host = Platform::host_linux();
     let mut found = Vec::new();
     for (tag, group) in groups {
-        let host_only: Vec<&Value> = group.iter().copied().filter(|d| platform_matches(&d["platform"], &host)).collect();
-        let chosen = if host_only.is_empty() { group } else { host_only };
-        for child in chosen {
-            found.extend(oci_candidates(store, files, child, platforms, tag.as_deref(), depth, steps)?);
+        let has_desc_platform = |d: &&Value| {
+            d["platform"]["os"].as_str().is_some() || d["platform"]["architecture"].as_str().is_some()
+        };
+        let best_desc_rank = group.iter().filter_map(|d| platform_rank(&d["platform"], &host)).min();
+        // Expand descriptors sharing the best descriptor rank plus any
+        // descriptors that omit `platform` (whose true platform only lives in
+        // config or a nested index). Descriptors with a worse declared rank
+        // (e.g. a sparse higher-variant entry whose blobs are absent) are not
+        // opened when a better-ranked descriptor already exists.
+        let to_expand: Vec<&Value> = match best_desc_rank {
+            Some(best) => group
+                .iter()
+                .copied()
+                .filter(|d| !has_desc_platform(d) || platform_rank(&d["platform"], &host) == Some(best))
+                .collect(),
+            None => group,
+        };
+        let mut expanded = Vec::new();
+        for child in to_expand {
+            expanded.extend(oci_candidates(store, files, child, platforms, tag.as_deref(), depth, steps)?);
+        }
+        // Re-group expanded candidates by their resolved tag so an untagged
+        // parent index containing distinct tagged images keeps every tag.
+        let mut by_tag: Vec<(Option<String>, Vec<Candidate>)> = Vec::new();
+        for c in expanded {
+            match by_tag.iter_mut().find(|(t, _)| *t == c.tag) {
+                Some((_, list)) => list.push(c),
+                None => by_tag.push((c.tag.clone(), vec![c])),
+            }
+        }
+        for (c_tag, list) in by_tag {
+            // Multiple separate untagged images with no host-matching
+            // descriptor platform all load, matching standard `docker load`.
+            if c_tag.is_none() && best_desc_rank.is_none() {
+                found.extend(list);
+                continue;
+            }
+            let best_rank = list.iter().filter_map(|c| candidate_rank(c, &host)).min();
+            match best_rank {
+                Some(best) => {
+                    let mut matches: Vec<Candidate> = list
+                        .into_iter()
+                        .filter(|c| candidate_rank(c, &host) == Some(best))
+                        .collect();
+                    if c_tag.is_some() && matches.len() > 1 {
+                        matches.truncate(1);
+                    }
+                    found.extend(matches);
+                }
+                None => found.extend(list),
+            }
         }
     }
     Ok(found)
@@ -422,14 +519,26 @@ fn oci_candidates(
         return resolve_index(store, files, manifests, platforms, tag.as_deref(), depth + 1, steps);
     }
     if doc["config"].is_object() && doc["layers"].is_array() {
-        if !platforms.is_empty() {
-            let config_digest = descriptor_blob(files, &doc["config"])?.0;
-            let (os, arch) = config_platform(store, &config_digest)?;
-            if !platforms.iter().any(|want| os == want.os && arch == want.architecture) {
-                return Ok(Vec::new());
-            }
+        let desc_variant = descriptor["platform"]["variant"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let config_digest = descriptor_blob(files, &doc["config"])?.0;
+        let (os, arch, cfg_variant) = config_platform(store, &config_digest)?;
+        let eff_variant = cfg_variant.or_else(|| desc_variant.clone());
+        if !platforms.is_empty()
+            && !platforms
+                .iter()
+                .any(|want| crate::registry::platform_match_rank(&os, &arch, eff_variant.as_deref(), want).is_some())
+        {
+            return Ok(Vec::new());
         }
-        return Ok(vec![Candidate { manifest: digest, tag }]);
+        return Ok(vec![Candidate {
+            manifest: digest,
+            tag,
+            variant: desc_variant,
+            platform: Some((os, arch, eff_variant)),
+        }]);
     }
     Err(invalid(format!("OCI blob {digest} is neither an image manifest nor an index")))
 }
@@ -487,7 +596,15 @@ fn load_oci(
         }
         store.check_diff_ids_with(&config, &layers, &|| false)?;
         let name = candidate.tag.unwrap_or_else(|| config_digest.clone());
-        loaded.push(from_config(name, &config_digest, &config, layers));
+        let mut img = from_config(name, &config_digest, &config, layers);
+        if config["variant"].as_str().is_none_or(str::is_empty)
+            && let Some(ref v) = candidate.variant
+            && let Some(os) = config["os"].as_str().filter(|s| !s.is_empty())
+            && let Some(arch) = config["architecture"].as_str().filter(|s| !s.is_empty())
+        {
+            img.platform = crate::registry::format_platform_spec(os, arch, Some(v));
+        }
+        loaded.push(img);
     }
     for image in &loaded {
         store.put_image(image.clone())?;
@@ -1367,7 +1484,7 @@ mod tests {
 
         // An explicit platform picks that entry instead.
         let foreign = Store::open(dir.join("foreign")).unwrap();
-        let wanted = Platform { os: "linux".into(), architecture: other_arch.into() };
+        let wanted = Platform::new("linux", other_arch);
         let images = load_with_platform(&foreign, bytes.as_slice(), Some(&wanted)).unwrap();
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].name, "demo/multi:1");
@@ -1375,7 +1492,7 @@ mod tests {
 
         // And a platform nobody carries is a clear error, not a silent load or attestation fallback.
         let missing = Store::open(dir.join("missing")).unwrap();
-        let wanted = Platform { os: "linux".into(), architecture: "s390x".into() };
+        let wanted = Platform::new("linux", "s390x");
         let err = load_with_platform(&missing, bytes.as_slice(), Some(&wanted)).unwrap_err();
         assert!(err.to_string().contains("linux/s390x"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2062,6 +2179,364 @@ mod tests {
         let reopened = Store::open(&dir).unwrap();
         reopened.check().unwrap();
         assert!(reopened.find("pack.local/builder/spring-evicted:latest").unwrap().is_some());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_oci_preserves_index_arm_variant_when_config_omits_variant() {
+        use crate::diffid::testing::{gzip, layer_tar, sha256};
+
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+
+        let make_blob = |b: &mut tar::Builder<Vec<u8>>, bytes: &[u8]| -> (String, usize) {
+            let digest = sha256(bytes);
+            let hex = digest.strip_prefix("sha256:").unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.set_path(format!("blobs/sha256/{hex}")).unwrap();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append(&h, bytes).unwrap();
+            (digest, bytes.len())
+        };
+        let add_file = |b: &mut tar::Builder<Vec<u8>>, name: &str, bytes: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_path(name).unwrap();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append(&h, bytes).unwrap();
+        };
+
+        let mut sb = tar::Builder::new(Vec::new());
+        add_file(&mut sb, "oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#);
+
+        // Two ARM entries where neither config JSON has a "variant" field; only the
+        // OCI index descriptor distinguishes v6 from v7.
+        let mut manifests = Vec::new();
+        for (variant, content) in [("v7", b"armv7\n".as_slice()), ("v6", b"armv6\n".as_slice())] {
+            let raw = layer_tar("bin/app", content);
+            let diff = sha256(&raw);
+            let gz = gzip(&raw);
+            let (layer_digest, layer_sz) = make_blob(&mut sb, &gz);
+            let cfg_bytes = serde_json::to_vec(&json!({
+                "os": "linux",
+                "architecture": "arm",
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": [&diff]},
+            }))
+            .unwrap();
+            let (cfg_digest, cfg_sz) = make_blob(&mut sb, &cfg_bytes);
+            let mf_bytes = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_MANIFEST,
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_digest, "size": cfg_sz},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer_digest, "size": layer_sz}],
+            }))
+            .unwrap();
+            let (mf_digest, mf_sz) = make_blob(&mut sb, &mf_bytes);
+            manifests.push(json!({
+                "mediaType": OCI_MANIFEST,
+                "digest": mf_digest,
+                "size": mf_sz,
+                "platform": {"os": "linux", "architecture": "arm", "variant": variant},
+                "annotations": {"org.opencontainers.image.ref.name": "demo/arm:latest"},
+            }));
+        }
+        let index_bytes = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX,
+            "manifests": manifests,
+        }))
+        .unwrap();
+        add_file(&mut sb, "index.json", &index_bytes);
+        let archive_bytes = sb.into_inner().unwrap();
+
+        let v6 = Platform::parse("linux/arm/v6").unwrap();
+        let loaded = load_platforms(&store, archive_bytes.as_slice(), &[v6]).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].platform, "linux/arm/v6");
+
+        // Requesting linux/arm/v7 against [v7, v6] must load ONLY the exact v7
+        // match and must not let the later compatible v6 entry overwrite the tag.
+        let v7 = Platform::parse("linux/arm/v7").unwrap();
+        let loaded_v7 = load_platforms(&store, archive_bytes.as_slice(), &[v7]).unwrap();
+        assert_eq!(loaded_v7.len(), 1);
+        assert_eq!(loaded_v7[0].platform, "linux/arm/v7");
+        assert_eq!(store.find("demo/arm:latest").unwrap().unwrap().platform, "linux/arm/v7");
+
+        // Likewise, requesting linux/amd64 against [v1, v3] must load ONLY baseline
+        // linux/amd64 (rank 0) rather than tagging v3 (rank 2).
+        let mut sb2 = tar::Builder::new(Vec::new());
+        add_file(&mut sb2, "oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#);
+        let mut amd_manifests = Vec::new();
+        for (variant, content) in [("v1", b"amdv1\n".as_slice()), ("v3", b"amdv3\n".as_slice())] {
+            let raw = layer_tar("bin/app", content);
+            let diff = sha256(&raw);
+            let gz = gzip(&raw);
+            let (layer_digest, layer_sz) = make_blob(&mut sb2, &gz);
+            let cfg_bytes = serde_json::to_vec(&json!({
+                "os": "linux",
+                "architecture": "amd64",
+                "variant": variant,
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": [&diff]},
+            }))
+            .unwrap();
+            let (cfg_digest, cfg_sz) = make_blob(&mut sb2, &cfg_bytes);
+            let mf_bytes = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_MANIFEST,
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_digest, "size": cfg_sz},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer_digest, "size": layer_sz}],
+            }))
+            .unwrap();
+            let (mf_digest, mf_sz) = make_blob(&mut sb2, &mf_bytes);
+            amd_manifests.push(json!({
+                "mediaType": OCI_MANIFEST,
+                "digest": mf_digest,
+                "size": mf_sz,
+                "platform": {"os": "linux", "architecture": "amd64", "variant": variant},
+                "annotations": {"org.opencontainers.image.ref.name": "demo/amd:latest"},
+            }));
+        }
+        let amd_index = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX,
+            "manifests": amd_manifests,
+        }))
+        .unwrap();
+        add_file(&mut sb2, "index.json", &amd_index);
+        let amd_archive = sb2.into_inner().unwrap();
+        let amd_loaded = load_platforms(&store, amd_archive.as_slice(), &[Platform::parse("linux/amd64").unwrap()]).unwrap();
+        assert_eq!(amd_loaded.len(), 1);
+        assert_eq!(amd_loaded[0].platform, "linux/amd64");
+        assert_eq!(store.find("demo/amd:latest").unwrap().unwrap().platform, "linux/amd64");
+
+        // Default load (no --platform): when index descriptors omit "variant"
+        // and only image configs distinguish a higher variant from baseline
+        // (e.g. [arm64/v9, arm64/v8] on arm64, or [amd64/v3, amd64/v1] on amd64),
+        // default load must rank effective config platforms and pick baseline.
+        let host = Platform::host_linux();
+        let (hi_var, base_var) = if host.architecture == "arm64" { ("v9", "v8") } else { ("v3", "v1") };
+        let mut sb3 = tar::Builder::new(Vec::new());
+        add_file(&mut sb3, "oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#);
+        let mut def_manifests = Vec::new();
+        for (variant, content) in [(hi_var, b"higher-var\n".as_slice()), (base_var, b"base-var\n".as_slice())] {
+            let raw = layer_tar("bin/app", content);
+            let diff = sha256(&raw);
+            let gz = gzip(&raw);
+            let (layer_digest, layer_sz) = make_blob(&mut sb3, &gz);
+            let cfg_bytes = serde_json::to_vec(&json!({
+                "os": "linux",
+                "architecture": host.architecture,
+                "variant": variant,
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": [&diff]},
+            }))
+            .unwrap();
+            let (cfg_digest, cfg_sz) = make_blob(&mut sb3, &cfg_bytes);
+            let mf_bytes = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_MANIFEST,
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_digest, "size": cfg_sz},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer_digest, "size": layer_sz}],
+            }))
+            .unwrap();
+            let (mf_digest, mf_sz) = make_blob(&mut sb3, &mf_bytes);
+            def_manifests.push(json!({
+                "mediaType": OCI_MANIFEST,
+                "digest": mf_digest,
+                "size": mf_sz,
+                "platform": {"os": "linux", "architecture": host.architecture},
+                "annotations": {"org.opencontainers.image.ref.name": "demo/default-var:latest"},
+            }));
+        }
+        let def_index = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX,
+            "manifests": def_manifests,
+        }))
+        .unwrap();
+        add_file(&mut sb3, "index.json", &def_index);
+        let def_archive = sb3.into_inner().unwrap();
+        let def_loaded = load(&store, def_archive.as_slice()).unwrap();
+        assert_eq!(def_loaded.len(), 1);
+        assert_eq!(def_loaded[0].platform, host.to_string());
+        assert_eq!(store.find("demo/default-var:latest").unwrap().unwrap().platform, host.to_string());
+
+        // Default load edge cases:
+        // (a) Missing optional descriptor `platform` on baseline entry in [v9, v8]
+        //     must still inspect config and pick baseline over higher variant.
+        let mut sb4 = tar::Builder::new(Vec::new());
+        add_file(&mut sb4, "oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#);
+        let mut mixed_manifests = Vec::new();
+        for (idx, (variant, content)) in [(hi_var, b"hi2\n".as_slice()), (base_var, b"base2\n".as_slice())].into_iter().enumerate() {
+            let raw = layer_tar("bin/app", content);
+            let diff = sha256(&raw);
+            let gz = gzip(&raw);
+            let (layer_digest, layer_sz) = make_blob(&mut sb4, &gz);
+            let cfg_bytes = serde_json::to_vec(&json!({
+                "os": "linux",
+                "architecture": host.architecture,
+                "variant": variant,
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": [&diff]},
+            }))
+            .unwrap();
+            let (cfg_digest, cfg_sz) = make_blob(&mut sb4, &cfg_bytes);
+            let mf_bytes = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_MANIFEST,
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_digest, "size": cfg_sz},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer_digest, "size": layer_sz}],
+            }))
+            .unwrap();
+            let (mf_digest, mf_sz) = make_blob(&mut sb4, &mf_bytes);
+            let mut desc = json!({
+                "mediaType": OCI_MANIFEST,
+                "digest": mf_digest,
+                "size": mf_sz,
+                "annotations": {"org.opencontainers.image.ref.name": "demo/mixed-desc:latest"},
+            });
+            if idx == 0 {
+                desc["platform"] = json!({"os": "linux", "architecture": host.architecture, "variant": variant});
+            }
+            mixed_manifests.push(desc);
+        }
+        add_file(&mut sb4, "index.json", &serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": mixed_manifests})).unwrap());
+        let mixed_loaded = load(&store, sb4.into_inner().unwrap().as_slice()).unwrap();
+        assert_eq!(mixed_loaded.len(), 1);
+        assert_eq!(mixed_loaded[0].platform, host.to_string());
+
+        // (b) Sparse archive: complete baseline host entry + unavailable higher
+        //     variant entry must load baseline without opening missing blobs.
+        let mut sb5 = tar::Builder::new(Vec::new());
+        add_file(&mut sb5, "oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#);
+        let raw_sp = layer_tar("bin/app", b"sparse-base\n");
+        let diff_sp = sha256(&raw_sp);
+        let gz_sp = gzip(&raw_sp);
+        let (layer_sp, layer_sp_sz) = make_blob(&mut sb5, &gz_sp);
+        let cfg_sp = serde_json::to_vec(&json!({
+            "os": "linux",
+            "architecture": host.architecture,
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [&diff_sp]},
+        }))
+        .unwrap();
+        let (cfg_sp_d, cfg_sp_sz) = make_blob(&mut sb5, &cfg_sp);
+        let mf_sp = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_sp_d, "size": cfg_sp_sz},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer_sp, "size": layer_sp_sz}],
+        }))
+        .unwrap();
+        let (mf_sp_d, mf_sp_sz) = make_blob(&mut sb5, &mf_sp);
+        let sparse_index = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX,
+            "manifests": [
+                {
+                    "mediaType": OCI_MANIFEST,
+                    "digest": mf_sp_d,
+                    "size": mf_sp_sz,
+                    "platform": {"os": "linux", "architecture": host.architecture},
+                    "annotations": {"org.opencontainers.image.ref.name": "demo/sparse:latest"}
+                },
+                {
+                    "mediaType": OCI_MANIFEST,
+                    "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "size": 123,
+                    "platform": {"os": "linux", "architecture": host.architecture, "variant": hi_var},
+                    "annotations": {"org.opencontainers.image.ref.name": "demo/sparse:latest"}
+                }
+            ]
+        }))
+        .unwrap();
+        add_file(&mut sb5, "index.json", &sparse_index);
+        let sparse_loaded = load(&store, sb5.into_inner().unwrap().as_slice()).unwrap();
+        assert_eq!(sparse_loaded.len(), 1);
+        assert_eq!(sparse_loaded[0].platform, host.to_string());
+
+        // (c) Untagged parent containing distinct tagged children (arm64 + amd64)
+        //     and two untagged images with no descriptor platform must load both.
+        let other_arch = if host.architecture == "arm64" { "amd64" } else { "arm64" };
+        let mut sb6 = tar::Builder::new(Vec::new());
+        add_file(&mut sb6, "oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#);
+        let mut sub_entries = Vec::new();
+        for (tag, arch, content) in [("demo/a:1", host.architecture.as_str(), b"a\n".as_slice()), ("demo/b:1", other_arch, b"b\n".as_slice())] {
+            let raw = layer_tar("bin/app", content);
+            let diff = sha256(&raw);
+            let gz = gzip(&raw);
+            let (ld, lsz) = make_blob(&mut sb6, &gz);
+            let cfg_b = serde_json::to_vec(&json!({
+                "os": "linux",
+                "architecture": arch,
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": [&diff]},
+            }))
+            .unwrap();
+            let (cd, csz) = make_blob(&mut sb6, &cfg_b);
+            let mf_b = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_MANIFEST,
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cd, "size": csz},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": ld, "size": lsz}],
+            }))
+            .unwrap();
+            let (md, msz) = make_blob(&mut sb6, &mf_b);
+            let sub_b = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_INDEX,
+                "manifests": [{
+                    "mediaType": OCI_MANIFEST,
+                    "digest": md,
+                    "size": msz,
+                    "annotations": {"org.opencontainers.image.ref.name": tag}
+                }]
+            }))
+            .unwrap();
+            let (sd, ssz) = make_blob(&mut sb6, &sub_b);
+            sub_entries.push(json!({"mediaType": OCI_INDEX, "digest": sd, "size": ssz}));
+        }
+        add_file(&mut sb6, "index.json", &serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": sub_entries})).unwrap());
+        let nested_loaded = load(&store, sb6.into_inner().unwrap().as_slice()).unwrap();
+        assert_eq!(nested_loaded.len(), 2);
+        assert!(store.find("demo/a:1").unwrap().is_some());
+        assert!(store.find("demo/b:1").unwrap().is_some());
+
+        let mut sb7 = tar::Builder::new(Vec::new());
+        add_file(&mut sb7, "oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#);
+        let mut untagged_entries = Vec::new();
+        for (arch, content) in [(host.architecture.as_str(), b"u1\n".as_slice()), (other_arch, b"u2\n".as_slice())] {
+            let raw = layer_tar("bin/app", content);
+            let diff = sha256(&raw);
+            let gz = gzip(&raw);
+            let (ld, lsz) = make_blob(&mut sb7, &gz);
+            let cfg_b = serde_json::to_vec(&json!({
+                "os": "linux",
+                "architecture": arch,
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": [&diff]},
+            }))
+            .unwrap();
+            let (cd, csz) = make_blob(&mut sb7, &cfg_b);
+            let mf_b = serde_json::to_vec(&json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_MANIFEST,
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cd, "size": csz},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": ld, "size": lsz}],
+            }))
+            .unwrap();
+            let (md, msz) = make_blob(&mut sb7, &mf_b);
+            untagged_entries.push(json!({"mediaType": OCI_MANIFEST, "digest": md, "size": msz}));
+        }
+        add_file(&mut sb7, "index.json", &serde_json::to_vec(&json!({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": untagged_entries})).unwrap());
+        let untagged_loaded = load(&store, sb7.into_inner().unwrap().as_slice()).unwrap();
+        assert_eq!(untagged_loaded.len(), 2);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
