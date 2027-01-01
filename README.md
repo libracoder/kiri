@@ -108,7 +108,7 @@ docker, compose ──┘                       owns the VM              clone3 
                                           Kiri Forge (kiri build)
 ```
 
-**Request path.** Clients connect over `~/.kiri/run/docker.sock` (macOS), `/run/kiri/docker.sock` (packaged Linux) or `npipe:////./pipe/kiri` relayed to `kiri bridge` in WSL 2 (Windows). The daemon pulls and pushes images on the host, persists state in `redb` (`state.db`, `images.db`) on `main` **(unreleased)**, and sends container operations to `kiri-init` over vsock (macOS) or a Unix socket (Linux and WSL 2). `kiri build` runs through a `kiri-forge worker` process in the daemon; unsupported builds and `docker build` run in an on-demand BuildKit container.
+**Request path.** Clients connect over `~/.kiri/run/docker.sock` (macOS), `/run/kiri/docker.sock` (packaged Linux) or `npipe:////./pipe/kiri` relayed to `kiri bridge` in WSL 2 (Windows). The daemon pulls and pushes images on the host, persists state in `redb` (`state.db`, `images.db`), and sends container operations to `kiri-init` over vsock (macOS) or a Unix socket (Linux and WSL 2). `kiri build` runs through a `kiri-forge worker` process in the daemon; unsupported builds and `docker build` run in an on-demand BuildKit container.
 
 **Container start.** `kiri-init` starts each container with one `clone3` call (`CLONE_INTO_CGROUP`) into new namespaces and its cgroup v2, without `runc` or a per-container shim. The child mounts overlayfs, calls `pivot_root`, keeps Docker's default capabilities and installs a seccomp filter (plus AppArmor `kiri-default` on Linux hosts with AppArmor enabled). Networking is configured directly with rtnetlink and `nf_tables`. One `poll()` loop in `kiri-init` reaps children, streams output, relays ports, answers DNS and runs DHCP.
 
@@ -119,13 +119,13 @@ docker, compose ──┘                       owns the VM              clone3 
 | | `hvf` | `vz` |
 |---|---|---|
 | Framework | Hypervisor.framework (Kiri's own VMM) | Apple Virtualization.framework |
-| Default on `main` **(unreleased)** | Apple silicon with macOS 15 or later | Intel Macs, macOS earlier than 15, or nested virtualization enabled |
+| Default | Apple silicon with macOS 15 or later | Intel Macs, macOS earlier than 15, or nested virtualization enabled |
 | amd64 images on Apple silicon | Supported through on-demand QEMU 10.2.3 | Supported through Rosetta (faster) or on-demand QEMU |
 | Nested virtualization (`/dev/kvm`) | Not supported | Apple M3 or later, macOS 15 or later |
 | VM network | Kiri userspace NAT (always) | macOS shared NAT by default, userspace NAT optional |
 | Memory returned to macOS | While the VM runs (virtio balloon) and when it stops | When the VM stops |
 
-In 0.3.4, `vz` is the default on every Mac. On `main` **(unreleased)**, switch backends with `kiri vm set --vmm auto|hvf|vz` followed by `kiri engine restart`. See [docs/development.md](docs/development.md#architecture) and [docs/features.md](docs/features.md#macos-vm-backends).
+Switch backends with `kiri vm set --vmm auto|hvf|vz` followed by `kiri engine restart`. See [docs/development.md](docs/development.md#architecture) and [docs/features.md](docs/features.md#macos-vm-backends).
 
 ## Features
 
@@ -136,13 +136,14 @@ In 0.3.4, `vz` is the default on every Mac. On `main` **(unreleased)**, switch b
 | **Networking** | Default bridge, user-defined networks with DNS by name and alias, `-p`/`-P` (TCP and UDP), `--network host\|none\|container:<name>`, IPAM, IPv6, `--internal`, `host.docker.internal` (disable loopback via `KIRI_HOST_LOOPBACK=off`). |
 | **Local domains** | `http://<name>.kiri.local` and `<service>.<project>.kiri.local` (plus `*.kiri.localhost`), with HTTPS from a local CA. |
 | **Storage** | Named and anonymous volumes, bind mounts, `--tmpfs`, `--mount`, NFSv3/v4 volumes. macOS bind mounts use an FSEvents-backed metadata cache and persist `chown`/`chgrp` across VM restarts. |
-| **Images** | `pull`, `push`, `tag`, `save`, `load`, `history`, `search`, insecure registries and mirrors (`~/.kiri/daemon.json`), `kiri scan` (Grype). Built-in `docker-credential-osxkeychain` and `docker-credential-wincred` **(unreleased)**. |
+| **Images** | `pull`, `push`, `tag`, `save`, `load`, `history`, `search`, insecure registries and mirrors (`~/.kiri/daemon.json`), `kiri scan` (Grype). Built-in `docker-credential-osxkeychain` and `docker-credential-wincred`. |
 | **Builds and Compose** | `kiri build` uses Forge first, BuildKit for unsupported builds; `docker build` and `buildx` use BuildKit. Compose: `up`, `down`, `ps`, `logs`, `exec`, health checks, multiple networks, events. |
 | **Kubernetes** | `kiri k8s start` runs a single-node k3s cluster (ready in about 20 s, LoadBalancer on `localhost`). Linux CRI v1 node runtime ([docs/kubernetes-node.md](docs/kubernetes-node.md)). |
 | **Linux machines** | `kiri machine create dev --distro ubuntu` creates a persistent environment with your user, `sudo`, host or local home and optional systemd. |
+| **Agent sandboxes** | `kbx` (`kiri box`) runs isolated microVM sandboxes with a stripped sandbox kernel, read-only EROFS base images, warm pool, L7 egress proxy, and Python SDK (macOS HVF/VZ and Linux KVM). |
 | **GPU (beta) and USB (beta)** | `--gpus` and CDI (macOS Apple silicon Metal bridge and inference proxy, Windows WSL 2 CUDA/DirectX, Linux CDI specs, Kubernetes 1.37 DRA plugin); host USB passthrough via `kiri usb`. |
 | **Share and import** | `kiri share 3000` publishes a local port or container at a public URL; `kiri import` copies images, volumes and containers from OrbStack (macOS) or Docker Desktop (macOS and Windows). |
-| **State, UI and updates** | `redb` metadata databases with automatic JSON migration **(unreleased)**; desktop app in 42 languages (logs, terminal, file browser); verified updates on macOS and Windows, version checks on Linux. |
+| **State, UI and updates** | `redb` metadata databases with automatic JSON migration; desktop app in 42 languages (logs, terminal, file browser); verified updates on macOS and Windows, version checks on Linux. |
 
 See [docs/features.md](docs/features.md) for all options, limits and known issues.
 
@@ -168,10 +169,12 @@ kiri machine create dev --distro ubuntu && kiri machine shell dev
 |---------|-------------|
 | `kiri start` | Start Kiri after it was stopped |
 | `kiri engine start \| stop \| restart \| status [--json]` | Control or inspect the engine |
-| `kiri vm [status \| set OPTIONS]` | Show or change macOS VM settings: `--vmm auto\|hvf\|vz` **(unreleased)**, `--shared-nat on\|off`, `--userspace-nat on\|off`, `--nested-virtualization on\|off`, `--fast-cores on\|off` **(unreleased)** |
+| `kiri vm [status \| set OPTIONS]` | Show or change macOS VM settings: `--vmm auto\|hvf\|vz`, `--shared-nat on\|off`, `--userspace-nat on\|off`, `--nested-virtualization on\|off`, `--fast-cores on\|off` |
 | `kiri k8s start \| stop \| status [--json] \| delete \| set OPTIONS` | Manage the single-node Kubernetes cluster |
 | `kiri node enable [--yes] \| disable [--yes]` | Enable or disable Linux Kubernetes CRI node mode |
 | `kiri machine create NAME [--distro D] \| list [--json] \| shell NAME \| stop NAME \| delete NAME` | Manage Linux machines |
+| `kiri box \| kbx ...` | Create and run isolated microVM agent sandboxes (`create`, `run`, `exec`, `cp`, `snapshot`, `policy`, `claude`, `codex`) |
+| `kiri hive \| kiri fleet ...` | Manage Kiri Linux clusters and node fleets (`kiri-node-ctl`) |
 | `kiri share PORT\|CONTAINER [--name N]` | Publish a local port or container at a public URL |
 | `kiri import [orbstack \| desktop-linux]` | Import images, volumes and containers (macOS and Windows; `orbstack` on macOS only) |
 | `kiri domains [set --http N --https N \| reset] [--json]` | Show or change local domain router ports |

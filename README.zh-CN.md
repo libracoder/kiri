@@ -269,7 +269,7 @@ Kiri 项目由以下仓库组成：
 
 ## 路线图
 
-接下来是更多分享方式（Tailscale 和 Cloudflare Tunnel，0.3.0）以及 Coolify 支持（0.4.0）。每个版本的计划见 [ROADMAP.md](ROADMAP.md)。
+接下来的 0.5.0 里程碑包括更完整的 Kiri Machines cloud-init 支持、单机本地 HTTPS 域名、可复用机器模板以及 Coolify 部署集成。每个版本的计划见 [ROADMAP.md](ROADMAP.md)。
 
 ---
 

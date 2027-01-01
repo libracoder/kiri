@@ -29,9 +29,10 @@ To support an existing request, add a 👍 reaction to its issue.
 - **On-demand multi-arch QEMU 10.2.3 on macOS.** Automatic SHA-256-verified static
   QEMU download and guest `binfmt_misc` registration for `amd64`, `386`, and `arm`
   containers under `hvf` and `arm64`/`arm`/`386` on Intel Macs.
-- **Agent sandboxes (`kiri box`) & KVM microVMs.** Isolated sandboxes with L7 proxy,
-  warm pool, Python SDK, and native Linux KVM microVM backend, plus `kiri hive` and
-  `kiri fleet` CLI commands.
+- **Agent sandboxes (`kbx` / `kiri box`) & KVM microVMs.** Isolated sandboxes with
+  a stripped sandbox kernel, minimal initramfs, read-only EROFS base images over
+  `virtio-blk`, L7 proxy, warm pool, Python SDK, and native Linux KVM microVM
+  backend, plus `kiri hive` and `kiri fleet` CLI commands.
 - **Desktop UI & storage.** Interactive xterm.js PTY terminals, Grey theme, Liquid
   Glass (macOS 26+), Table/Split views, carded Settings with a General tab,
   transactional `redb` databases (`state.db` and `images.db`), built-in

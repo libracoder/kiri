@@ -22,6 +22,7 @@ but are not part of 0.4.0.
 - [Compose](#compose)
 - [Kubernetes](#kubernetes)
 - [Linux machines](#linux-machines)
+- [Agent sandboxes (`kbx` / `kiri box`)](#agent-sandboxes-kbx--kiri-box)
 - [GPU passthrough (beta)](#gpu-passthrough-beta)
 - [USB devices (beta)](#usb-devices-beta)
 - [Persistent state](#persistent-state)
@@ -527,9 +528,20 @@ the desktop **Machines** tab across macOS, Windows, and Linux.
 
 ## Agent sandboxes (`kbx` / `kiri box`)
 
-`kbx` (short alias for `kiri box`) runs isolated sandboxes with an L7 egress proxy, warm pool, Python
-SDK, and a native Linux KVM microVM backend alongside in-process `kiri hive` and
-`kiri fleet` CLI commands.
+`kbx` (installed on `PATH` as the short alias for `kiri box`) runs isolated
+agent microVM sandboxes on macOS (Hypervisor.framework / Virtualization.framework)
+and Linux (native `/dev/kvm`), alongside in-process `kiri hive` and `kiri fleet`
+CLI commands (`kiri-node-ctl`).
+
+- **Fast boot and storage**: boots a stripped sandbox kernel (`Image-box` /
+  `bzImage-box`) and minimal sandbox initramfs (`initramfs-box.cpio`), attaches
+  flattened read-only EROFS base images over `virtio-blk` (cached under
+  `<state_dir>/sandbox-erofs/` with a 4 GiB / 32-image LRU cap and automatic
+  fallback for unsupported archives), maintains a warm pool, and quiesces
+  microVMs cleanly without teardown polling.
+- **Isolation and tooling**: includes an L7 HTTP/1.x egress proxy with host-only
+  secret injection, snapshots, workspace cloning, `kbx claude` / `kbx codex`
+  presets, and a Python SDK (`sdks/python/kiri_box`).
 
 ## GPU passthrough (beta)
 
