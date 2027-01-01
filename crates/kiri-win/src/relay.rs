@@ -51,9 +51,6 @@ struct Relay {
     child: Arc<Mutex<Option<Child>>>,
     distro: Option<String>,
     kiri: String,
-    /// Dynamic host-gateway forwarding (`host.docker.internal` -> any non-zero
-    /// Windows loopback port).
-    host_enabled: AtomicBool,
     /// Catch-all relay port reported by WSL (`LISTENING_HOST`), or 0.
     host_port: AtomicU16,
     /// Static proxy ports requested via `LISTEN`.
@@ -156,23 +153,26 @@ fn start(distro: Option<String>, kiri: String) -> io::Result<Arc<Relay>> {
         child: child_slot.clone(),
         distro,
         kiri,
-        host_enabled: AtomicBool::new(true),
         host_port: AtomicU16::new(0),
         allowed: Mutex::new(HashSet::new()),
         ports: Mutex::new(HashMap::new()),
         changed: Condvar::new(),
         dead: AtomicBool::new(false),
     });
-    // Ask WSL immediately to bind 192.168.65.254 and install its nftables DNAT.
+    // Ask WSL immediately to bind 192.168.65.254 and install its nftables DNAT,
+    // and to open `/run/kiri-hostbridge.sock` for opt-in machine host-bridge requests.
     // An older `kiri hostrelay` ignores unknown frame kinds cleanly.
     let _ = hostrelay::send(&relay.out, hostrelay::LISTEN_HOST, 0, &[]);
+    let _ = hostrelay::send(&relay.out, hostrelay::LISTEN_BRIDGE, 0, &[]);
     let r = relay.clone();
     if let Err(e) = crate::win::spawn_thread("kiri-hostrelay", move || {
         let (a, p, h) = (r.clone(), r.clone(), r.clone());
-        let end = hostrelay::dial_side_with_host(
+        let end = hostrelay::dial_side_with_bridge(
             output,
             &r.out,
-            move |port| port != 0 && (a.host_enabled.load(Ordering::SeqCst) || lock(&a.allowed).contains(&port)),
+            // Only explicit proxy OPENs consult this set. OPEN_HOST carries
+            // the live daemon policy checked separately by the shared dialer.
+            move |port| lock(&a.allowed).contains(&port),
             move |target, local| {
                 lock(&p.ports).insert(target, local);
                 p.changed.notify_all();
@@ -191,6 +191,14 @@ fn start(distro: Option<String>, kiri: String) -> io::Result<Arc<Relay>> {
                         hostrelay::WSL_HOST_ADDR_STR
                     ));
                 }
+            },
+            |ok| {
+                if !ok {
+                    log_once("host relay: WSL could not open host-bridge socket".to_owned());
+                }
+            },
+            |id, rx, out, conns| {
+                crate::hostbridge::serve_framed(id, rx, out, conns);
             },
         );
         r.dead.store(true, Ordering::SeqCst);

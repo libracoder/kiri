@@ -34,6 +34,7 @@ else
   sudo ln -sf kiri /usr/local/bin/kiri-forge
 fi
 sudo ln -sf kiri-forge /usr/local/bin/kfg
+sudo ln -sf kiri /usr/local/bin/kbx
 sudo install -m 644 "$root/contrib/linux/kiri.service" /etc/systemd/system/kiri.service
 sudo groupadd -f kiri
 sudo systemctl daemon-reload

@@ -49,6 +49,39 @@ thread_local! {
     static PRESS: RefCell<Option<Retained<objc2_app_kit::NSEvent>>> = const { RefCell::new(None) };
     /// The event monitor that keeps `PRESS`; kept for as long as the app runs.
     static PRESS_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    /// The glass under the WKWebView when Liquid Glass is on (macOS 26+).
+    static GLASS_VIEW: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+}
+
+/// Whether macOS 26 or later is running (for Liquid Glass behind-window translucency).
+pub(super) fn glass_capable() -> bool {
+    static CAPABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAPABLE.get_or_init(|| {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        // SAFETY: kern.osproductversion is a standard read-only macOS sysctl returning ASCII version text.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.osproductversion".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 {
+            return false;
+        }
+        let s = std::str::from_utf8(&buf[..len.min(buf.len())]).unwrap_or("").trim_end_matches('\0');
+        s.split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|major| major >= 26)
+    })
+}
+
+/// Whether Liquid Glass is currently active on the native window.
+static GLASS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn initial_glass() -> bool {
+    glass_capable() && prefs()["macGlass"].as_bool().unwrap_or(true)
 }
 
 /// `autostart` boots the VM as soon as the page has loaded; `view` picks the
@@ -135,14 +168,117 @@ fn make_window(mtm: MainThreadMarker, tx: Sender<Cmd>, autostart: bool, view: Op
     window.setMinSize(NSSize::new(760.0, 480.0));
 
     PAGE_TX.with(|t| *t.borrow_mut() = Some(tx.clone()));
+    GLASS_ON.store(initial_glass(), std::sync::atomic::Ordering::Relaxed);
     let webview = make_webview(mtm, frame, tx, autostart, view);
-    window.setContentView(Some(&webview));
+    mount_content(mtm, &window, &webview);
     read_direction();
     place_lights(&window);
     WEBVIEW.with(|w| *w.borrow_mut() = Some(webview));
     WINDOW.with(|w| *w.borrow_mut() = Some(window.clone()));
     watch_presses();
     Ok(window)
+}
+
+/// The window's backdrop: AppKit's own Liquid Glass, filling `bounds`. It is
+/// the clear kind in its light appearance in every theme, which adds the least
+/// colour of its own; the page lays one tint over it (`--tint`, from Settings,
+/// Appearance, Glass strength). Without the class, the older blur stands in.
+fn glass_backdrop(bounds: NSRect) -> Retained<AnyObject> {
+    // SAFETY: main-thread AppKit views, made with initWithFrame: and set through
+    // their documented properties; NSGlassEffectView is looked up before use.
+    unsafe {
+        if let Some(class) = objc2::runtime::AnyClass::get(c"NSGlassEffectView") {
+            let glass: Retained<AnyObject> = msg_send![msg_send![class, alloc], initWithFrame: bounds];
+            let _: () = msg_send![&*glass, setStyle: 1isize]; // NSGlassEffectViewStyleClear
+            let _: () = msg_send![&*glass, setCornerRadius: GLASS_RADIUS];
+            let light: *mut AnyObject =
+                msg_send![objc2::class!(NSAppearance), appearanceNamed: &*NSString::from_str("NSAppearanceNameAqua")];
+            let _: () = msg_send![&*glass, setAppearance: light];
+            return glass;
+        }
+        let blur: Retained<AnyObject> = msg_send![msg_send![objc2::class!(NSVisualEffectView), alloc], initWithFrame: bounds];
+        let _: () = msg_send![&*blur, setBlendingMode: 0isize]; // NSVisualEffectBlendingModeBehindWindow
+        let _: () = msg_send![&*blur, setMaterial: 7isize]; // NSVisualEffectMaterialSidebar
+        blur
+    }
+}
+
+/// Lets the page use macOS's own glass (`-apple-visual-effect` in index.html).
+/// WebKit has no public switch for it, so it is asked for by name and skipped
+/// where it is missing; the page then draws those parts solid.
+fn allow_page_glass(config: &WKWebViewConfiguration) {
+    if !glass_capable() {
+        return;
+    }
+    // SAFETY: main thread; the setter takes one BOOL and is only sent when the object answers to it.
+    unsafe {
+        let preferences: Retained<AnyObject> = msg_send![config, preferences];
+        let setter = sel!(_setUseSystemAppearance:);
+        let answers: bool = msg_send![&*preferences, respondsToSelector: setter];
+        if answers {
+            let _: () = msg_send![&*preferences, _setUseSystemAppearance: true];
+        }
+    }
+}
+
+/// Puts `webview` over the window's glass, which shows only while Liquid Glass is on.
+fn mount_content(mtm: MainThreadMarker, window: &NSWindow, webview: &WKWebView) {
+    let bounds = NSRect::new(NSPoint::new(0.0, 0.0), window.frame().size);
+    let container = NSView::initWithFrame(NSView::alloc(mtm), bounds);
+    let glass_on = GLASS_ON.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: main-thread AppKit view hierarchy and window properties.
+    unsafe {
+        let mask: usize = 2 | 16; // NSViewWidthSizable | NSViewHeightSizable
+        let _: () = msg_send![&container, setAutoresizingMask: mask];
+        let effect = glass_backdrop(bounds);
+        let _: () = msg_send![&*effect, setAutoresizingMask: mask];
+        let _: () = msg_send![&*effect, setHidden: !glass_on];
+        let _: () = msg_send![&container, addSubview: &*effect];
+        let _: () = msg_send![webview, setFrame: bounds];
+        let _: () = msg_send![webview, setAutoresizingMask: mask];
+        let _: () = msg_send![&container, addSubview: webview];
+        window.setContentView(Some(&container));
+        apply_window_glass(window, glass_on);
+        GLASS_VIEW.with(|g| *g.borrow_mut() = Some(effect));
+    }
+}
+
+/// Applies native window opacity and clear backing for Liquid Glass.
+fn apply_window_glass(window: &NSWindow, on: bool) {
+    // SAFETY: main-thread NSWindow / NSColor calls on a window we own.
+    unsafe {
+        let color: Retained<AnyObject> = if on {
+            // Not quite clear: macOS passes clicks through a window's fully clear parts.
+            msg_send![objc2::class!(NSColor), colorWithWhite: 0.0f64, alpha: 0.004f64]
+        } else {
+            msg_send![objc2::class!(NSColor), windowBackgroundColor]
+        };
+        let _: () = msg_send![window, setOpaque: !on];
+        let _: () = msg_send![window, setBackgroundColor: &*color];
+        let _: () = msg_send![window, invalidateShadow];
+    }
+}
+
+/// Toggles Liquid Glass behind-window translucency live from Settings.
+pub(super) fn set_glass(enabled: bool) {
+    let active = enabled && glass_capable();
+    GLASS_ON.store(active, std::sync::atomic::Ordering::Relaxed);
+    DispatchQueue::main().exec_async(move || {
+        GLASS_VIEW.with(|g| {
+            if let Some(effect) = g.borrow().as_ref() {
+                // SAFETY: main-thread NSView call.
+                unsafe {
+                    let _: () = msg_send![&**effect, setHidden: !active];
+                }
+            }
+        });
+        WINDOW.with(|w| {
+            if let Some(window) = w.borrow().as_ref() {
+                apply_window_glass(window, active);
+                place_lights(window);
+            }
+        });
+    });
 }
 
 /// The page, in a new WebKit view of `frame`'s size.
@@ -154,6 +290,7 @@ fn make_webview(mtm: MainThreadMarker, frame: NSRect, tx: Sender<Cmd>, autostart
         config
             .userContentController()
             .addScriptMessageHandler_name(ProtocolObject::from_ref(&*handler), &NSString::from_str("kiri"));
+        allow_page_glass(&config);
         let webview = WebView::new(mtm, frame, &config);
         webview.setAllowsLinkPreview(false);
         if cfg!(debug_assertions) {
@@ -224,6 +361,7 @@ fn release_page() {
             window.setContentView(None);
         }
     });
+    GLASS_VIEW.with(|g| *g.borrow_mut() = None);
     drop(webview);
     super::page_gone();
 }
@@ -261,6 +399,13 @@ fn record_press(event: &objc2_app_kit::NSEvent) {
 
 /// The page's strip across the top (index.html's `.strip`), in points.
 const STRIP: f64 = 44.0;
+const STRIP_GLASS: f64 = 52.0;
+/// The rounding of the glass behind the page, to follow the window's own corners.
+const GLASS_RADIUS: f64 = 16.0;
+
+fn strip_height() -> f64 {
+    if GLASS_ON.load(std::sync::atomic::Ordering::Relaxed) { STRIP_GLASS } else { STRIP }
+}
 
 /// Whether the window's language reads right to left. Kept here, read from
 /// the settings when the window opens and when the language changes
@@ -289,14 +434,15 @@ fn place_lights(window: &NSWindow) {
         let container: Option<Retained<AnyObject>> = msg_send![&*bar, superview];
         let Some(container) = container else { return };
         let mut frame: NSRect = msg_send![&*container, frame];
-        frame.size.height = STRIP;
-        frame.origin.y = window.frame().size.height - STRIP;
+        let strip = strip_height();
+        frame.size.height = strip;
+        frame.origin.y = window.frame().size.height - strip;
         let _: () = msg_send![&*container, setFrame: frame];
-        let _: () = msg_send![&*bar, setFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(frame.size.width, STRIP))];
+        let _: () = msg_send![&*bar, setFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(frame.size.width, strip))];
         for (i, b) in buttons.iter().enumerate() {
             let f: NSRect = msg_send![&**b, frame];
             let x = if rtl { frame.size.width - 20.0 - f.size.width - 20.0 * i as f64 } else { 20.0 + 20.0 * i as f64 };
-            let _: () = msg_send![&**b, setFrameOrigin: NSPoint::new(x, ((STRIP - f.size.height) / 2.0).round())];
+            let _: () = msg_send![&**b, setFrameOrigin: NSPoint::new(x, ((strip - f.size.height) / 2.0).round())];
         }
     }
 }
@@ -353,7 +499,7 @@ fn status_item(mtm: MainThreadMarker, delegate: &AppDelegate) {
 /// `prefers-color-scheme`) switch together. "system" follows macOS.
 pub(super) fn set_appearance(theme: &str) {
     let name = match theme {
-        "dark" => Some("NSAppearanceNameDarkAqua"),
+        "dark" | "grey" => Some("NSAppearanceNameDarkAqua"),
         "light" => Some("NSAppearanceNameAqua"),
         _ => None,
     };
@@ -398,9 +544,10 @@ fn show_window(mtm: MainThreadMarker) {
                 && let Some(tx) = PAGE_TX.with(|t| t.borrow().clone())
             {
                 let frame = NSRect::new(NSPoint::new(0.0, 0.0), window.frame().size);
+                GLASS_ON.store(initial_glass(), std::sync::atomic::Ordering::Relaxed);
                 let webview = make_webview(mtm, frame, tx, false, None);
                 QUEUED.with(|q| *q.borrow_mut() = Some(VecDeque::new()));
-                window.setContentView(Some(&webview));
+                mount_content(mtm, window, &webview);
                 WEBVIEW.with(|v| *v.borrow_mut() = Some(webview));
                 place_lights(window);
                 page_kept = false;
@@ -617,6 +764,98 @@ pub(super) fn pick_compose_file(title: &str, _filters: &[String; 2], done: impl 
             let _: () = msg_send![&*panel, setMessage: &*words];
             let kinds = objc2_foundation::NSArray::from_retained_slice(&[NSString::from_str("yaml"), NSString::from_str("yml")]);
             let _: () = msg_send![&*panel, setAllowedFileTypes: &*kinds];
+            let answer: isize = msg_send![&*panel, runModal];
+            if answer != 1 {
+                return None;
+            }
+            let url: Option<Retained<AnyObject>> = msg_send![&*panel, URL];
+            let path: Option<Retained<NSString>> = msg_send![&*url?, path];
+            Some(std::path::PathBuf::from(path?.to_string()))
+        })();
+        done(picked);
+    });
+}
+
+/// New machine → Open file…: AppKit's open panel for container image archives
+/// (.tar, .tar.gz, .tgz). `done` gets the path, or None when cancelled.
+pub(super) fn pick_image_file(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    DispatchQueue::main().exec_async(move || {
+        // SAFETY: on the main thread (main queue); NSOpenPanel's documented
+        // messages, with the argument types AppKit declares.
+        let picked = (|| unsafe {
+            let panel: Retained<AnyObject> = msg_send![objc2::class!(NSOpenPanel), openPanel];
+            let _: () = msg_send![&*panel, setCanChooseFiles: true];
+            let _: () = msg_send![&*panel, setCanChooseDirectories: false];
+            let _: () = msg_send![&*panel, setAllowsMultipleSelection: false];
+            let words = NSString::from_str(&title);
+            let _: () = msg_send![&*panel, setTitle: &*words];
+            let _: () = msg_send![&*panel, setMessage: &*words];
+            let kinds = objc2_foundation::NSArray::from_retained_slice(&[
+                NSString::from_str("tar"),
+                NSString::from_str("gz"),
+                NSString::from_str("tgz"),
+                NSString::from_str("zst"),
+            ]);
+            let _: () = msg_send![&*panel, setAllowedFileTypes: &*kinds];
+            let answer: isize = msg_send![&*panel, runModal];
+            if answer != 1 {
+                return None;
+            }
+            let url: Option<Retained<AnyObject>> = msg_send![&*panel, URL];
+            let path: Option<Retained<NSString>> = msg_send![&*url?, path];
+            Some(std::path::PathBuf::from(path?.to_string()))
+        })();
+        done(picked);
+    });
+}
+
+/// New machine → My own setup script…: AppKit's open panel for shell scripts.
+pub(super) fn pick_script_file(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    DispatchQueue::main().exec_async(move || {
+        // SAFETY: on the main thread (main queue); NSOpenPanel's documented
+        // messages, with the argument types AppKit declares.
+        let picked = (|| unsafe {
+            let panel: Retained<AnyObject> = msg_send![objc2::class!(NSOpenPanel), openPanel];
+            let _: () = msg_send![&*panel, setCanChooseFiles: true];
+            let _: () = msg_send![&*panel, setCanChooseDirectories: false];
+            let _: () = msg_send![&*panel, setAllowsMultipleSelection: false];
+            let words = NSString::from_str(&title);
+            let _: () = msg_send![&*panel, setTitle: &*words];
+            let _: () = msg_send![&*panel, setMessage: &*words];
+            let answer: isize = msg_send![&*panel, runModal];
+            if answer != 1 {
+                return None;
+            }
+            let url: Option<Retained<AnyObject>> = msg_send![&*panel, URL];
+            let path: Option<Retained<NSString>> = msg_send![&*url?, path];
+            Some(std::path::PathBuf::from(path?.to_string()))
+        })();
+        done(picked);
+    });
+}
+
+/// New machine -> Import config (.yaml)...: AppKit's open panel for YAML configs.
+pub(super) fn pick_config_file(title: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    pick_script_file(title, done);
+}
+
+/// Machine Export: AppKit's save panel for choosing a `.tar` or `.tar.gz` output path.
+pub(super) fn pick_save_file(title: &str, default_name: &str, done: impl FnOnce(Option<std::path::PathBuf>) + Send + 'static) {
+    let title = title.to_owned();
+    let default_name = default_name.to_owned();
+    DispatchQueue::main().exec_async(move || {
+        // SAFETY: on the main thread (main queue); NSSavePanel's documented
+        // messages, with the argument types AppKit declares.
+        let picked = (|| unsafe {
+            let panel: Retained<AnyObject> = msg_send![objc2::class!(NSSavePanel), savePanel];
+            let words = NSString::from_str(&title);
+            let _: () = msg_send![&*panel, setTitle: &*words];
+            let _: () = msg_send![&*panel, setMessage: &*words];
+            let fname = NSString::from_str(&default_name);
+            let _: () = msg_send![&*panel, setNameFieldStringValue: &*fname];
+            let _: () = msg_send![&*panel, setCanCreateDirectories: true];
             let answer: isize = msg_send![&*panel, runModal];
             if answer != 1 {
                 return None;

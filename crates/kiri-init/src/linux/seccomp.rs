@@ -67,6 +67,7 @@ const CAP_SYS_ADMIN: u32 = 21;
 const CAP_SYS_BOOT: u32 = 22;
 const CAP_SYS_NICE: u32 = 23;
 const CAP_SYS_TIME: u32 = 25;
+const CAP_SYSLOG: u32 = 34;
 const CAP_PERFMON: u32 = 38;
 const CAP_BPF: u32 = 39;
 
@@ -194,97 +195,102 @@ struct DeniedRule {
     nr: libc::c_long,
     #[cfg(target_arch = "x86_64")]
     i386: &'static [u32],
-    cap: Option<u32>,
+    caps: &'static [u32],
 }
 
 /// Denied syscalls, each with its i386 counterpart(s) on x86-64 and the
-/// capability that would allow it (or none).
+/// capabilities that allow it (empty means always denied).
 fn denied() -> Vec<DeniedRule> {
     use libc::*;
     macro_rules! rule {
-        ($nr:expr, [$($i386:expr),*], $cap:expr) => {
+        ($nr:expr, [$($i386:expr),*], [$($cap:expr),*]) => {
             DeniedRule {
                 nr: $nr,
                 #[cfg(target_arch = "x86_64")]
                 i386: &[$($i386),*],
-                cap: $cap,
+                caps: &[$($cap),*],
             }
         };
     }
     vec![
         // Kernel keyrings are not namespaced.
-        rule!(SYS_add_key, [i386::ADD_KEY], None),
-        rule!(SYS_keyctl, [i386::KEYCTL], None),
-        // Kernel log and KASLR hints; Docker allows it only with CAP_SYSLOG.
-        rule!(libc::SYS_syslog, [i386::SYSLOG], None),
-        rule!(SYS_request_key, [i386::REQUEST_KEY], None),
+        rule!(SYS_add_key, [i386::ADD_KEY], []),
+        rule!(SYS_keyctl, [i386::KEYCTL], []),
+        // Kernel log and KASLR hints; Kiri allows syslog(2) only with
+        // CAP_SYSLOG (deliberately stricter than Docker, which also allows it
+        // with CAP_SYS_ADMIN).
+        rule!(libc::SYS_syslog, [i386::SYSLOG], [CAP_SYSLOG]),
+        rule!(SYS_request_key, [i386::REQUEST_KEY], []),
         // Modules and kexec (`syscall_32.tbl` has no `kexec_file_load`).
-        rule!(SYS_init_module, [i386::INIT_MODULE], Some(CAP_SYS_MODULE)),
-        rule!(SYS_finit_module, [i386::FINIT_MODULE], Some(CAP_SYS_MODULE)),
-        rule!(SYS_delete_module, [i386::DELETE_MODULE], Some(CAP_SYS_MODULE)),
-        rule!(SYS_kexec_load, [i386::KEXEC_LOAD], Some(CAP_SYS_BOOT)),
-        rule!(SYS_KEXEC_FILE_LOAD, [], Some(CAP_SYS_BOOT)),
-        rule!(SYS_reboot, [i386::REBOOT], Some(CAP_SYS_BOOT)),
+        rule!(SYS_init_module, [i386::INIT_MODULE], [CAP_SYS_MODULE]),
+        rule!(SYS_finit_module, [i386::FINIT_MODULE], [CAP_SYS_MODULE]),
+        rule!(SYS_delete_module, [i386::DELETE_MODULE], [CAP_SYS_MODULE]),
+        rule!(SYS_kexec_load, [i386::KEXEC_LOAD], [CAP_SYS_BOOT]),
+        rule!(SYS_KEXEC_FILE_LOAD, [], [CAP_SYS_BOOT]),
+        rule!(SYS_reboot, [i386::REBOOT], [CAP_SYS_BOOT]),
         // The VM's clock and accounting.
         // clock_adjtime stays open, as in Docker's default: glibc reads the clock state through it
         // (adjtimex and ntp_adjtime with modes 0), and the kernel itself refuses any change without
         // CAP_SYS_TIME. On i386 `stime` and `clock_settime64` also set the clock.
-        rule!(SYS_clock_settime, [i386::STIME, i386::CLOCK_SETTIME, i386::CLOCK_SETTIME64], Some(CAP_SYS_TIME)),
-        rule!(SYS_settimeofday, [i386::SETTIMEOFDAY], Some(CAP_SYS_TIME)),
-        rule!(SYS_acct, [i386::ACCT], Some(CAP_SYS_PACCT)),
+        rule!(SYS_clock_settime, [i386::STIME, i386::CLOCK_SETTIME, i386::CLOCK_SETTIME64], [CAP_SYS_TIME]),
+        rule!(SYS_settimeofday, [i386::SETTIMEOFDAY], [CAP_SYS_TIME]),
+        rule!(SYS_acct, [i386::ACCT], [CAP_SYS_PACCT]),
         // Swap, quotas, NUMA policy.
-        rule!(SYS_swapon, [i386::SWAPON], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_swapoff, [i386::SWAPOFF], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_quotactl, [i386::QUOTACTL], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_mbind, [i386::MBIND], Some(CAP_SYS_NICE)),
-        rule!(SYS_set_mempolicy, [i386::SET_MEMPOLICY], Some(CAP_SYS_NICE)),
-        rule!(SYS_migrate_pages, [i386::MIGRATE_PAGES], Some(CAP_SYS_NICE)),
-        rule!(SYS_move_pages, [i386::MOVE_PAGES], Some(CAP_SYS_NICE)),
+        rule!(SYS_swapon, [i386::SWAPON], [CAP_SYS_ADMIN]),
+        rule!(SYS_swapoff, [i386::SWAPOFF], [CAP_SYS_ADMIN]),
+        rule!(SYS_quotactl, [i386::QUOTACTL], [CAP_SYS_ADMIN]),
+        rule!(SYS_mbind, [i386::MBIND], [CAP_SYS_NICE]),
+        rule!(SYS_set_mempolicy, [i386::SET_MEMPOLICY], [CAP_SYS_NICE]),
+        rule!(SYS_migrate_pages, [i386::MIGRATE_PAGES], [CAP_SYS_NICE]),
+        rule!(SYS_move_pages, [i386::MOVE_PAGES], [CAP_SYS_NICE]),
         // Mounts and namespaces. i386 also has one-argument `umount` (22).
-        rule!(SYS_mount, [i386::MOUNT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_umount2, [i386::UMOUNT, i386::UMOUNT2], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_pivot_root, [i386::PIVOT_ROOT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_open_tree, [i386::OPEN_TREE], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_move_mount, [i386::MOVE_MOUNT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_fsopen, [i386::FSOPEN], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_fsconfig, [i386::FSCONFIG], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_fsmount, [i386::FSMOUNT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_fspick, [i386::FSPICK], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_mount_setattr, [i386::MOUNT_SETATTR], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_unshare, [i386::UNSHARE], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_setns, [i386::SETNS], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_name_to_handle_at, [i386::NAME_TO_HANDLE_AT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_open_by_handle_at, [i386::OPEN_BY_HANDLE_AT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_lookup_dcookie, [i386::LOOKUP_DCOOKIE], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_vhangup, [i386::VHANGUP], Some(CAP_SYS_ADMIN)),
-        // Kernel attack surface Docker also closes.
-        rule!(SYS_bpf, [i386::BPF], Some(CAP_BPF)),
-        rule!(SYS_perf_event_open, [i386::PERF_EVENT_OPEN], Some(CAP_PERFMON)),
-        rule!(SYS_userfaultfd, [i386::USERFAULTFD], None),
-        rule!(SYS_io_uring_setup, [i386::IO_URING_SETUP], None),
-        rule!(SYS_io_uring_enter, [i386::IO_URING_ENTER], None),
-        rule!(SYS_io_uring_register, [i386::IO_URING_REGISTER], None),
+        rule!(SYS_mount, [i386::MOUNT], [CAP_SYS_ADMIN]),
+        rule!(SYS_umount2, [i386::UMOUNT, i386::UMOUNT2], [CAP_SYS_ADMIN]),
+        rule!(SYS_pivot_root, [i386::PIVOT_ROOT], [CAP_SYS_ADMIN]),
+        rule!(SYS_open_tree, [i386::OPEN_TREE], [CAP_SYS_ADMIN]),
+        rule!(SYS_move_mount, [i386::MOVE_MOUNT], [CAP_SYS_ADMIN]),
+        rule!(SYS_fsopen, [i386::FSOPEN], [CAP_SYS_ADMIN]),
+        rule!(SYS_fsconfig, [i386::FSCONFIG], [CAP_SYS_ADMIN]),
+        rule!(SYS_fsmount, [i386::FSMOUNT], [CAP_SYS_ADMIN]),
+        rule!(SYS_fspick, [i386::FSPICK], [CAP_SYS_ADMIN]),
+        rule!(SYS_mount_setattr, [i386::MOUNT_SETATTR], [CAP_SYS_ADMIN]),
+        rule!(SYS_unshare, [i386::UNSHARE], [CAP_SYS_ADMIN]),
+        rule!(SYS_setns, [i386::SETNS], [CAP_SYS_ADMIN]),
+        rule!(SYS_name_to_handle_at, [i386::NAME_TO_HANDLE_AT], [CAP_SYS_ADMIN]),
+        rule!(SYS_open_by_handle_at, [i386::OPEN_BY_HANDLE_AT], [CAP_SYS_ADMIN]),
+        rule!(SYS_lookup_dcookie, [i386::LOOKUP_DCOOKIE], [CAP_SYS_ADMIN]),
+        rule!(SYS_vhangup, [i386::VHANGUP], [CAP_SYS_ADMIN]),
+        // Kernel attack surface Docker also closes. On Linux and in Docker's
+        // default profile, CAP_SYS_ADMIN also authorizes bpf(2) and
+        // perf_event_open(2) (required by non-privileged Cilium agents under
+        // RuntimeDefault seccomp).
+        rule!(SYS_bpf, [i386::BPF], [CAP_BPF, CAP_SYS_ADMIN]),
+        rule!(SYS_perf_event_open, [i386::PERF_EVENT_OPEN], [CAP_PERFMON, CAP_SYS_ADMIN]),
+        rule!(SYS_userfaultfd, [i386::USERFAULTFD], []),
+        rule!(SYS_io_uring_setup, [i386::IO_URING_SETUP], []),
+        rule!(SYS_io_uring_enter, [i386::IO_URING_ENTER], []),
+        rule!(SYS_io_uring_register, [i386::IO_URING_REGISTER], []),
         // Also closed by Docker's profile, each behind the capability that
         // makes it legitimate there.
-        rule!(SYS_sethostname, [i386::SETHOSTNAME], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_setdomainname, [i386::SETDOMAINNAME], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_fanotify_init, [i386::FANOTIFY_INIT], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_QUOTACTL_FD, [i386::QUOTACTL_FD], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_OPEN_TREE_ATTR, [i386::OPEN_TREE_ATTR], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_LSM_GET_SELF_ATTR, [i386::LSM_GET_SELF_ATTR], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_LSM_SET_SELF_ATTR, [i386::LSM_SET_SELF_ATTR], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_LSM_LIST_MODULES, [i386::LSM_LIST_MODULES], Some(CAP_SYS_ADMIN)),
-        rule!(SYS_kcmp, [i386::KCMP], Some(CAP_SYS_PTRACE)),
-        rule!(SYS_pidfd_getfd, [i386::PIDFD_GETFD], Some(CAP_SYS_PTRACE)),
-        rule!(SYS_PROCESS_MADVISE, [i386::PROCESS_MADVISE], Some(CAP_SYS_PTRACE)),
-        rule!(SYS_get_mempolicy, [i386::GET_MEMPOLICY], Some(CAP_SYS_NICE)),
-        rule!(SYS_SET_MEMPOLICY_HOME_NODE, [i386::SET_MEMPOLICY_HOME_NODE], Some(CAP_SYS_NICE)),
+        rule!(SYS_sethostname, [i386::SETHOSTNAME], [CAP_SYS_ADMIN]),
+        rule!(SYS_setdomainname, [i386::SETDOMAINNAME], [CAP_SYS_ADMIN]),
+        rule!(SYS_fanotify_init, [i386::FANOTIFY_INIT], [CAP_SYS_ADMIN]),
+        rule!(SYS_QUOTACTL_FD, [i386::QUOTACTL_FD], [CAP_SYS_ADMIN]),
+        rule!(SYS_OPEN_TREE_ATTR, [i386::OPEN_TREE_ATTR], [CAP_SYS_ADMIN]),
+        rule!(SYS_LSM_GET_SELF_ATTR, [i386::LSM_GET_SELF_ATTR], [CAP_SYS_ADMIN]),
+        rule!(SYS_LSM_SET_SELF_ATTR, [i386::LSM_SET_SELF_ATTR], [CAP_SYS_ADMIN]),
+        rule!(SYS_LSM_LIST_MODULES, [i386::LSM_LIST_MODULES], [CAP_SYS_ADMIN]),
+        rule!(SYS_kcmp, [i386::KCMP], [CAP_SYS_PTRACE]),
+        rule!(SYS_pidfd_getfd, [i386::PIDFD_GETFD], [CAP_SYS_PTRACE]),
+        rule!(SYS_PROCESS_MADVISE, [i386::PROCESS_MADVISE], [CAP_SYS_PTRACE]),
+        rule!(SYS_get_mempolicy, [i386::GET_MEMPOLICY], [CAP_SYS_NICE]),
+        rule!(SYS_SET_MEMPOLICY_HOME_NODE, [i386::SET_MEMPOLICY_HOME_NODE], [CAP_SYS_NICE]),
         #[cfg(target_arch = "x86_64")]
-        rule!(SYS_ioperm, [i386::IOPERM], Some(CAP_SYS_RAWIO)),
+        rule!(SYS_ioperm, [i386::IOPERM], [CAP_SYS_RAWIO]),
         #[cfg(target_arch = "x86_64")]
-        rule!(SYS_iopl, [i386::IOPL], Some(CAP_SYS_RAWIO)),
+        rule!(SYS_iopl, [i386::IOPL], [CAP_SYS_RAWIO]),
         #[cfg(target_arch = "x86_64")]
-        rule!(SYS_modify_ldt, [i386::MODIFY_LDT], None),
+        rule!(SYS_modify_ldt, [i386::MODIFY_LDT], []),
     ]
 }
 
@@ -395,12 +401,17 @@ fn deny_clone_namespaces(p: &mut Vec<Insn>, clone3_nr: u32, clone_nr: u32) {
 }
 
 /// The filter for `--privileged` and `seccomp=unconfined`: nothing of the
-/// default profile, only the host boundary. io_uring goes too, since its
-/// socket operation makes a socket without the syscall a filter sees.
-fn boundary() -> Vec<Insn> {
+/// default profile, only the host boundary. io_uring goes too by default, since
+/// its socket operation makes a socket without the syscall a filter sees;
+/// `allow_io_uring` lifts only the three io_uring syscalls while keeping
+/// `AF_VSOCK`, foreign-architecture refusal, and i386 `socketcall` guards in
+/// place (#1238).
+fn boundary(allow_io_uring: bool) -> Vec<Insn> {
     let mut native = Vec::new();
-    for nr in [libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register] {
-        deny(&mut native, nr as u32);
+    if !allow_io_uring {
+        for nr in [libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register] {
+            deny(&mut native, nr as u32);
+        }
     }
     deny_vsock(&mut native, libc::SYS_socket as u32);
     #[cfg(target_arch = "aarch64")]
@@ -408,8 +419,10 @@ fn boundary() -> Vec<Insn> {
     #[cfg(target_arch = "x86_64")]
     {
         let mut compat = Vec::new();
-        for nr in [i386::IO_URING_SETUP, i386::IO_URING_ENTER, i386::IO_URING_REGISTER] {
-            deny(&mut compat, nr);
+        if !allow_io_uring {
+            for nr in [i386::IO_URING_SETUP, i386::IO_URING_ENTER, i386::IO_URING_REGISTER] {
+                deny(&mut compat, nr);
+            }
         }
         deny_vsock(&mut compat, i386::SOCKET);
         deny_i386_socketcall_create(&mut compat);
@@ -417,13 +430,17 @@ fn boundary() -> Vec<Insn> {
     }
 }
 
+fn is_io_uring_syscall(nr: libc::c_long) -> bool {
+    matches!(nr, libc::SYS_io_uring_setup | libc::SYS_io_uring_enter | libc::SYS_io_uring_register)
+}
+
 /// Builds the filter for a container that keeps `caps` (one bit each).
-fn program(caps: u64) -> Vec<Insn> {
+fn program(caps: u64, allow_io_uring: bool) -> Vec<Insn> {
     let has = |cap: u32| caps & (1u64 << cap) != 0;
     let rules = denied();
     let mut native = Vec::new();
     for r in &rules {
-        if r.cap.is_some_and(has) {
+        if r.caps.iter().copied().any(has) || (allow_io_uring && is_io_uring_syscall(r.nr)) {
             continue;
         }
         deny(&mut native, r.nr as u32);
@@ -439,7 +456,7 @@ fn program(caps: u64) -> Vec<Insn> {
     {
         let mut compat = Vec::new();
         for r in &rules {
-            if r.cap.is_some_and(has) {
+            if r.caps.iter().copied().any(has) || (allow_io_uring && is_io_uring_syscall(r.nr)) {
                 continue;
             }
             for &nr in r.i386 {
@@ -479,11 +496,295 @@ pub fn check(program: &[u8]) -> io::Result<()> {
     decode(program).map(drop)
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct IoSqringOffsets {
+    head: u32,
+    tail: u32,
+    ring_mask: u32,
+    ring_entries: u32,
+    flags: u32,
+    dropped: u32,
+    array: u32,
+    resv1: u32,
+    user_addr: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IoCqringOffsets {
+    head: u32,
+    tail: u32,
+    ring_mask: u32,
+    ring_entries: u32,
+    overflow: u32,
+    cqes: u32,
+    flags: u32,
+    resv1: u32,
+    user_addr: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IoUringParams {
+    sq_entries: u32,
+    cq_entries: u32,
+    flags: u32,
+    sq_thread_cpu: u32,
+    sq_thread_idle: u32,
+    features: u32,
+    wq_fd: u32,
+    resv: [u32; 3],
+    sq_off: IoSqringOffsets,
+    cq_off: IoCqringOffsets,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IoUringSqe {
+    opcode: u8,
+    flags: u8,
+    ioprio: u16,
+    fd: i32,
+    off: u64,
+    addr: u64,
+    len: u32,
+    rw_flags: u32,
+    user_data: u64,
+    buf_index: u16,
+    personality: u16,
+    splice_fd_in: i32,
+    _pad: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IoUringCqe {
+    user_data: u64,
+    res: i32,
+    flags: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<IoUringParams>() == 120);
+    assert!(std::mem::size_of::<IoUringSqe>() == 64);
+    assert!(std::mem::size_of::<IoUringCqe>() == 16);
+};
+
+const IORING_OFF_SQ_RING: libc::off_t = 0;
+const IORING_OFF_CQ_RING: libc::off_t = 0x0800_0000;
+const IORING_OFF_SQES: libc::off_t = 0x1000_0000;
+const IORING_OP_SOCKET: u8 = 45;
+const IORING_ENTER_GETEVENTS: u32 = 1;
+const IORING_FEAT_SINGLE_MMAP: u32 = 1;
+
+/// Probes the running kernel to verify whether `IORING_OP_SOCKET(AF_VSOCK)` is
+/// blocked at the kernel level. Never treats `EPERM`/`EACCES` on `io_uring_setup`
+/// as proof of protection (since `io_uring` availability can change at runtime).
+/// On the guest VM (`!host_process`), requires positive `-EAFNOSUPPORT` from
+/// `IORING_OP_SOCKET(AF_VSOCK)` (kernel patch 0023); `ENOSYS` is not cached as
+/// positive proof. On a Linux host (`host_process`), accepts `ENOSYS` (kernel
+/// built without io_uring) or `-EAFNOSUPPORT`/`-EINVAL`/`-EOPNOTSUPP`.
+fn probe_io_uring_blocks_vsock_kernel(host_process: bool) -> bool {
+    let mut params = IoUringParams::default();
+    // SAFETY: valid `IoUringParams` buffer for `io_uring_setup(2)`.
+    let ring_fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1u32, &mut params as *mut IoUringParams) } as libc::c_int;
+    if ring_fd < 0 {
+        let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        // On Linux hosts, ENOSYS proves the kernel was built without io_uring;
+        // on the guest VM, require positive -EAFNOSUPPORT from io_socket_prep.
+        return host_process && err == libc::ENOSYS;
+    }
+
+    let sq_sz = (params.sq_off.array as usize).saturating_add((params.sq_entries as usize).saturating_mul(4));
+    let cq_sz = (params.cq_off.cqes as usize).saturating_add((params.cq_entries as usize).saturating_mul(std::mem::size_of::<IoUringCqe>()));
+    let single = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
+    let sq_map_sz = if single { sq_sz.max(cq_sz) } else { sq_sz };
+    let sqes_sz = (params.sq_entries as usize).saturating_mul(std::mem::size_of::<IoUringSqe>());
+
+    // SAFETY: mapping the io_uring ring buffers returned by `io_uring_setup`.
+    let sq_ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            sq_map_sz,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_POPULATE,
+            ring_fd,
+            IORING_OFF_SQ_RING,
+        )
+    };
+    if sq_ptr == libc::MAP_FAILED {
+        // SAFETY: valid fd.
+        unsafe { libc::close(ring_fd) };
+        return false;
+    }
+    let cq_ptr = if single {
+        sq_ptr
+    } else {
+        // SAFETY: mapping the CQ ring returned by `io_uring_setup`.
+        unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                cq_sz,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_POPULATE,
+                ring_fd,
+                IORING_OFF_CQ_RING,
+            )
+        }
+    };
+    if cq_ptr == libc::MAP_FAILED {
+        // SAFETY: unmapping valid sq_ptr and closing ring_fd.
+        unsafe {
+            libc::munmap(sq_ptr, sq_map_sz);
+            libc::close(ring_fd);
+        }
+        return false;
+    }
+    // SAFETY: mapping the SQE array returned by `io_uring_setup`.
+    let sqes_ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            sqes_sz,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_POPULATE,
+            ring_fd,
+            IORING_OFF_SQES,
+        )
+    };
+    if sqes_ptr == libc::MAP_FAILED {
+        // SAFETY: unmapping valid mappings and closing ring_fd.
+        unsafe {
+            if !single {
+                libc::munmap(cq_ptr, cq_sz);
+            }
+            libc::munmap(sq_ptr, sq_map_sz);
+            libc::close(ring_fd);
+        }
+        return false;
+    }
+
+    let blocked = (|| {
+        // SAFETY: all ring offsets are validated by the kernel for this ring_fd.
+        unsafe {
+            let sqe = &mut *(sqes_ptr as *mut IoUringSqe);
+            *sqe = IoUringSqe {
+                opcode: IORING_OP_SOCKET,
+                fd: libc::AF_VSOCK,
+                off: libc::SOCK_STREAM as u64,
+                len: 0,
+                user_data: 0x5653_4f43,
+                ..IoUringSqe::default()
+            };
+            let sq_array = (sq_ptr as *mut u8).add(params.sq_off.array as usize) as *mut u32;
+            std::ptr::write_volatile(sq_array, 0);
+            let sq_tail = (sq_ptr as *mut u8).add(params.sq_off.tail as usize) as *mut std::sync::atomic::AtomicU32;
+            (*sq_tail).store(1, std::sync::atomic::Ordering::Release);
+
+            let ret = libc::syscall(
+                libc::SYS_io_uring_enter,
+                ring_fd,
+                1u32,
+                1u32,
+                IORING_ENTER_GETEVENTS,
+                std::ptr::null::<libc::sigset_t>(),
+                0usize,
+            );
+            if ret < 0 {
+                return false;
+            }
+            let cq_tail = (cq_ptr as *const u8).add(params.cq_off.tail as usize) as *const std::sync::atomic::AtomicU32;
+            if (*cq_tail).load(std::sync::atomic::Ordering::Acquire) == 0 {
+                return false;
+            }
+            let cqe = &*((cq_ptr as *const u8).add(params.cq_off.cqes as usize) as *const IoUringCqe);
+            let res = cqe.res;
+            if res >= 0 {
+                libc::close(res);
+                return false;
+            }
+            if host_process {
+                matches!(-res, libc::EAFNOSUPPORT | libc::EINVAL | libc::EOPNOTSUPP)
+            } else {
+                -res == libc::EAFNOSUPPORT
+            }
+        }
+    })();
+
+    // SAFETY: unmapping all valid mappings and closing ring_fd.
+    unsafe {
+        libc::munmap(sqes_ptr, sqes_sz);
+        if !single {
+            libc::munmap(cq_ptr, cq_sz);
+        }
+        libc::munmap(sq_ptr, sq_map_sz);
+        libc::close(ring_fd);
+    }
+    blocked
+}
+
+/// Caches only a positive proof on the immutable macOS guest kernel that
+/// `IORING_OP_SOCKET(AF_VSOCK)` returns `-EAFNOSUPPORT` (never caches a
+/// negative or inconclusive probe).
+static GUEST_VSOCK_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Warms up the guest kernel `IORING_OP_SOCKET(AF_VSOCK)` probe once at VM
+/// agent boot, caching only a positive `-EAFNOSUPPORT` result.
+pub fn warm_guest_io_uring_vsock_probe() -> bool {
+    if GUEST_VSOCK_BLOCKED.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    if probe_io_uring_blocks_vsock_kernel(false) {
+        GUEST_VSOCK_BLOCKED.store(true, std::sync::atomic::Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+/// Enforces the `AF_VSOCK` host boundary before lifting `io_uring` syscalls on
+/// both the macOS guest VM (`!host_process`) and Linux hosts (`host_process`).
+/// Fails closed unless `IORING_OP_SOCKET(AF_VSOCK)` is blocked by the kernel
+/// (guest patch 0023 or a Linux host without vsock) or by Kiri's default
+/// AppArmor profile with enforced `deny network vsock,` (#1238).
+pub fn check_io_uring_vsock_boundary(host_process: bool, apparmor_blocks_vsock: bool) -> io::Result<()> {
+    check_io_uring_vsock_boundary_with(host_process, apparmor_blocks_vsock, || {
+        if host_process {
+            probe_io_uring_blocks_vsock_kernel(true)
+        } else {
+            warm_guest_io_uring_vsock_probe()
+        }
+    })
+}
+
+fn check_io_uring_vsock_boundary_with(
+    host_process: bool,
+    apparmor_blocks_vsock: bool,
+    kernel_blocks_vsock: impl FnOnce() -> bool,
+) -> io::Result<()> {
+    if host_process && apparmor_blocks_vsock {
+        return Ok(());
+    }
+    if kernel_blocks_vsock() {
+        return Ok(());
+    }
+    let msg = if host_process {
+        "unable to start container process: io_uring opt-in requires kernel or AppArmor enforcement blocking AF_VSOCK via io_uring"
+    } else {
+        "unable to start container process: io_uring opt-in requires a guest kernel that blocks AF_VSOCK via io_uring (update the guest kernel)"
+    };
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, msg))
+}
+
 /// Installs the default filter on this process, or with `None` only the
 /// host boundary; what it execs inherits it. Needs CAP_SYS_ADMIN (or
 /// no_new_privs), so it runs before the user switch.
-pub fn install(caps: Option<u64>) -> io::Result<()> {
-    set_filter(&caps.map_or_else(boundary, program), SECCOMP_FILTER_FLAG_SPEC_ALLOW)
+pub fn install(caps: Option<u64>, allow_io_uring: bool) -> io::Result<()> {
+    let insns = match caps {
+        Some(c) => program(c, allow_io_uring),
+        None => boundary(allow_io_uring),
+    };
+    set_filter(&insns, SECCOMP_FILTER_FLAG_SPEC_ALLOW)
 }
 
 /// Installs a profile the daemon compiled together with the host boundary:
@@ -492,17 +793,17 @@ pub fn install(caps: Option<u64>) -> io::Result<()> {
 /// last, so the profile's `seccomp()` call is the only one it is not
 /// installed under: a profile that denies `seccomp` (or kills on it) still
 /// starts, and the container sees exactly one call, as under runc.
-pub fn install_profile(program: &[u8], spec_allow: bool) -> io::Result<()> {
+pub fn install_profile(program: &[u8], spec_allow: bool, allow_io_uring: bool) -> io::Result<()> {
     let program = decode(program)?;
-    set_filter(&boundary(), SECCOMP_FILTER_FLAG_SPEC_ALLOW)?;
+    set_filter(&boundary(allow_io_uring), SECCOMP_FILTER_FLAG_SPEC_ALLOW)?;
     set_filter(&program, profile_flags(spec_allow))
 }
 
 /// Only the host boundary, for a container whose profile follows later
 /// (`install_late`): under no-new-privileges runc installs the profile as
 /// late as it can, just before the program starts.
-pub fn install_boundary() -> io::Result<()> {
-    set_filter(&boundary(), SECCOMP_FILTER_FLAG_SPEC_ALLOW)
+pub fn install_boundary(allow_io_uring: bool) -> io::Result<()> {
+    set_filter(&boundary(allow_io_uring), SECCOMP_FILTER_FLAG_SPEC_ALLOW)
 }
 
 /// A profile the daemon compiled, on top of what is installed already. With
@@ -551,18 +852,18 @@ mod tests {
 
     #[test]
     fn capabilities_relax_the_filter() {
-        let plain = program(0).len();
-        let admin = program(1 << CAP_SYS_ADMIN).len();
+        let plain = program(0, false).len();
+        let admin = program(1 << CAP_SYS_ADMIN, false).len();
         assert!(admin < plain, "SYS_ADMIN allows mounts and namespaces");
-        for p in [program(0), program(u64::MAX)] {
+        for p in [program(0, false), program(u64::MAX, false), program(0, true), program(u64::MAX, true)] {
             check_jumps(&p);
         }
     }
 
     #[test]
     fn vsock_sockets_are_refused_for_everyone() {
-        for p in [program(0), program(u64::MAX), boundary()] {
-            // socket(AF_VSOCK, …): the number, then arg0, then EAFNOSUPPORT.
+        for p in [program(0, false), program(u64::MAX, false), boundary(false), program(0, true), program(u64::MAX, true), boundary(true)] {
+            // socket(AF_VSOCK, ...): the number, then arg0, then EAFNOSUPPORT.
             let at = p.iter().position(|i| i.code == JEQ_K && i.k == libc::SYS_socket as u32).expect("a socket rule");
             assert_eq!((p[at + 1].code, p[at + 1].k), (LD_W_ABS, OFF_ARG0));
             assert_eq!((p[at + 2].code, p[at + 2].k, p[at + 2].jf), (JEQ_K, libc::AF_VSOCK as u32, 1));
@@ -577,7 +878,7 @@ mod tests {
 
     #[test]
     fn boundary_keeps_only_the_host_boundary() {
-        let p = boundary();
+        let p = boundary(false);
         let eperm = RET_ERRNO | libc::EPERM as u32;
         for nr in [libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register] {
             assert_eq!(answer(&p, nr as u32, 0), eperm, "io_uring makes sockets the filter cannot see");
@@ -591,6 +892,70 @@ mod tests {
             "clone3 left alone",
         );
         check_jumps(&p);
+    }
+
+    #[test]
+    fn io_uring_opt_in_allows_only_io_uring_and_keeps_vsock_blocked() {
+        let eperm = RET_ERRNO | libc::EPERM as u32;
+        let eafnosupport = RET_ERRNO | libc::EAFNOSUPPORT as u32;
+        let default_blocked = program(0, false);
+        let default_allowed = program(0, true);
+        let bound_blocked = boundary(false);
+        let bound_allowed = boundary(true);
+
+        for p in [&default_blocked, &default_allowed, &bound_blocked, &bound_allowed] {
+            check_jumps(p);
+            assert_eq!(answer(p, libc::SYS_socket as u32, libc::AF_VSOCK as u32), eafnosupport, "AF_VSOCK must always stay blocked");
+            assert_eq!(answer(p, libc::SYS_socket as u32, libc::AF_INET as u32), RET_ALLOW);
+        }
+        for nr in [libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register] {
+            assert_eq!(answer(&default_blocked, nr as u32, 0), eperm);
+            assert_eq!(answer(&bound_blocked, nr as u32, 0), eperm);
+            assert_eq!(answer(&default_allowed, nr as u32, 0), RET_ALLOW);
+            assert_eq!(answer(&bound_allowed, nr as u32, 0), RET_ALLOW);
+        }
+        // Default profile rules stay strictly active even when io_uring is opted in.
+        for nr in [libc::SYS_keyctl, libc::SYS_mount, libc::SYS_unshare, libc::SYS_userfaultfd, libc::SYS_bpf] {
+            assert_eq!(answer(&default_allowed, nr as u32, 0), eperm, "default filter must keep denying {nr}");
+            assert_eq!(answer(&bound_allowed, nr as u32, 0), RET_ALLOW);
+        }
+        assert_eq!(answer(&default_allowed, libc::SYS_personality as u32, 0x0004_0000), eperm);
+        assert_eq!(answer(&default_allowed, libc::SYS_clone3 as u32, 0), RET_ERRNO | libc::ENOSYS as u32);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let enosys = RET_ERRNO | libc::ENOSYS as u32;
+            for nr in [i386::IO_URING_SETUP, i386::IO_URING_ENTER, i386::IO_URING_REGISTER] {
+                assert_eq!(answer_arch(&default_blocked, AUDIT_ARCH_I386, nr, 0), eperm);
+                assert_eq!(answer_arch(&bound_blocked, AUDIT_ARCH_I386, nr, 0), eperm);
+                assert_eq!(answer_arch(&default_allowed, AUDIT_ARCH_I386, nr, 0), RET_ALLOW);
+                assert_eq!(answer_arch(&bound_allowed, AUDIT_ARCH_I386, nr, 0), RET_ALLOW);
+            }
+            for p in [&default_allowed, &bound_allowed] {
+                assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKET, libc::AF_VSOCK as u32), eafnosupport);
+                assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKETCALL, i386::SYS_SOCKET), enosys);
+                assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKETCALL, i386::SYS_SOCKETPAIR), enosys);
+                assert_eq!(answer_arch(p, AUDIT_ARCH, X32_SYSCALL_BIT | 1, 0), eperm);
+            }
+        }
+    }
+
+    #[test]
+    fn io_uring_vsock_boundary_checks_guest_kernel_and_allows_host() {
+        // Guest VM requires positive kernel enforcement regardless of AppArmor flag.
+        let err = check_io_uring_vsock_boundary_with(false, true, || false).expect_err("unpatched guest kernel must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("guest kernel"));
+        check_io_uring_vsock_boundary_with(false, false, || true).expect("patched guest kernel allows io_uring");
+
+        // Linux host accepts enforced AppArmor kiri-default without needing a kernel probe.
+        check_io_uring_vsock_boundary_with(true, true, || panic!("enforced AppArmor already blocks vsock")).unwrap();
+        // Linux host without AppArmor accepts a kernel that itself refuses IORING_OP_SOCKET(AF_VSOCK).
+        check_io_uring_vsock_boundary_with(true, false, || true).unwrap();
+        // Linux host without AppArmor and with an open kernel vsock path fails closed.
+        let host_err = check_io_uring_vsock_boundary_with(true, false, || false).expect_err("unprotected Linux host must fail closed");
+        assert_eq!(host_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(host_err.to_string().contains("AppArmor"));
     }
 
     /// What the kernel would answer for a call on `arch`, for the instructions
@@ -627,7 +992,7 @@ mod tests {
 
     #[test]
     fn only_docker_s_personalities_pass() {
-        let p = program(0);
+        let p = program(0, false);
         let nr = libc::SYS_personality as u32;
         for v in PERSONALITIES {
             assert_eq!(answer(&p, nr, v), RET_ALLOW, "{v:#x}");
@@ -640,7 +1005,7 @@ mod tests {
         assert_eq!(answer(&p, libc::SYS_write as u32, 0), RET_ALLOW);
         assert_eq!(answer(&p, libc::SYS_mount as u32, 0), RET_ERRNO | libc::EPERM as u32);
         // Capabilities do not matter for it.
-        assert_eq!(answer(&program(u64::MAX), nr, 0x0004_0000), RET_ERRNO | libc::EPERM as u32);
+        assert_eq!(answer(&program(u64::MAX, false), nr, 0x0004_0000), RET_ERRNO | libc::EPERM as u32);
     }
 
     #[test]
@@ -663,12 +1028,43 @@ mod tests {
             (SYS_SET_MEMPOLICY_HOME_NODE, Some(CAP_SYS_NICE)),
         ];
         for (nr, cap) in calls {
-            assert_eq!(answer(&program(0), nr as u32, 0), eperm, "{nr} denied by default");
+            assert_eq!(answer(&program(0, false), nr as u32, 0), eperm, "{nr} denied by default");
             match cap {
-                Some(c) => assert_eq!(answer(&program(1 << c), nr as u32, 0), RET_ALLOW, "{nr} opens with cap {c}"),
-                None => assert_eq!(answer(&program(u64::MAX), nr as u32, 0), eperm, "{nr} has no capability"),
+                Some(c) => assert_eq!(answer(&program(1 << c, false), nr as u32, 0), RET_ALLOW, "{nr} opens with cap {c}"),
+                None => assert_eq!(answer(&program(u64::MAX, false), nr as u32, 0), eperm, "{nr} has no capability"),
             }
         }
+    }
+
+    #[test]
+    fn bpf_perf_event_and_syslog_allow_cilium_capabilities_under_default_seccomp() {
+        let eperm = RET_ERRNO | libc::EPERM as u32;
+        // Denied without capabilities.
+        let plain = program(0, false);
+        assert_eq!(answer(&plain, libc::SYS_bpf as u32, 0), eperm);
+        assert_eq!(answer(&plain, libc::SYS_perf_event_open as u32, 0), eperm);
+        assert_eq!(answer(&plain, libc::SYS_syslog as u32, 0), eperm);
+
+        // CAP_SYS_ADMIN opens bpf and perf_event_open (matching Linux and
+        // Docker's default profile, needed by non-privileged Cilium agents
+        // under RuntimeDefault), while keeping syslog denied without CAP_SYSLOG.
+        let admin = program(1 << CAP_SYS_ADMIN, false);
+        assert_eq!(answer(&admin, libc::SYS_bpf as u32, 0), RET_ALLOW);
+        assert_eq!(answer(&admin, libc::SYS_perf_event_open as u32, 0), RET_ALLOW);
+        assert_eq!(answer(&admin, libc::SYS_syslog as u32, 0), eperm);
+
+        // Dedicated capabilities open only their own syscall.
+        let bpf = program(1 << CAP_BPF, false);
+        assert_eq!(answer(&bpf, libc::SYS_bpf as u32, 0), RET_ALLOW);
+        assert_eq!(answer(&bpf, libc::SYS_perf_event_open as u32, 0), eperm);
+
+        let perf = program(1 << CAP_PERFMON, false);
+        assert_eq!(answer(&perf, libc::SYS_perf_event_open as u32, 0), RET_ALLOW);
+        assert_eq!(answer(&perf, libc::SYS_bpf as u32, 0), eperm);
+
+        let syslog = program(1 << CAP_SYSLOG, false);
+        assert_eq!(answer(&syslog, libc::SYS_syslog as u32, 0), RET_ALLOW);
+        assert_eq!(answer(&syslog, libc::SYS_bpf as u32, 0), eperm);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -676,8 +1072,8 @@ mod tests {
     fn port_io_needs_rawio() {
         let eperm = RET_ERRNO | libc::EPERM as u32;
         for nr in [libc::SYS_ioperm, libc::SYS_iopl] {
-            assert_eq!(answer(&program(0), nr as u32, 0), eperm);
-            assert_eq!(answer(&program(1 << CAP_SYS_RAWIO), nr as u32, 0), RET_ALLOW);
+            assert_eq!(answer(&program(0, false), nr as u32, 0), eperm);
+            assert_eq!(answer(&program(1 << CAP_SYS_RAWIO, false), nr as u32, 0), RET_ALLOW);
         }
     }
 
@@ -703,8 +1099,8 @@ mod tests {
             }
         }
 
-        let plain = program(0);
-        let privileged = boundary();
+        let plain = program(0, false);
+        let privileged = boundary(false);
 
         // x32 (`AUDIT_ARCH_X86_64` with `__X32_SYSCALL_BIT`) and foreign
         // architectures (e.g. `AUDIT_ARCH_AARCH64`, `AUDIT_ARCH_ARM`) stay refused.
@@ -722,21 +1118,24 @@ mod tests {
             assert_eq!(answer_arch(&privileged, AUDIT_ARCH_I386, nr, 0), RET_ALLOW, "i386 nr {nr} should pass boundary");
         }
 
-        // Every denied rule behaves identically on i386 (both without and with its capability).
+        // Every denied rule behaves identically on i386 (both without and with its capabilities).
         for r in &rules {
             for &nr in r.i386 {
                 assert_eq!(answer_arch(&plain, AUDIT_ARCH_I386, nr, 0), eperm, "i386 nr {nr} must be denied by default");
-                match r.cap {
-                    Some(c) => assert_eq!(
-                        answer_arch(&program(1 << c), AUDIT_ARCH_I386, nr, 0),
-                        RET_ALLOW,
-                        "i386 nr {nr} must open with cap {c}",
-                    ),
-                    None => assert_eq!(
-                        answer_arch(&program(u64::MAX), AUDIT_ARCH_I386, nr, 0),
+                if r.caps.is_empty() {
+                    assert_eq!(
+                        answer_arch(&program(u64::MAX, false), AUDIT_ARCH_I386, nr, 0),
                         eperm,
                         "i386 nr {nr} has no capability",
-                    ),
+                    );
+                } else {
+                    for &c in r.caps {
+                        assert_eq!(
+                            answer_arch(&program(1 << c, false), AUDIT_ARCH_I386, nr, 0),
+                            RET_ALLOW,
+                            "i386 nr {nr} must open with cap {c}",
+                        );
+                    }
                 }
             }
         }
@@ -747,7 +1146,7 @@ mod tests {
             assert_eq!(answer_arch(&privileged, AUDIT_ARCH_I386, nr, 0), eperm);
         }
         const SYS_CONNECT: u32 = 3;
-        for p in [&plain, &program(u64::MAX), &privileged] {
+        for p in [&plain, &program(u64::MAX, false), &privileged] {
             check_jumps(p);
             assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKET, libc::AF_VSOCK as u32), eafnosupport);
             assert_eq!(answer_arch(p, AUDIT_ARCH_I386, i386::SOCKET, libc::AF_INET as u32), RET_ALLOW);
@@ -768,13 +1167,13 @@ mod tests {
         }
         for v in [0x0004_0000, 0x0040_0000, 0x1234_5678] {
             assert_eq!(answer_arch(&plain, AUDIT_ARCH_I386, i386::PERSONALITY, v), eperm);
-            assert_eq!(answer_arch(&program(u64::MAX), AUDIT_ARCH_I386, i386::PERSONALITY, v), eperm);
+            assert_eq!(answer_arch(&program(u64::MAX, false), AUDIT_ARCH_I386, i386::PERSONALITY, v), eperm);
         }
         assert_eq!(answer_arch(&plain, AUDIT_ARCH_I386, i386::CLONE3, 0), enosys);
         assert_eq!(answer_arch(&plain, AUDIT_ARCH_I386, i386::CLONE, libc::SIGCHLD as u32), RET_ALLOW);
         assert_eq!(answer_arch(&plain, AUDIT_ARCH_I386, i386::CLONE, libc::CLONE_NEWUSER as u32), eperm);
-        assert_eq!(answer_arch(&program(1 << CAP_SYS_ADMIN), AUDIT_ARCH_I386, i386::CLONE3, 0), RET_ALLOW);
-        assert_eq!(answer_arch(&program(1 << CAP_SYS_ADMIN), AUDIT_ARCH_I386, i386::CLONE, libc::CLONE_NEWUSER as u32), RET_ALLOW);
+        assert_eq!(answer_arch(&program(1 << CAP_SYS_ADMIN, false), AUDIT_ARCH_I386, i386::CLONE3, 0), RET_ALLOW);
+        assert_eq!(answer_arch(&program(1 << CAP_SYS_ADMIN, false), AUDIT_ARCH_I386, i386::CLONE, libc::CLONE_NEWUSER as u32), RET_ALLOW);
     }
 
     /// Builds a tiny standalone static 32-bit `ELF32` (`EM_386`) executable
@@ -1012,7 +1411,7 @@ mod tests {
                     if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                         libc::_exit(121);
                     }
-                    if install(caps).is_err() {
+                    if install(caps, false).is_err() {
                         libc::_exit(122);
                     }
                     let argv = [c_bin.as_ptr(), std::ptr::null()];
@@ -1043,15 +1442,15 @@ mod tests {
     fn a_compiled_program_is_read_back_as_sent() {
         // LD arch; JEQ native; RET EPERM ...: any whole number of eight-byte instructions.
         let mut bytes = Vec::new();
-        for i in boundary() {
+        for i in boundary(false) {
             bytes.extend_from_slice(&i.code.to_le_bytes());
             bytes.push(i.jt);
             bytes.push(i.jf);
             bytes.extend_from_slice(&i.k.to_le_bytes());
         }
         let read = decode(&bytes).unwrap();
-        assert_eq!(read.len(), boundary().len());
-        assert!(read.iter().zip(boundary()).all(|(a, b)| (a.code, a.jt, a.jf, a.k) == (b.code, b.jt, b.jf, b.k)));
+        assert_eq!(read.len(), boundary(false).len());
+        assert!(read.iter().zip(boundary(false)).all(|(a, b)| (a.code, a.jt, a.jf, a.k) == (b.code, b.jt, b.jf, b.k)));
         assert!(check(&bytes).is_ok());
     }
 

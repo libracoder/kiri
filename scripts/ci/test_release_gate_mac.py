@@ -170,11 +170,18 @@ class ReleaseGateMacTests(unittest.TestCase):
             exe.write_bytes(b"#!/bin/sh\nexit 0\n")
             exe.chmod(0o755)
             (guest / "Image").write_bytes(b"kernel-image")
+            (guest / "Image-box").write_bytes(b"box-kernel-image")
             (guest / "initramfs.cpio").write_bytes(
                 _make_cpio([
                     ("init", stat.S_IFREG | 0o755, b"init"),
                     ("sbin/e2fsck", stat.S_IFREG | 0o755, b"fsck"),
                     ("sbin/resize2fs", stat.S_IFREG | 0o755, b"resize"),
+                ])
+            )
+            (guest / "initramfs-box.cpio").write_bytes(
+                _make_cpio([
+                    ("dev/console", stat.S_IFCHR | 0o600, b""),
+                    ("init", stat.S_IFREG | 0o755, b"init"),
                 ])
             )
 
@@ -189,8 +196,43 @@ class ReleaseGateMacTests(unittest.TestCase):
             staged = root / "staged"
             GATE.unpack_and_verify_guest(app, staged)
             self.assertTrue((staged / "Image").is_file())
+            self.assertTrue((staged / "Image-box").is_file())
             self.assertTrue((staged / "initramfs.cpio").is_file())
+            self.assertTrue((staged / "initramfs-box.cpio").is_file())
             self.assertEqual((staged / "data.img").stat().st_size, 64 << 30)
+
+    def test_verify_box_initramfs_checks_exec_console_and_omitted_ext4_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cpio = Path(tmp) / "initramfs-box.cpio"
+            cpio.write_bytes(_make_cpio([
+                ("dev/console", stat.S_IFCHR | 0o600, b""),
+                ("init", stat.S_IFREG | 0o755, b"init"),
+            ]))
+            GATE.verify_box_initramfs(cpio)
+
+            # Non-executable init fails.
+            cpio.write_bytes(_make_cpio([
+                ("dev/console", stat.S_IFCHR | 0o600, b""),
+                ("init", stat.S_IFREG | 0o644, b"init"),
+            ]))
+            with self.assertRaisesRegex(GATE.GateError, "not executable"):
+                GATE.verify_box_initramfs(cpio)
+
+            # Missing dev/console fails.
+            cpio.write_bytes(_make_cpio([
+                ("init", stat.S_IFREG | 0o755, b"init"),
+            ]))
+            with self.assertRaisesRegex(GATE.GateError, "dev/console"):
+                GATE.verify_box_initramfs(cpio)
+
+            # Unexpected ext4 tool fails.
+            cpio.write_bytes(_make_cpio([
+                ("dev/console", stat.S_IFCHR | 0o600, b""),
+                ("init", stat.S_IFREG | 0o755, b"init"),
+                ("sbin/e2fsck", stat.S_IFREG | 0o755, b"fsck"),
+            ]))
+            with self.assertRaisesRegex(GATE.GateError, "omit engine ext4 tool"):
+                GATE.verify_box_initramfs(cpio)
 
     def test_bundle_sha256_and_receipt_are_deterministic(self):
         with tempfile.TemporaryDirectory() as tmp:

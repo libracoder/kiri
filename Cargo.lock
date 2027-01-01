@@ -36,6 +36,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -318,6 +324,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -583,6 +595,20 @@ name = "embedded-io"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
+name = "encoding_rs"
+version = "0.8.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
+dependencies = [
+ "cfg-if",
+ "core_detect",
+ "multiversion_no_op",
+ "rustversion",
+ "scopeguard",
+ "simdutf8",
+]
 
 [[package]]
 name = "equivalent"
@@ -981,6 +1007,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
+name = "hashlink"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
+dependencies = [
+ "hashbrown 0.15.5",
+]
+
+[[package]]
 name = "heck"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1152,6 +1187,7 @@ dependencies = [
  "javascriptcore-rs",
  "kiri-api-proto",
  "kiri-image",
+ "kiri-node-ctl",
  "kiri-proto",
  "kiri-share-proto",
  "kiri-vmm",
@@ -1166,11 +1202,13 @@ dependencies = [
  "objc2-web-kit",
  "prost",
  "prost-types",
- "rcgen",
+ "rcgen 0.14.10",
+ "redb",
  "regex-lite",
  "ring",
  "rustls",
  "ruzstd",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "sha2",
@@ -1182,6 +1220,7 @@ dependencies = [
  "ureq",
  "wasmtime",
  "webkit2gtk",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1195,6 +1234,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiri-hive-compose"
+version = "0.4.0-alpha.3"
+source = "git+https://github.com/libracoder/kiri-linux?rev=33fcf8a997320856ecc2039f3c9f39ac5cbe65ec#33fcf8a997320856ecc2039f3c9f39ac5cbe65ec"
+dependencies = [
+ "kiri-hive-proto",
+ "serde",
+ "thiserror 2.0.21",
+ "yaml-rust2",
+]
+
+[[package]]
+name = "kiri-hive-proto"
+version = "0.4.0-alpha.3"
+source = "git+https://github.com/libracoder/kiri-linux?rev=33fcf8a997320856ecc2039f3c9f39ac5cbe65ec#33fcf8a997320856ecc2039f3c9f39ac5cbe65ec"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kiri-image"
 version = "0.0.0"
 dependencies = [
@@ -1202,7 +1261,8 @@ dependencies = [
  "kiri-proto",
  "kiri-zstd",
  "libc",
- "rcgen",
+ "rcgen 0.14.10",
+ "redb",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
@@ -1228,6 +1288,46 @@ dependencies = [
  "ruzstd",
  "sha2",
  "tar",
+]
+
+[[package]]
+name = "kiri-node-config"
+version = "0.4.0-alpha.3"
+source = "git+https://github.com/libracoder/kiri-linux?rev=33fcf8a997320856ecc2039f3c9f39ac5cbe65ec#33fcf8a997320856ecc2039f3c9f39ac5cbe65ec"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "toml 0.8.2",
+]
+
+[[package]]
+name = "kiri-node-ctl"
+version = "0.4.0-alpha.3"
+source = "git+https://github.com/libracoder/kiri-linux?rev=33fcf8a997320856ecc2039f3c9f39ac5cbe65ec#33fcf8a997320856ecc2039f3c9f39ac5cbe65ec"
+dependencies = [
+ "base64 0.22.1",
+ "kiri-hive-compose",
+ "kiri-node-config",
+ "kiri-node-proto",
+ "rustls",
+ "serde",
+ "serde_json",
+ "toml 0.8.2",
+]
+
+[[package]]
+name = "kiri-node-proto"
+version = "0.4.0-alpha.3"
+source = "git+https://github.com/libracoder/kiri-linux?rev=33fcf8a997320856ecc2039f3c9f39ac5cbe65ec#33fcf8a997320856ecc2039f3c9f39ac5cbe65ec"
+dependencies = [
+ "kiri-node-config",
+ "rcgen 0.13.2",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1259,13 +1359,15 @@ name = "kiri-win"
 version = "0.0.0"
 dependencies = [
  "embed-resource",
+ "flate2",
  "kiri-share-proto",
  "libc",
- "rcgen",
+ "rcgen 0.14.10",
  "ring",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
+ "saphyr-parser",
  "schannel",
  "serde",
  "serde_json",
@@ -1392,6 +1494,12 @@ dependencies = [
  "wasi",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "multiversion_no_op"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nom"
@@ -1581,6 +1689,16 @@ dependencies = [
 
 [[package]]
 name = "pem"
+version = "3.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
+dependencies = [
+ "base64 0.22.1",
+ "serde_core",
+]
+
+[[package]]
+name = "pem"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
@@ -1764,16 +1882,38 @@ dependencies = [
 
 [[package]]
 name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem 3.0.6",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna 0.5.2",
+]
+
+[[package]]
+name = "rcgen"
 version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
- "pem",
+ "pem 4.0.0",
  "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
- "yasna",
+ "yasna 0.6.0",
+]
+
+[[package]]
+name = "redb"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1875,6 +2015,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls-pemfile"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
 name = "rustls-pki-types"
 version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1895,12 +2044,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustversion"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
 name = "ruzstd"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 dependencies = [
  "twox-hash",
+]
+
+[[package]]
+name = "saphyr-parser"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8af5472a0fd13242ab1e30a2ae6290d5b875a095dd17b21c26d01d556cf766bd"
+dependencies = [
+ "arraydeque",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1911,6 +2076,12 @@ checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
 dependencies = [
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "scopeguard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "security-framework"
@@ -2024,6 +2195,12 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "simdutf8"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "slab"
@@ -3233,6 +3410,26 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.0.0"
+
+[[package]]
+name = "yaml-rust2"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2462ea039c445496d8793d052e13787f2b90e750b833afee748e601c17621ed9"
+dependencies = [
+ "arraydeque",
+ "encoding_rs",
+ "hashlink",
+]
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
+]
 
 [[package]]
 name = "yasna"

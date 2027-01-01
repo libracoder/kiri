@@ -94,6 +94,63 @@ pub enum Event<'a> {
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const FAST_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const LONG_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+const MIN_AGENT_TIMEOUT_SECS: u64 = 5;
+const MAX_AGENT_TIMEOUT_SECS: u64 = 600;
+/// Maximum abandoned read-only best-effort replies before further best-effort
+/// polls shed load with `WouldBlock` instead of piling up behind a stalled
+/// guest (#1645). Live healthy bursts (e.g., 24 concurrent `docker stats`
+/// requests) are not capped.
+const MAX_BEST_EFFORT_PENDING: usize = 16;
+
+/// Whether a timed-out or unsent RPC should tear down the guest link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallPolicy {
+    /// Lifecycle, mutating, or barrier RPCs: disconnect on timeout so callers
+    /// never observe a desynchronized or wedged agent (#948).
+    Fatal,
+    /// Read-only telemetry/inspection RPCs (`StatsRequest`, `StatsQuery`,
+    /// `FsRead`, etc.): a transient timeout returns `TimedOut` to this caller
+    /// alone while keeping the positional FIFO slot in `pending` so the late
+    /// reply is drained cleanly by `kiri-vm-reader`. Only disconnects once the
+    /// agent has been stalled for `long_timeout` (#1645).
+    BestEffort,
+}
+
+struct PendingSlot {
+    id: u64,
+    sent_ms: u64,
+    abandoned: bool,
+    tx: SyncSender<Reply>,
+}
+
+struct WriteError {
+    err: io::Error,
+    /// True once at least one byte of the frame was written to the socket;
+    /// a partial frame cannot be undone and must disconnect the transport.
+    partial: bool,
+}
+
+fn parse_agent_timeout_secs(raw: Option<&str>) -> std::time::Duration {
+    let Some(raw) = raw else {
+        return FAST_CALL_TIMEOUT;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return FAST_CALL_TIMEOUT;
+    }
+    match trimmed.parse::<u64>() {
+        Ok(secs) => std::time::Duration::from_secs(secs.clamp(MIN_AGENT_TIMEOUT_SECS, MAX_AGENT_TIMEOUT_SECS)),
+        Err(_) => {
+            crate::diag::warn!("ignoring invalid KIRI_AGENT_TIMEOUT_SECS", value = trimmed);
+            FAST_CALL_TIMEOUT
+        }
+    }
+}
+
+fn agent_fast_timeout() -> std::time::Duration {
+    let raw = std::env::var("KIRI_AGENT_TIMEOUT_SECS").ok();
+    parse_agent_timeout_secs(raw.as_deref())
+}
 
 pub struct VmLink {
     id: LinkId,
@@ -103,6 +160,14 @@ pub struct VmLink {
     /// Layer `digest -> diff_id` confirmed unpacked in this guest instance,
     /// avoiding repeated `LayerQuery` round-trips across `create` and `start`.
     layers: Mutex<HashMap<String, String>>,
+    /// Foreign `binfmt_misc` handler names (`rosetta`, `qemu-x86_64`, `qemu-i386`,
+    /// `qemu-aarch64`, `qemu-arm`) confirmed enabled in this VM boot, plus
+    /// whether the initial live `status` query has completed.
+    #[cfg(target_os = "macos")]
+    binfmt: Mutex<(bool, std::collections::HashSet<String>)>,
+    /// Serializes on-demand `binfmt_misc` queries and registrations on this VM.
+    #[cfg(target_os = "macos")]
+    binfmt_lock: Mutex<()>,
     /// Kept so the VM lives as long as the link. Behind a mutex only so the
     /// link can be shared between threads; nothing touches it after boot.
     _vm: Mutex<Vm>,
@@ -112,6 +177,8 @@ pub struct VmLink {
     /// info` should warn about (`host_warnings`).
     #[cfg(target_os = "linux")]
     agent_dir: std::path::PathBuf,
+    /// Shared exit/stop reason reported by `kiri-vmm::Vm` without locking `_vm`.
+    stop_reason: kiri_vmm::StopReason,
 }
 
 impl std::fmt::Debug for VmLink {
@@ -132,13 +199,26 @@ struct Channel {
     windows: Arc<Windows>,
     /// The guest's latest `Usage` lines, for `usage`.
     usage: Arc<UsageSlot>,
-    pending: Arc<Mutex<VecDeque<SyncSender<Reply>>>>,
+    pending: Arc<Mutex<VecDeque<PendingSlot>>>,
+    next_slot_id: std::sync::atomic::AtomicU64,
     fast_timeout: std::time::Duration,
     long_timeout: std::time::Duration,
-    /// Count of long RPCs (`send_layer`, `run`, `AwaitStart`, `ping`, `trim_disk`)
-    /// currently in flight so concurrent fast RPCs queued behind them on the
-    /// single-threaded guest do not time out prematurely.
+    /// Count of long RPCs (`send_layer`, `run`, `AwaitStart`, `exec`, `ping`,
+    /// `trim_disk`) currently in flight so concurrent fast RPCs queued behind
+    /// them on the single-threaded guest do not time out prematurely.
     long_in_flight: std::sync::atomic::AtomicUsize,
+    /// Monotonic origin for `last_progress_ms`.
+    started: std::time::Instant,
+    /// Monotonic count of FIFO replies and container exits delivered by the
+    /// reader thread, avoiding 1 ms truncation races in `call_with`.
+    progress_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Milliseconds since `started` when the reader last delivered a FIFO RPC
+    /// reply or container exit, proving the single-threaded agent is draining
+    /// work rather than wedged (#1444).
+    last_progress_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// First client-side reason why this link was torn down (RPC timeout or
+    /// write stall), surfaced on `Event::Lost` (#1444).
+    disconnect_reason: Arc<Mutex<Option<String>>>,
 }
 
 struct LongCallGuard<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -154,6 +234,10 @@ struct Writer {
     out: Vec<u8>,
     blob: Vec<u8>,
     write_timeout: std::time::Duration,
+    /// Milliseconds since `Channel::started` of the first 0-byte best-effort
+    /// write timeout in an unbroken write-stall streak, cleared on any write
+    /// progress and clamped against `last_progress_ms` (#1645).
+    write_stall_since_ms: Option<u64>,
 }
 
 impl Writer {
@@ -185,7 +269,7 @@ impl Writer {
                 );
             }
         }
-        Writer { conn, out: Vec::with_capacity(4096), blob: vec![0; 256 * 1024], write_timeout }
+        Writer { conn, out: Vec::with_capacity(4096), blob: vec![0; 256 * 1024], write_timeout, write_stall_since_ms: None }
     }
     /// Whether the encoded request is within the agent's frame limit: one
     /// over it ends the agent, and every container with it, so it fails
@@ -197,33 +281,66 @@ impl Writer {
         Ok(())
     }
 
-    fn write(&mut self, windows: &Windows, body: Option<(File, u64)>) -> io::Result<()> {
-        self.fits()?;
-        let result = self.write_request(body);
-        if result.is_err() {
-            // A partial frame cannot be retried on this stream. Publish
-            // loss now, then wake the reader to do the exit accounting.
-            windows.lose();
-            use std::os::fd::AsRawFd;
-            // SAFETY: conn owns a live stream socket for this entire call.
-            unsafe { libc::shutdown(self.conn.as_raw_fd(), libc::SHUT_RDWR); }
+    fn disconnect_write(&self, op: &'static str, err: &io::Error, windows: &Windows, disconnect_reason: &Mutex<Option<String>>) {
+        let reason = format!("write {op} failed: {err}");
+        {
+            let mut slot = disconnect_reason.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(reason.clone());
+            }
         }
-        result
+        crate::diag::error!("disconnecting guest agent link", reason = reason.as_str());
+        // A partial frame cannot be retried on this stream. Publish
+        // loss now, then wake the reader to do the exit accounting.
+        windows.lose();
+        use std::os::fd::AsRawFd;
+        // SAFETY: conn owns a live stream socket for this entire call.
+        unsafe { libc::shutdown(self.conn.as_raw_fd(), libc::SHUT_RDWR); }
     }
 
-    fn write_request(&mut self, body: Option<(File, u64)>) -> io::Result<()> {
+    fn write(
+        &mut self,
+        op: &'static str,
+        windows: &Windows,
+        disconnect_reason: &Mutex<Option<String>>,
+        body: Option<(File, u64)>,
+    ) -> io::Result<()> {
+        self.fits()?;
+        match self.write_request_tracked(body) {
+            Ok(()) => {
+                self.write_stall_since_ms = None;
+                Ok(())
+            }
+            Err(we) => {
+                self.disconnect_write(op, &we.err, windows, disconnect_reason);
+                Err(we.err)
+            }
+        }
+    }
+
+    fn write_request_tracked(&mut self, body: Option<(File, u64)>) -> Result<(), WriteError> {
         use std::os::fd::AsRawFd;
         let fd = self.conn.as_raw_fd();
-        write_all_timeout(fd, &self.out, self.write_timeout)?;
+        if let Err(we) = write_all_timeout_tracked(fd, &self.out, self.write_timeout) {
+            if we.partial {
+                self.write_stall_since_ms = None;
+            }
+            return Err(we);
+        }
+        self.write_stall_since_ms = None;
         if let Some((mut file, size)) = body {
             let mut left = size;
             while left > 0 {
                 let want = left.min(self.blob.len() as u64) as usize;
-                let n = file.read(&mut self.blob[..want])?;
+                let n = file.read(&mut self.blob[..want]).map_err(|err| WriteError { err, partial: true })?;
                 if n == 0 {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "layer blob shrank while sending"));
+                    return Err(WriteError {
+                        err: io::Error::new(io::ErrorKind::UnexpectedEof, "layer blob shrank while sending"),
+                        partial: true,
+                    });
                 }
-                write_all_timeout(fd, &self.blob[..n], self.write_timeout)?;
+                write_all_timeout_tracked(fd, &self.blob[..n], self.write_timeout)
+                    .map_err(|we| WriteError { err: we.err, partial: true })?;
                 left -= n as u64;
             }
         }
@@ -233,10 +350,13 @@ impl Writer {
 
 /// Writes `buf` to non-blocking stream socket `fd`, bounding any single stall
 /// with `chunk_timeout` so `Writer`'s mutex can never be held forever when the
-/// guest agent wedges (#948).
-fn write_all_timeout(fd: std::os::fd::RawFd, mut buf: &[u8], chunk_timeout: std::time::Duration) -> io::Result<()> {
+/// guest agent wedges (#948). Tracks whether at least one byte reached the
+/// kernel so callers can tell a clean 0-byte timeout from a partial frame
+/// (#1645).
+fn write_all_timeout_tracked(fd: std::os::fd::RawFd, mut buf: &[u8], chunk_timeout: std::time::Duration) -> Result<(), WriteError> {
     let mut deadline = std::time::Instant::now() + chunk_timeout;
     let mut polled_would_block = false;
+    let mut written = 0usize;
     while !buf.is_empty() {
         let step = buf.len().min(64 * 1024);
         #[cfg(target_os = "linux")]
@@ -246,6 +366,7 @@ fn write_all_timeout(fd: std::os::fd::RawFd, mut buf: &[u8], chunk_timeout: std:
         // SAFETY: `fd` is a live non-blocking socket owned by `Writer`; `buf` is valid.
         let n = unsafe { libc::write(fd, buf.as_ptr().cast(), step) };
         if n > 0 {
+            written += n as usize;
             buf = &buf[n as usize..];
             polled_would_block = false;
             if !buf.is_empty() {
@@ -254,7 +375,10 @@ fn write_all_timeout(fd: std::os::fd::RawFd, mut buf: &[u8], chunk_timeout: std:
             continue;
         }
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"));
+            return Err(WriteError {
+                err: io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"),
+                partial: written > 0,
+            });
         }
         let e = io::Error::last_os_error();
         match e.kind() {
@@ -262,7 +386,10 @@ fn write_all_timeout(fd: std::os::fd::RawFd, mut buf: &[u8], chunk_timeout: std:
             io::ErrorKind::WouldBlock => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out writing to guest agent"));
+                    return Err(WriteError {
+                        err: io::Error::new(io::ErrorKind::TimedOut, "timed out writing to guest agent"),
+                        partial: written > 0,
+                    });
                 }
                 if polled_would_block {
                     std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(1)));
@@ -276,18 +403,21 @@ fn write_all_timeout(fd: std::os::fd::RawFd, mut buf: &[u8], chunk_timeout: std:
                 // SAFETY: one valid pollfd.
                 let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
                 if ready == 0 {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out writing to guest agent"));
+                    return Err(WriteError {
+                        err: io::Error::new(io::ErrorKind::TimedOut, "timed out writing to guest agent"),
+                        partial: written > 0,
+                    });
                 }
                 if ready < 0 {
                     let pe = io::Error::last_os_error();
                     if pe.kind() == io::ErrorKind::Interrupted {
                         continue;
                     }
-                    return Err(pe);
+                    return Err(WriteError { err: pe, partial: written > 0 });
                 }
                 polled_would_block = true;
             }
-            _ => return Err(e),
+            _ => return Err(WriteError { err: e, partial: written > 0 }),
         }
     }
     Ok(())
@@ -382,7 +512,7 @@ impl Channel {
         long_timeout: std::time::Duration,
         on_event: impl Fn(Event<'_>) + Send + 'static,
     ) -> io::Result<Channel> {
-        let pending: Arc<Mutex<VecDeque<SyncSender<Reply>>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let pending: Arc<Mutex<VecDeque<PendingSlot>>> = Arc::new(Mutex::new(VecDeque::new()));
         let mut reader = conn.try_clone()?;
         let abort_conn = Arc::new(conn.try_clone()?);
         let queue = pending.clone();
@@ -390,6 +520,12 @@ impl Channel {
         let wins = windows.clone();
         let usage = Arc::new(UsageSlot::default());
         let slot = usage.clone();
+        let started = std::time::Instant::now();
+        let progress_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let pseq = progress_seq.clone();
+        let last_progress_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let progress = last_progress_ms.clone();
+        let disconnect_reason = Arc::new(Mutex::new(None));
         std::thread::Builder::new().name("kiri-vm-reader".into()).spawn(move || {
             let mut frame = Vec::with_capacity(64 * 1024);
             while read_frame(&mut reader, &mut frame).is_ok() {
@@ -410,6 +546,8 @@ impl Channel {
                         continue;
                     }
                     Ok(Msg::Exited(e)) => {
+                        progress.store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Release);
+                        pseq.fetch_add(1, std::sync::atomic::Ordering::Release);
                         wins.close(e.id);
                         on_event(Event::Exited { id: e.id, code: e.code, oom: e.oom_killed });
                         continue;
@@ -448,15 +586,17 @@ impl Channel {
                     Ok(other) => Reply::Error(format!("unexpected message from guest: {other:?}")),
                     Err(e) => Reply::Error(format!("bad frame from guest: {e:?}")),
                 };
+                progress.store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Release);
+                pseq.fetch_add(1, std::sync::atomic::Ordering::Release);
                 if let Some(slot) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
-                    let _ = slot.send(reply);
+                    let _ = slot.tx.send(reply);
                 }
             }
             // Publish loss before waking callers: a retry must not borrow
             // this dead link while the engine is still accounting exits.
             wins.lose();
             for slot in queue.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-                let _ = slot.send(Reply::Error("the VM stopped".into()));
+                let _ = slot.tx.send(Reply::Error("the VM stopped".into()));
             }
             on_event(Event::Lost);
             wins.finish_loss();
@@ -467,16 +607,40 @@ impl Channel {
             windows,
             usage,
             pending,
+            next_slot_id: std::sync::atomic::AtomicU64::new(1),
             fast_timeout,
             long_timeout,
             long_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            started,
+            progress_seq,
+            last_progress_ms,
+            disconnect_reason,
         })
     }
 
-    /// Marks the link lost and shuts down the socket without locking `writer`,
-    /// waking `kiri-vm-reader` (and any stalled writer) so `pending` drains and
-    /// `Event::Lost` fires.
-    fn disconnect(&self) {
+    /// How long the guest agent has gone without delivering a FIFO reply or
+    /// container exit while holding unanswered work. Uses `max(last_progress,
+    /// oldest_pending_sent)` so hours of normal idle time never masquerade as a
+    /// stall when the first slow RPC arrives (#1645).
+    fn stalled_for(&self, oldest: Option<&PendingSlot>, fallback_sent_ms: u64) -> std::time::Duration {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let last_prog_ms = self.last_progress_ms.load(std::sync::atomic::Ordering::Acquire);
+        let oldest_ms = oldest.map_or(fallback_sent_ms, |slot| slot.sent_ms);
+        let origin_ms = last_prog_ms.max(oldest_ms);
+        std::time::Duration::from_millis(now_ms.saturating_sub(origin_ms))
+    }
+
+    /// Marks the link lost, records & logs `reason`, and shuts down the socket
+    /// without locking `writer`, waking `kiri-vm-reader` (and any stalled
+    /// writer) so `pending` drains and `Event::Lost` fires.
+    fn disconnect(&self, reason: String) {
+        {
+            let mut slot = self.disconnect_reason.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(reason.clone());
+            }
+        }
+        crate::diag::error!("disconnecting guest agent link", reason = reason.as_str());
         self.windows.lose();
         use std::os::fd::AsRawFd;
         // SAFETY: `abort_conn` owns a live stream socket for the lifetime of `Channel`.
@@ -485,10 +649,21 @@ impl Channel {
         }
     }
 
+    /// How long an unbroken 0-byte best-effort write stall has lasted since
+    /// the later of `since_ms` and the reader's `last_progress_ms`, so reader
+    /// progress between brief stalls resets the stall window (#1645).
+    fn write_stalled_for(&self, since_ms: u64) -> std::time::Duration {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let last_prog_ms = self.last_progress_ms.load(std::sync::atomic::Ordering::Acquire);
+        std::time::Duration::from_millis(now_ms.saturating_sub(last_prog_ms.max(since_ms)))
+    }
+
     fn call_with(
         &self,
+        op: &'static str,
         timeout: std::time::Duration,
         is_long: bool,
+        policy: CallPolicy,
         encode: impl FnOnce(&mut Vec<u8>),
         body: Option<(File, u64)>,
     ) -> io::Result<Reply> {
@@ -497,6 +672,9 @@ impl Channel {
             LongCallGuard(&self.long_in_flight)
         });
         let (tx, rx) = mpsc::sync_channel(1);
+        let began_seq = self.progress_seq.load(std::sync::atomic::Ordering::Acquire);
+        let slot_id = self.next_slot_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut sent_ms;
         {
             let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             if self.windows.lock().lost {
@@ -506,15 +684,90 @@ impl Channel {
             encode(&mut w.out);
             // Too large: refused before a reply slot is queued for it.
             w.fits()?;
+            sent_ms = self.started.elapsed().as_millis() as u64;
             // Queue the slot before writing, so the reply can never arrive first.
             {
                 let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
                 if self.windows.lock().lost {
                     return Err(io::Error::other("the VM stopped"));
                 }
-                pending.push_back(tx);
+                let abandoned_len = pending.iter().filter(|s| s.abandoned).count();
+                if policy == CallPolicy::BestEffort && abandoned_len >= MAX_BEST_EFFORT_PENDING {
+                    let stalled = self.stalled_for(pending.front(), sent_ms);
+                    let pending_len = pending.len();
+                    drop(pending);
+                    drop(w);
+                    let long_cnt = self.long_in_flight.load(std::sync::atomic::Ordering::Acquire);
+                    if long_cnt == 0 && stalled >= self.long_timeout {
+                        let reason = format!(
+                            "guest agent stalled for {} ms with {pending_len} pending RPCs ({abandoned_len} abandoned) while attempting {op} (long_in_flight {long_cnt})",
+                            stalled.as_millis(),
+                        );
+                        self.disconnect(reason);
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, format!("guest agent timed out ({op})")));
+                    }
+                    crate::diag::warn!(
+                        "skipping best-effort guest RPC: agent queue full",
+                        op = op,
+                        pending = pending_len,
+                        abandoned = abandoned_len,
+                        stalled_ms = stalled.as_millis() as u64,
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("guest agent busy ({op}, {abandoned_len} abandoned)"),
+                    ));
+                }
+                pending.push_back(PendingSlot { id: slot_id, sent_ms, abandoned: false, tx });
             }
-            w.write(&self.windows, body)?;
+            let write_began_ms = self.started.elapsed().as_millis() as u64;
+            if let Err(we) = w.write_request_tracked(body) {
+                if policy == CallPolicy::BestEffort && !we.partial && we.err.kind() == io::ErrorKind::TimedOut {
+                    let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending.back().is_some_and(|s| s.id == slot_id) {
+                        pending.pop_back();
+                        let queue_stalled = pending
+                            .front()
+                            .map_or(std::time::Duration::ZERO, |s| self.stalled_for(Some(s), sent_ms));
+                        let pending_len = pending.len();
+                        drop(pending);
+                        let since_ms = *w.write_stall_since_ms.get_or_insert(write_began_ms);
+                        let stalled = queue_stalled.max(self.write_stalled_for(since_ms));
+                        let long_cnt = self.long_in_flight.load(std::sync::atomic::Ordering::Acquire);
+                        if long_cnt > 0 || stalled < self.long_timeout {
+                            crate::diag::warn!(
+                                "guest agent best-effort write timed out before sending; keeping link",
+                                op = op,
+                                pending = pending_len,
+                                stalled_ms = stalled.as_millis() as u64,
+                            );
+                            return Err(we.err);
+                        }
+                    } else {
+                        drop(pending);
+                        if self.windows.lock().lost {
+                            return Err(io::Error::other("the VM stopped"));
+                        }
+                    }
+                }
+                w.disconnect_write(op, &we.err, &self.windows, &self.disconnect_reason);
+                return Err(we.err);
+            }
+            // Stamp the slot's post-write completion time so a slow, healthy
+            // multi-minute layer transfer never looks stalled immediately after
+            // finishing transmission (#1645).
+            let written_ms = self.started.elapsed().as_millis() as u64;
+            sent_ms = written_ms;
+            if let Some(slot) = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter_mut()
+                .find(|s| s.id == slot_id)
+            {
+                slot.sent_ms = written_ms;
+            }
+            w.write_stall_since_ms = None;
         }
         let began = std::time::Instant::now();
         let mut deadline = began + timeout;
@@ -525,43 +778,138 @@ impl Channel {
                 Ok(r) => return Ok(r),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::other("the VM stopped")),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let now = std::time::Instant::now();
                     let extended = began + self.long_timeout;
-                    if !is_long
-                        && self.long_in_flight.load(std::sync::atomic::Ordering::Acquire) > 0
-                        && std::time::Instant::now() < extended
-                    {
-                        deadline = deadline.max(extended);
-                        continue;
+                    let long_cnt = self.long_in_flight.load(std::sync::atomic::Ordering::Acquire);
+                    let cur_seq = self.progress_seq.load(std::sync::atomic::Ordering::Acquire);
+                    let last_prog_ms = self.last_progress_ms.load(std::sync::atomic::Ordering::Acquire);
+                    let now_ms = self.started.elapsed().as_millis() as u64;
+                    let idle = std::time::Duration::from_millis(now_ms.saturating_sub(last_prog_ms));
+                    let recent_progress = cur_seq > began_seq && idle < timeout;
+                    if !is_long && now < extended {
+                        if long_cnt > 0 {
+                            deadline = (now + timeout).min(extended);
+                            continue;
+                        }
+                        if recent_progress {
+                            let step = timeout.saturating_sub(idle).max(std::time::Duration::from_millis(1));
+                            deadline = (now + step).min(extended);
+                            continue;
+                        }
                     }
-                    // `pending` is a positional FIFO: never leave the stream
-                    // open after abandoning a reply slot (#948).
-                    self.disconnect();
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "guest agent timed out"));
+                    // Check if the reply arrived just as `recv_timeout` expired.
+                    match rx.try_recv() {
+                        Ok(Reply::Error(e)) => return Err(io::Error::other(e)),
+                        Ok(r) => return Ok(r),
+                        Err(mpsc::TryRecvError::Disconnected) => return Err(io::Error::other("the VM stopped")),
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                    let (pending_len, stalled) = {
+                        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        let stalled = self.stalled_for(pending.front(), sent_ms);
+                        if policy == CallPolicy::BestEffort && stalled < self.long_timeout
+                            && let Some(slot) = pending.iter_mut().find(|s| s.id == slot_id)
+                        {
+                            slot.abandoned = true;
+                        }
+                        (pending.len(), stalled)
+                    };
+                    if policy == CallPolicy::BestEffort && stalled < self.long_timeout {
+                        // Leave the positional slot in `pending`: `kiri-vm-reader`
+                        // will pop and drop the late reply in FIFO order so the
+                        // stream stays synchronized without tearing down every
+                        // running container during a transient CPU/disk spike (#1645).
+                        crate::diag::warn!(
+                            "guest agent best-effort RPC timed out; keeping link",
+                            op = op,
+                            elapsed_ms = began.elapsed().as_millis() as u64,
+                            idle_ms = idle.as_millis() as u64,
+                            stalled_ms = stalled.as_millis() as u64,
+                            pending = pending_len,
+                            long_in_flight = long_cnt,
+                        );
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, format!("guest agent timed out ({op})")));
+                    }
+                    // Fatal RPC timeout or sustained agent wedge (>= long_timeout):
+                    // tear down the link cleanly (#948, #1645).
+                    let reason = format!(
+                        "timed out waiting for {op} after {} ms (idle {} ms, pending {pending_len}, long_in_flight {long_cnt})",
+                        began.elapsed().as_millis(),
+                        idle.as_millis(),
+                    );
+                    self.disconnect(reason);
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, format!("guest agent timed out ({op})")));
                 }
             }
         }
     }
 
-    fn call(&self, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
-        self.call_with(self.fast_timeout, false, encode, body)
+    fn call(&self, op: &'static str, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
+        self.call_with(op, self.fast_timeout, false, CallPolicy::Fatal, encode, body)
     }
 
-    fn call_long(&self, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
-        self.call_with(self.long_timeout, true, encode, body)
+    fn call_best_effort(&self, op: &'static str, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<Reply> {
+        self.call_with(op, self.fast_timeout, false, CallPolicy::BestEffort, encode, None)
     }
 
-    fn send(&self, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
+    fn call_long(&self, op: &'static str, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
+        self.call_with(op, self.long_timeout, true, CallPolicy::Fatal, encode, body)
+    }
+
+    fn send(&self, op: &'static str, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if self.windows.lock().lost {
             return Err(io::Error::other("the VM stopped"));
         }
         w.out.clear();
         encode(&mut w.out);
-        w.write(&self.windows, None)
+        w.write(op, &self.windows, &self.disconnect_reason, None)
+    }
+
+    /// Sends a periodic/advisory no-reply frame (`SetTime`, `UsageQuery`):
+    /// a clean 0-byte send-buffer timeout fails this call alone while keeping
+    /// the link alive unless the unbroken stall reaches `long_timeout` (#1645).
+    /// Partial writes and other I/O errors still disconnect immediately.
+    fn send_best_effort(&self, op: &'static str, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if self.windows.lock().lost {
+            return Err(io::Error::other("the VM stopped"));
+        }
+        w.out.clear();
+        encode(&mut w.out);
+        w.fits()?;
+        let write_began_ms = self.started.elapsed().as_millis() as u64;
+        if let Err(we) = w.write_request_tracked(None) {
+            if !we.partial && we.err.kind() == io::ErrorKind::TimedOut {
+                let (pending_len, queue_stalled) = {
+                    let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    let qs = pending
+                        .front()
+                        .map_or(std::time::Duration::ZERO, |s| self.stalled_for(Some(s), write_began_ms));
+                    (pending.len(), qs)
+                };
+                let since_ms = *w.write_stall_since_ms.get_or_insert(write_began_ms);
+                let stalled = queue_stalled.max(self.write_stalled_for(since_ms));
+                let long_cnt = self.long_in_flight.load(std::sync::atomic::Ordering::Acquire);
+                if long_cnt > 0 || stalled < self.long_timeout {
+                    crate::diag::warn!(
+                        "guest agent best-effort send timed out before writing; keeping link",
+                        op = op,
+                        pending = pending_len,
+                        stalled_ms = stalled.as_millis() as u64,
+                    );
+                    return Err(we.err);
+                }
+            }
+            w.disconnect_write(op, &we.err, &self.windows, &self.disconnect_reason);
+            return Err(we.err);
+        }
+        w.write_stall_since_ms = None;
+        Ok(())
     }
 
     fn layer_inventory(&self) -> io::Result<Vec<(String, String, u64)>> {
-        match self.call(|o| Msg::LayerInventoryQuery.encode(o), None)? {
+        match self.call("LayerInventoryQuery", |o| Msg::LayerInventoryQuery.encode(o), None)? {
             Reply::LayerInventory(lines) => parse_layer_inventory(&lines),
             other => Err(io::Error::other(format!("expected LayerInventory, got {other:?}"))),
         }
@@ -577,7 +925,7 @@ impl Channel {
                 return Ok(true);
             }
         }
-        match self.call(|o| Msg::LayerQuery(digest).encode(o), None)? {
+        match self.call("LayerQuery", |o| Msg::LayerQuery(digest).encode(o), None)? {
             Reply::LayerStatus(present, diff_id) => {
                 let matches = present && !diff_id.is_empty() && (expected_diff_id.is_empty() || diff_id == expected_diff_id);
                 let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -604,7 +952,7 @@ impl Channel {
         let file = File::open(blob)?;
         let size = file.metadata()?.len();
         let (got_diff_id, unpacked_bytes) =
-            match self.call_long(|o| Msg::LayerBegin(LayerBegin { digest, size }).encode(o), Some((file, size)))? {
+            match self.call_long("LayerBegin", |o| Msg::LayerBegin(LayerBegin { digest, size }).encode(o), Some((file, size)))? {
                 Reply::LayerStored(diff_id, unpacked_bytes) => (diff_id, unpacked_bytes),
                 other => return Err(io::Error::other(format!("expected LayerStored, got {other:?}"))),
             };
@@ -692,6 +1040,15 @@ impl VmLink {
         self.rpc.windows.lock().lost
     }
 
+    /// Why this link was lost: client-side RPC timeout/write failure if the
+    /// daemon tore it down, else the exit/stop reason reported by `kiri-vmm::Vm`.
+    pub fn loss_reason(&self) -> Option<String> {
+        if let Some(why) = self.rpc.disconnect_reason.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Some(why);
+        }
+        self.stop_reason.get()
+    }
+
     /// Starts the reader thread for the VM / node agent link ([`LinkId::AGENT`]).
     /// `on_event` runs on that thread, so it must not block for long: it holds
     /// up every reply behind it.
@@ -702,7 +1059,10 @@ impl VmLink {
     /// Starts the reader thread for a link tagged with `id`.
     pub fn with_id(id: LinkId, vm: Vm, conn: File, store_id: String, on_event: impl Fn(LinkId, Event<'_>) + Send + 'static) -> io::Result<VmLink> {
         let store_id = crate::guest::validate_store_id(&store_id)?;
-        let rpc = Channel::new(conn, WRITE_TIMEOUT, FAST_CALL_TIMEOUT, LONG_CALL_TIMEOUT, move |ev| on_event(id, ev))?;
+        let fast_timeout = agent_fast_timeout();
+        let write_timeout = WRITE_TIMEOUT.max(fast_timeout);
+        let long_timeout = LONG_CALL_TIMEOUT.max(fast_timeout);
+        let rpc = Channel::new(conn, write_timeout, fast_timeout, long_timeout, move |ev| on_event(id, ev))?;
         // On a Linux host the connection is a socket the agent process
         // shares with its children: one that hung before closing its copy
         // kept it open after the agent was gone, so the reader never saw
@@ -723,9 +1083,12 @@ impl VmLink {
         #[cfg(target_os = "linux")]
         let agent_dir = vm.agent_dir().to_owned();
         #[cfg(target_os = "linux")]
-        if let Some(port) = super::mirror::port() {
+        if !agent_dir.as_os_str().is_empty()
+            && let Some(port) = super::mirror::port()
+        {
             let _ = std::fs::write(agent_dir.join("mirror-port"), format!("{port}\n"));
         }
+        let stop_reason = vm.stop_reason_handle();
         Ok(VmLink {
             id,
             #[cfg(target_os = "linux")]
@@ -733,8 +1096,13 @@ impl VmLink {
             rpc,
             store_id,
             layers: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "macos")]
+            binfmt: Mutex::new((false, std::collections::HashSet::new())),
+            #[cfg(target_os = "macos")]
+            binfmt_lock: Mutex::new(()),
             connector: vm.connector(),
             _vm: Mutex::new(vm),
+            stop_reason,
         })
     }
 
@@ -758,6 +1126,92 @@ impl VmLink {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_binfmt(&self, name: &str) -> bool {
+        self.binfmt.lock().unwrap_or_else(|e| e.into_inner()).1.contains(name)
+    }
+
+    /// Queries the live guest's `/proc/sys/fs/binfmt_misc` once per VM boot and
+    /// caches the enabled handlers so the host knows whether `rosetta` (or any
+    /// QEMU handler) is actually registered in this running VM rather than
+    /// guessing from host-side `rosetta_installed()`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sync_guest_binfmt(&self) -> io::Result<()> {
+        if self.binfmt.lock().unwrap_or_else(|e| e.into_inner()).0 {
+            return Ok(());
+        }
+        let _guard = self.binfmt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.binfmt.lock().unwrap_or_else(|e| e.into_inner()).0 {
+            return Ok(());
+        }
+        let handlers = self.query_binfmt()?;
+        let mut st = self.binfmt.lock().unwrap_or_else(|e| e.into_inner());
+        for h in handlers {
+            st.1.insert(h);
+        }
+        st.0 = true;
+        Ok(())
+    }
+
+    /// Whether Apple's Rosetta `binfmt_misc` handler is actually enabled inside
+    /// this running VM. Falls back to `kiri_vmm::rosetta_installed()` only when
+    /// talking to an older guest agent that does not recognize `copy_op::BINFMT`
+    /// (which returns either `"unknown copy op"` or `"container status: no such
+    /// container"` before reaching the op match), never on transient transport
+    /// or I/O errors.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn rosetta_active_in_guest(&self) -> io::Result<bool> {
+        match self.sync_guest_binfmt() {
+            Ok(()) => Ok(self.has_binfmt("rosetta")),
+            Err(e) if is_unsupported_binfmt_op_error(&e) => Ok(kiri_vmm::rosetta_installed()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Re-queries the live guest's `/proc/sys/fs/binfmt_misc` handlers and
+    /// updates this VM's cache (used if a cached/offline start checks for
+    /// user-registered emulators added after initial boot).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn refresh_guest_binfmt(&self) -> io::Result<()> {
+        let _guard = self.binfmt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let handlers = self.query_binfmt()?;
+        let mut st = self.binfmt.lock().unwrap_or_else(|e| e.into_inner());
+        st.1.clear();
+        for h in handlers {
+            st.1.insert(h);
+        }
+        st.0 = true;
+        Ok(())
+    }
+
+    /// Streams a static QEMU binary into this VM over `COPY_PORT`
+    /// (`copy_op::BINFMT`), waits for guest kernel `binfmt_misc` registration,
+    /// and caches `name` for the rest of this VM boot.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn install_binfmt(&self, name: &str, binary_path: &Path) -> io::Result<()> {
+        if self.has_binfmt(name) {
+            return Ok(());
+        }
+        let _guard = self.binfmt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.has_binfmt(name) {
+            return Ok(());
+        }
+        let stream = self.connect(kiri_proto::COPY_PORT)?;
+        let mut f = File::from(stream.fd.try_clone()?);
+        install_binfmt_over_stream(&mut f, name, binary_path)?;
+        self.binfmt.lock().unwrap_or_else(|e| e.into_inner()).1.insert(name.to_owned());
+        Ok(())
+    }
+
+    /// Queries enabled `binfmt_misc` handlers in this VM over `COPY_PORT`
+    /// (`copy_op::BINFMT`, `id = "status"`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn query_binfmt(&self) -> io::Result<Vec<String>> {
+        let stream = self.connect(kiri_proto::COPY_PORT)?;
+        let mut f = File::from(stream.fd.try_clone()?);
+        query_binfmt_over_stream(&mut f)
+    }
+
     pub(crate) fn pack_layer(&self, digest: &str, out: &mut dyn Write) -> io::Result<u64> {
         let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
         if !is_64_hex(hex) {
@@ -768,23 +1222,31 @@ impl VmLink {
         pack_layer_from_stream(&mut f, digest, out)
     }
 
-    /// Sends one fast request and waits up to `FAST_CALL_TIMEOUT` for its reply.
+    /// Sends one fast request and waits up to `FAST_CALL_TIMEOUT` for its reply
+    /// (extending while a long call runs or while the agent makes FIFO progress).
     /// A body is opened by the caller, before anything is sent: a blob that
     /// can't be read fails this call alone, not the connection (a request
     /// cut off after its header can't be taken back, and loses the VM).
-    fn call(&self, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
-        self.rpc.call(encode, body)
+    fn call(&self, op: &'static str, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
+        self.rpc.call(op, encode, body)
+    }
+
+    /// Sends one read-only telemetry or file-browser request that fails only
+    /// this caller on a transient timeout instead of disconnecting the VM
+    /// (#1645).
+    fn call_best_effort(&self, op: &'static str, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<Reply> {
+        self.rpc.call_best_effort(op, encode)
     }
 
     /// Sends a potentially long-running request (`send_layer`, `run`,
-    /// `AwaitStart`, `ping`, `trim_disk`) with `LONG_CALL_TIMEOUT`.
-    fn call_long(&self, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
-        self.rpc.call_long(encode, body)
+    /// `AwaitStart`, `exec`, `ping`, `trim_disk`) with `LONG_CALL_TIMEOUT`.
+    fn call_long(&self, op: &'static str, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
+        self.rpc.call_long(op, encode, body)
     }
 
     /// Sends a message that has no reply.
-    fn send(&self, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
-        self.rpc.send(encode)
+    fn send(&self, op: &'static str, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
+        self.rpc.send(op, encode)
     }
 
     /// What the guest's layers, containers and volumes take on disk: the
@@ -792,7 +1254,7 @@ impl VmLink {
     /// within `wait` or the VM stops.
     pub fn usage(&self, wait: std::time::Duration) -> Option<Vec<String>> {
         let asked = self.rpc.usage.lines.lock().unwrap_or_else(|e| e.into_inner()).0;
-        self.send(|o| Msg::UsageQuery.encode(o)).ok()?;
+        self.rpc.send_best_effort("UsageQuery", |o| Msg::UsageQuery.encode(o)).ok()?;
         let g = self.rpc.usage.lines.lock().unwrap_or_else(|e| e.into_inner());
         let (g, _) = self.rpc.usage.arrived.wait_timeout_while(g, wait, |g| g.0 == asked).unwrap_or_else(|e| e.into_inner());
         if g.0 == asked { None } else { g.1.clone() }
@@ -835,7 +1297,7 @@ impl VmLink {
         // stall every other container meanwhile. The start is reported only
         // once an exec can enter it (#311), or fails as a start.
         let r = self
-            .call_long(|o| kiri_proto::encode_run(o, id, layers, argv, env, cwd, user, hostname, flags, net, mounts, limits, caps, opts, seccomp), None)
+            .call_long("Run", |o| kiri_proto::encode_run(o, id, layers, argv, env, cwd, user, hostname, flags, net, mounts, limits, caps, opts, seccomp), None)
             .and_then(started)
             .and_then(|(pid, starting)| {
                 if starting {
@@ -848,7 +1310,7 @@ impl VmLink {
                             told = true;
                             self.cancel_start(id)?;
                         }
-                        self.call_long(|o| Msg::AwaitStart { id }.encode(o), None)
+                        self.call_long("AwaitStart", |o| Msg::AwaitStart { id }.encode(o), None)
                     };
                     wait_started(ask, std::thread::sleep)?;
                 }
@@ -860,8 +1322,8 @@ impl VmLink {
         r
     }
 
-    fn ack(&self, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
-        match self.call(encode, None)? {
+    fn ack(&self, op: &'static str, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
+        match self.call(op, encode, None)? {
             Reply::Ack => Ok(()),
             other => Err(io::Error::other(format!("expected Ack, got {other:?}"))),
         }
@@ -869,14 +1331,14 @@ impl VmLink {
 
     /// Lets a container started with `run_flags::HOLD` exec its program.
     pub fn go(&self, id: &str) -> io::Result<()> {
-        self.ack(|o| Msg::Go { id }.encode(o))
+        self.ack("Go", |o| Msg::Go { id }.encode(o))
     }
 
     /// Asks the node agent to double-fork and exec a per-pod keeper for
     /// `pod_id`, returning its `(pid, starttime)` once `ctl.sock` is listening.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn spawn_keeper(&self, pod_id: &str, cgroup_parent: &str) -> io::Result<(u32, u64)> {
-        match self.call(|o| Msg::SpawnKeeper { pod_id, cgroup_parent }.encode(o), None)? {
+        match self.call("SpawnKeeper", |o| Msg::SpawnKeeper { pod_id, cgroup_parent }.encode(o), None)? {
             Reply::KeeperStarted { pod_id: got, pid, starttime } if got == pod_id => Ok((pid, starttime)),
             Reply::KeeperStarted { pod_id: got, .. } => Err(io::Error::other(format!("spawn_keeper pod mismatch: got {got}, expected {pod_id}"))),
             other => Err(io::Error::other(format!("expected KeeperStarted, got {other:?}"))),
@@ -884,26 +1346,33 @@ impl VmLink {
     }
 
     pub fn update(&self, id: &str, limits: kiri_proto::Limits) -> io::Result<()> {
-        self.ack(|o| Msg::Update { id, limits }.encode(o))
+        self.ack("Update", |o| Msg::Update { id, limits }.encode(o))
+    }
+
+    pub fn resize_disk(&self, id: &str, bytes: u64) -> io::Result<()> {
+        match self.call_long("ResizeDisk", |o| Msg::ResizeDisk { id, bytes }.encode(o), None)? {
+            Reply::Ack => Ok(()),
+            other => Err(io::Error::other(format!("expected Ack, got {other:?}"))),
+        }
     }
 
     pub fn freeze(&self, id: &str, frozen: bool) -> io::Result<()> {
-        self.ack(|o| Msg::Freeze { id, frozen }.encode(o))
+        self.ack("Freeze", |o| Msg::Freeze { id, frozen }.encode(o))
     }
 
     pub fn start_exec(&self, id: &str) -> io::Result<()> {
-        self.ack(|o| Msg::StartExec { id }.encode(o))
+        self.ack("StartExec", |o| Msg::StartExec { id }.encode(o))
     }
 
     pub fn container_stats(&self, id: &str) -> io::Result<kiri_proto::ContainerStats> {
-        match self.call(|o| Msg::StatsQuery { id }.encode(o), None)? {
+        match self.call_best_effort("StatsQuery", |o| Msg::StatsQuery { id }.encode(o))? {
             Reply::ContainerStats(s) => Ok(s),
             other => Err(io::Error::other(format!("expected ContainerStats, got {other:?}"))),
         }
     }
 
     pub fn top(&self, id: &str) -> io::Result<Vec<String>> {
-        match self.call(|o| Msg::TopQuery { id }.encode(o), None)? {
+        match self.call_best_effort("TopQuery", |o| Msg::TopQuery { id }.encode(o))? {
             Reply::Top(lines) => Ok(lines),
             other => Err(io::Error::other(format!("expected Top, got {other:?}"))),
         }
@@ -911,7 +1380,7 @@ impl VmLink {
 
     /// The container's LISTEN lines from /proc/net/tcp and tcp6.
     pub fn listening(&self, id: &str) -> io::Result<Vec<String>> {
-        match self.call(|o| Msg::ListenQuery { id }.encode(o), None)? {
+        match self.call_best_effort("ListenQuery", |o| Msg::ListenQuery { id }.encode(o))? {
             Reply::Listening(lines) => Ok(lines),
             other => Err(io::Error::other(format!("expected Listening, got {other:?}"))),
         }
@@ -920,7 +1389,7 @@ impl VmLink {
     /// `PORT\tPATH\tWHAT` for the nodes of the USB devices attached to the
     /// VM (`Msg::UsbNodes`).
     pub fn usb_nodes(&self) -> io::Result<Vec<String>> {
-        match self.call(|o| Msg::UsbNodesQuery.encode(o), None)? {
+        match self.call_best_effort("UsbNodesQuery", |o| Msg::UsbNodesQuery.encode(o))? {
             Reply::UsbNodes(lines) => Ok(lines),
             other => Err(io::Error::other(format!("expected UsbNodes, got {other:?}"))),
         }
@@ -929,18 +1398,18 @@ impl VmLink {
     #[allow(clippy::too_many_arguments)]
     /// Routes `dst/prefix` through `via` in the VM, or removes that route.
     pub fn route(&self, dst: [u8; 4], prefix: u8, via: [u8; 4], add: bool) -> io::Result<()> {
-        self.ack(|o| Msg::Route { dst, prefix, via, add }.encode(o))
+        self.ack("Route", |o| Msg::Route { dst, prefix, via, add }.encode(o))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn net_attach(&self, id: &str, n: u32, bridge: &str, ip: [u8; 4], prefix: u8, gateway: [u8; 4], dns_names: &[String], opts: &[String]) -> io::Result<()> {
         let ifname = format!("eth{n}");
-        self.ack(|o| kiri_proto::encode_net_attach(o, id, &ifname, bridge, ip, prefix, gateway, dns_names, opts))
+        self.ack("NetAttach", |o| kiri_proto::encode_net_attach(o, id, &ifname, bridge, ip, prefix, gateway, dns_names, opts))
     }
 
     pub fn net_detach(&self, id: &str, n: u32, bridge: &str, ip: [u8; 4]) -> io::Result<()> {
         let ifname = format!("eth{n}");
-        self.ack(|o| Msg::NetDetach { id, ifname: &ifname, bridge, ip }.encode(o))
+        self.ack("NetDetach", |o| Msg::NetDetach { id, ifname: &ifname, bridge, ip }.encode(o))
     }
 
     /// Replaces the DNS names the guest resolves for a container's address
@@ -950,13 +1419,29 @@ impl VmLink {
     /// request would take it for its own reply. The guest refuses a frame
     /// that names no running container's address.
     pub fn dns_rename(&self, id: &str, bridge: &str, ip: [u8; 4], ip6: Option<[u8; 16]>, v4: bool, names: &[String]) -> io::Result<()> {
-        self.send(|o| kiri_proto::encode_dns_rename(o, id, bridge, ip, ip6, v4, names))
+        self.send("DnsRename", |o| kiri_proto::encode_dns_rename(o, id, bridge, ip, ip6, v4, names))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn exec(&self, container_id: &str, exec_id: &str, argv: &[String], env: &[String], cwd: &str, user: &str, flags: u32, caps: u64, opts: &[String]) -> io::Result<u32> {
         self.rpc.windows.open(exec_id);
-        let r = self.call(|o| kiri_proto::encode_exec(o, container_id, exec_id, argv, env, cwd, user, flags, caps, opts), None).and_then(started).map(|(pid, _)| pid);
+        // `container::exec` inside `kiri-init` can take up to `PID_WAIT` +
+        // `TTY_READY_WAIT` + `REPORT_WAIT` (~30 s) under heavy CPU/disk load,
+        // so give `Exec` twice the fast timeout (plus active-FIFO extension)
+        // WITHOUT marking it `is_long` (so steady healthcheck exec streams
+        // never stretch unrelated fast calls to 600 s and mask a wedged agent) (#1444).
+        let r = self
+            .rpc
+            .call_with(
+                "Exec",
+                self.rpc.fast_timeout.saturating_mul(2).min(self.rpc.long_timeout),
+                false,
+                CallPolicy::Fatal,
+                |o| kiri_proto::encode_exec(o, container_id, exec_id, argv, env, cwd, user, flags, caps, opts),
+                None,
+            )
+            .and_then(started)
+            .map(|(pid, _)| pid);
         if r.is_err() {
             self.rpc.windows.close(exec_id);
         }
@@ -972,23 +1457,23 @@ impl VmLink {
             if !self.rpc.windows.take(id, piece.len())? {
                 return Ok(());
             }
-            self.send(|o| Msg::Input { id, data: piece }.encode(o))?;
+            self.send("Input", |o| Msg::Input { id, data: piece }.encode(o))?;
         }
         Ok(())
     }
 
     pub fn close_stdin(&self, id: &str) -> io::Result<()> {
-        self.send(|o| Msg::CloseStdin { id }.encode(o))
+        self.send("CloseStdin", |o| Msg::CloseStdin { id }.encode(o))
     }
 
     pub fn resize(&self, id: &str, rows: u16, cols: u16) -> io::Result<()> {
-        self.send(|o| Msg::Resize { id, rows, cols }.encode(o))
+        self.send("Resize", |o| Msg::Resize { id, rows, cols }.encode(o))
     }
 
     /// The VM's address on the NAT network and its gateway (the Mac's own
     /// address there). `Err` with no lease yet, or from an older agent.
     pub fn uplink(&self) -> io::Result<([u8; 4], [u8; 4])> {
-        match self.call(|o| Msg::UplinkQuery.encode(o), None)? {
+        match self.call("UplinkQuery", |o| Msg::UplinkQuery.encode(o), None)? {
             Reply::Uplink(ip, gateway) => Ok((ip, gateway)),
             Reply::Error(e) => Err(io::Error::other(e)),
             other => Err(io::Error::other(format!("expected Uplink, got {other:?}"))),
@@ -998,14 +1483,24 @@ impl VmLink {
     /// Configures the VM's uplink (`eth0`) directly when macOS DHCP did not
     /// answer. Ignored by the guest if it already obtained a DHCP lease.
     pub fn set_uplink(&self, ip: [u8; 4], prefix: u8, gateway: [u8; 4], dns: [u8; 4]) -> io::Result<()> {
-        self.ack(|o| Msg::SetUplink { ip, prefix, gateway, dns }.encode(o))
+        self.ack("SetUplink", |o| Msg::SetUplink { ip, prefix, gateway, dns }.encode(o))
     }
 
     /// Forwards a published port in the kernel (on a Linux host; in the VM,
     /// from the NAT network). `Err` means the agent could not; the caller
     /// falls back to relaying.
     pub fn publish(&self, p: kiri_proto::Publish<'_>) -> io::Result<()> {
-        match self.call(|o| Msg::Publish(p).encode(o), None)? {
+        match self.call("Publish", |o| Msg::Publish(p).encode(o), None)? {
+            Reply::Ack => Ok(()),
+            Reply::Error(e) => Err(io::Error::other(e)),
+            other => Err(io::Error::other(format!("expected Ack, got {other:?}"))),
+        }
+    }
+    /// Linux host: registers actually-bound published ports (IPv4 and IPv6,
+    /// including userspace-fallback ports) for `--internal` bridge `INPUT` drops.
+    #[cfg(target_os = "linux")]
+    pub fn guard_ports(&self, id: &str, specs: &str) -> io::Result<()> {
+        match self.call("GuardPorts", |o| Msg::GuardPorts { id, specs }.encode(o), None)? {
             Reply::Ack => Ok(()),
             Reply::Error(e) => Err(io::Error::other(e)),
             other => Err(io::Error::other(format!("expected Ack, got {other:?}"))),
@@ -1014,40 +1509,40 @@ impl VmLink {
     pub fn unpublish(&self, id: &str) -> io::Result<()> {
         // No reply: this runs when a container exits, on the link's own reader
         // thread, which could not wait for one.
-        self.send(|o| Msg::Unpublish { id }.encode(o))
+        self.send("Unpublish", |o| Msg::Unpublish { id }.encode(o))
     }
     pub fn remove_volume(&self, name: &str) -> io::Result<()> {
-        self.send(|o| Msg::RemoveVolume { name }.encode(o))
+        self.send("RemoveVolume", |o| Msg::RemoveVolume { name }.encode(o))
     }
 
     /// A removed network's bridge goes, with its addresses, routes and DNS
     /// server (and the IPv6 NAT table with the last IPv6 network).
     pub fn remove_bridge(&self, bridge: &str) -> io::Result<()> {
-        self.send(|o| Msg::RemoveBridge { bridge }.encode(o))
+        self.send("RemoveBridge", |o| Msg::RemoveBridge { bridge }.encode(o))
     }
 
     /// Files the Mac changed under bind mounts (`OP\tPATH` lines, PATH in
     /// the VM), for the guest to raise as inotify events. No reply.
     pub fn fs_events<S: AsRef<str>>(&self, lines: &[S]) -> io::Result<()> {
-        self.send(|o| kiri_proto::encode_fs_events(o, lines))
+        self.send("FsEvents", |o| kiri_proto::encode_fs_events(o, lines))
     }
 
     /// Sets the IPv4 CIDR prefixes (`a.b.c.d/prefix`) whose outbound container
     /// TCP connections the guest redirects to the host egress dialer. No reply.
     pub fn set_egress_routes<S: AsRef<str>>(&self, routes: &[S]) -> io::Result<()> {
-        self.send(|o| kiri_proto::encode_set_egress_routes(o, routes))
+        self.send("SetEgressRoutes", |o| kiri_proto::encode_set_egress_routes(o, routes))
     }
 
     /// The Mac's wall clock, for the guest. Sent at boot, and again while it
     /// runs: the VM's clock stops while the Mac sleeps.
     pub fn set_time(&self) -> io::Result<()> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        self.send(|o| Msg::SetTime(now.as_nanos() as u64).encode(o))
+        self.rpc.send_best_effort("SetTime", |o| Msg::SetTime(now.as_nanos() as u64).encode(o))
     }
 
     /// Tells the guest which stopped containers still exist; it deletes the rest.
     pub fn retain(&self, ids: &[String]) -> io::Result<()> {
-        self.send(|o| kiri_proto::encode_retain(o, ids))
+        self.send("Retain", |o| kiri_proto::encode_retain(o, ids))
     }
 
     /// Evicts `digests` from the in-memory unpacked-layer cache so the next
@@ -1063,7 +1558,7 @@ impl VmLink {
     /// Tells the guest which unpacked layers are still used; it deletes the rest.
     /// Returns the number of cached entries evicted from this session's layer cache.
     pub fn retain_layers(&self, digests: &[String]) -> io::Result<usize> {
-        self.send(|o| kiri_proto::encode_retain_layers(o, digests))?;
+        self.send("RetainLayers", |o| kiri_proto::encode_retain_layers(o, digests))?;
         let keep: std::collections::HashSet<&str> = digests.iter().map(String::as_str).collect();
         let mut cached = self.layers.lock().unwrap_or_else(|e| e.into_inner());
         let before = cached.len();
@@ -1076,24 +1571,24 @@ impl VmLink {
     /// `call_long` so a slow earlier frame stretches concurrent fast-call
     /// deadlines instead of disconnecting the VM (#1113).
     pub fn ping(&self) -> io::Result<()> {
-        match self.call_long(|o| Msg::Ping(0).encode(o), None)? {
+        match self.call_long("Ping", |o| Msg::Ping(0).encode(o), None)? {
             Reply::Pong => Ok(()),
             other => Err(io::Error::other(format!("expected Pong, got {other:?}"))),
         }
     }
 
     pub fn kill(&self, id: &str, signal: u32) -> io::Result<()> {
-        self.send(|o| Msg::Kill { id, signal }.encode(o))
+        self.send("Kill", |o| Msg::Kill { id, signal }.encode(o))
     }
 
     /// See `Msg::CancelStart`. No reply: the start's own `AwaitStart` hears
     /// how it ended.
     pub fn cancel_start(&self, id: &str) -> io::Result<()> {
-        self.send(|o| Msg::CancelStart { id }.encode(o))
+        self.send("CancelStart", |o| Msg::CancelStart { id }.encode(o))
     }
 
     pub fn remove(&self, id: &str) -> io::Result<()> {
-        self.send(|o| Msg::Remove { id }.encode(o))
+        self.send("Remove", |o| Msg::Remove { id }.encode(o))
     }
 
     /// Sets the balloon so the guest runs in `bytes`; returns the old target.
@@ -1112,55 +1607,55 @@ impl VmLink {
     }
 
     pub fn fs_stat(&self, id: &str, path: &str) -> io::Result<FileInfo> {
-        match self.call(|o| Msg::FsStatRequest { id, path }.encode(o), None)? {
+        match self.call_best_effort("FsStatRequest", |o| Msg::FsStatRequest { id, path }.encode(o))? {
             Reply::FsStat(f) => Ok(f),
             other => Err(io::Error::other(format!("expected FsStat, got {other:?}"))),
         }
     }
 
     pub fn fs_list(&self, id: &str, path: &str) -> io::Result<Vec<FileInfo>> {
-        match self.call(|o| Msg::FsListRequest { id, path }.encode(o), None)? {
+        match self.call_best_effort("FsListRequest", |o| Msg::FsListRequest { id, path }.encode(o))? {
             Reply::FsList(v) => Ok(v),
             other => Err(io::Error::other(format!("expected FsList, got {other:?}"))),
         }
     }
 
     pub fn fs_read(&self, id: &str, path: &str, offset: u64, len: u32) -> io::Result<Vec<u8>> {
-        match self.call(|o| Msg::FsRead { id, path, offset, len }.encode(o), None)? {
+        match self.call_best_effort("FsRead", |o| Msg::FsRead { id, path, offset, len }.encode(o))? {
             Reply::FsData(d) => Ok(d),
             other => Err(io::Error::other(format!("expected FsData, got {other:?}"))),
         }
     }
 
     pub fn fs_read_link(&self, id: &str, path: &str) -> io::Result<Vec<u8>> {
-        match self.call(|o| Msg::FsReadLink { id, path }.encode(o), None)? {
+        match self.call_best_effort("FsReadLink", |o| Msg::FsReadLink { id, path }.encode(o))? {
             Reply::FsData(d) => Ok(d),
             other => Err(io::Error::other(format!("expected FsData, got {other:?}"))),
         }
     }
 
     pub fn stats(&self) -> io::Result<Stats> {
-        match self.call(|o| Msg::StatsRequest.encode(o), None)? {
+        match self.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o))? {
             Reply::Stats(s) => Ok(s),
             other => Err(io::Error::other(format!("expected Stats, got {other:?}"))),
         }
     }
 
     pub fn disk_usage(&self) -> io::Result<(u64, u64)> {
-        match self.call(|o| Msg::DiskUsageQuery.encode(o), None)? {
+        match self.call_best_effort("DiskUsageQuery", |o| Msg::DiskUsageQuery.encode(o))? {
             Reply::DiskUsage { in_use, capacity } => Ok((in_use, capacity)),
             other => Err(io::Error::other(format!("expected DiskUsage, got {other:?}"))),
         }
     }
 
     pub fn trim_disk(&self) -> io::Result<(u64, u64, u64)> {
-        parse_trim_reply(self.call_long(|o| Msg::TrimDisk.encode(o), None)?)
+        parse_trim_reply(self.call_long("TrimDisk", |o| Msg::TrimDisk.encode(o), None)?)
     }
 
     /// Sends `Msg::TrimDisk` with an explicit bounded RPC timeout (used by
     /// idle auto-reclaim so a stalled guest cannot hang the sleeper loop).
     pub fn trim_disk_timeout(&self, timeout: std::time::Duration) -> io::Result<(u64, u64, u64)> {
-        parse_trim_reply(self.rpc.call_with(timeout, true, |o| Msg::TrimDisk.encode(o), None)?)
+        parse_trim_reply(self.rpc.call_with("TrimDisk", timeout, true, CallPolicy::Fatal, |o| Msg::TrimDisk.encode(o), None)?)
     }
 
     /// What the agent on a Linux host found wrong with the host for `docker
@@ -1169,7 +1664,9 @@ impl VmLink {
     /// them through. A VM has no host firewall to warn about.
     pub fn host_warnings(&self) -> Vec<String> {
         #[cfg(target_os = "linux")]
-        if let Ok(text) = std::fs::read_to_string(self.agent_dir.join("firewall-warnings")) {
+        if !self.agent_dir.as_os_str().is_empty()
+            && let Ok(text) = std::fs::read_to_string(self.agent_dir.join("firewall-warnings"))
+        {
             return text.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         }
         Vec::new()
@@ -1180,7 +1677,7 @@ impl VmLink {
     /// `kiri+` to reach the mirror even when `INPUT` drops incoming traffic.
     pub fn write_mirror_port(&self, port: u16) {
         #[cfg(target_os = "linux")]
-        {
+        if !self.agent_dir.as_os_str().is_empty() {
             let _ = std::fs::write(self.agent_dir.join("mirror-port"), format!("{port}\n"));
         }
         #[cfg(not(target_os = "linux"))]
@@ -1189,14 +1686,24 @@ impl VmLink {
 
     /// Asks the guest to power off. The VM itself is released when the link drops.
     pub fn shutdown(&self) {
-        let _ = self.send(|o| Msg::Shutdown.encode(o));
+        let _ = self.send("Shutdown", |o| Msg::Shutdown.encode(o));
     }
 
     /// Success confirms both shutdown and release of the old generation's
     /// resources, even while relay threads retain this link.
     pub fn retire(&self) -> io::Result<()> {
-        self._vm.lock().unwrap_or_else(|e| e.into_inner())
-            .retire(std::time::Duration::from_secs(10), std::time::Duration::from_secs(10))
+        self.retire_with(std::time::Duration::from_secs(10), std::time::Duration::from_secs(10))
+    }
+
+    pub fn retire_with(&self, graceful: std::time::Duration, forced: std::time::Duration) -> io::Result<()> {
+        self._vm.lock().unwrap_or_else(|e| e.into_inner()).retire(graceful, forced)
+    }
+
+    /// Stops the guest and joins all host I/O worker threads before an
+    /// immediate `process::exit`, letting the OS reclaim guest RAM and KVM/HVF
+    /// handles asynchronously after the caller is acknowledged.
+    pub fn quiesce_for_exit(&self, graceful: std::time::Duration, forced: std::time::Duration) -> io::Result<()> {
+        self._vm.lock().unwrap_or_else(|e| e.into_inner()).quiesce_for_exit(graceful, forced)
     }
 
     #[cfg(test)]
@@ -1206,7 +1713,7 @@ impl VmLink {
 
     #[cfg(test)]
     pub(super) fn interrupted_layer(&self, blob: &Path) -> io::Result<()> {
-        self.call(|out| Msg::LayerBegin(LayerBegin {
+        self.call("LayerBegin", |out| Msg::LayerBegin(LayerBegin {
             digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
             size: 1,
         }).encode(out), Some((File::open(blob)?, 1))).map(|_| ())
@@ -1224,12 +1731,16 @@ impl VmLink {
     pub fn wait_stopped(&self, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let vm = self._vm.lock().unwrap_or_else(|e| e.into_inner());
+        let mut step = std::time::Duration::from_micros(200);
+        let cap = std::time::Duration::from_millis(10);
         while vm.is_running() {
-            if std::time::Instant::now() >= deadline {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
                 vm.force_stop();
                 return false;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(left.min(step));
+            step = (step * 2).min(cap);
         }
         true
     }
@@ -1385,6 +1896,107 @@ fn read_frame(conn: &mut File, buf: &mut Vec<u8>) -> io::Result<()> {
     read_exact_blocking(fd, &mut buf[4..])
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn write_all_blocking(fd: std::os::fd::RawFd, buf: &[u8], timeout: std::time::Duration) -> io::Result<()> {
+    write_all_timeout_tracked(fd, buf, timeout).map_err(|we| we.err)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn install_binfmt_over_stream(stream: &mut File, name: &str, binary_path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let timeout = std::time::Duration::from_secs(60);
+    let mut req = Vec::new();
+    kiri_proto::encode_copy::<&str>(
+        &mut req,
+        kiri_proto::copy_op::BINFMT,
+        name,
+        "",
+        kiri_proto::copy_flags::CHUNKED,
+        &[],
+        &[],
+    );
+    write_all_blocking(fd, &req, timeout)?;
+
+    let mut file = File::open(binary_path)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let send_res = (|| -> io::Result<()> {
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            write_all_blocking(fd, &(n as u32).to_le_bytes(), timeout)?;
+            write_all_blocking(fd, &buf[..n], timeout)?;
+        }
+        write_all_blocking(fd, &0u32.to_le_bytes(), timeout)
+    })();
+
+    let mut frame = Vec::new();
+    if let Err(write_err) = send_res {
+        // If the guest rejected the request early (e.g. sandbox mode, unsupported
+        // handler, or bad ELF header) and closed the socket, surface its Error
+        // frame instead of a raw EPIPE / ECONNRESET.
+        if read_frame(stream, &mut frame).is_ok()
+            && let Ok(Msg::Error(e)) = kiri_proto::decode(&frame)
+        {
+            return Err(io::Error::other(e.to_owned()));
+        }
+        return Err(write_err);
+    }
+
+    read_frame(stream, &mut frame)?;
+    match kiri_proto::decode(&frame) {
+        Ok(Msg::CopyDone) => Ok(()),
+        Ok(Msg::Error(e)) => Err(io::Error::other(e.to_owned())),
+        Ok(other) => Err(io::Error::other(format!("expected CopyDone for binfmt {name}, got {other:?}"))),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad binfmt reply: {e:?}"))),
+    }
+}
+
+/// Returns whether a `query_binfmt` error indicates an older guest agent that
+/// does not recognize `copy_op::BINFMT` (either `"unknown copy op"` or
+/// `"container status: no such container"` from entering the legacy container
+/// copy path with `id = "status"`).
+#[cfg(any(target_os = "macos", test))]
+fn is_unsupported_binfmt_op_error(e: &io::Error) -> bool {
+    let msg = e.to_string();
+    msg.contains("unknown copy op") || msg.contains("container status: no such container")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn query_binfmt_over_stream(stream: &mut File) -> io::Result<Vec<String>> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let timeout = std::time::Duration::from_secs(30);
+    let mut req = Vec::new();
+    kiri_proto::encode_copy::<&str>(&mut req, kiri_proto::copy_op::BINFMT, "status", "", 0, &[], &[]);
+    write_all_blocking(fd, &req, timeout)?;
+
+    let mut frame = Vec::new();
+    read_frame(stream, &mut frame)?;
+    match kiri_proto::decode(&frame) {
+        Ok(Msg::CopyDone) => {}
+        Ok(Msg::Error(e)) => return Err(io::Error::other(e.to_owned())),
+        Ok(other) => return Err(io::Error::other(format!("expected CopyDone for binfmt status, got {other:?}"))),
+        Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad binfmt status reply: {e:?}"))),
+    }
+    let mut raw = Vec::new();
+    io::copy(&mut CopyChunks(stream, 0, false).take(4096), &mut raw)?;
+    read_frame(stream, &mut frame)?;
+    match kiri_proto::decode(&frame) {
+        Ok(Msg::CopyDone) => Ok(String::from_utf8_lossy(&raw)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        Ok(Msg::Error(e)) => Err(io::Error::other(e.to_owned())),
+        Ok(other) => Err(io::Error::other(format!("expected trailing CopyDone for binfmt status, got {other:?}"))),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad binfmt status trailer: {e:?}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1415,7 +2027,8 @@ mod tests {
         let mut writer = Writer::new(std::os::fd::OwnedFd::from(socket).into(), std::time::Duration::from_millis(50));
         writer.out = vec![1];
         let windows = Windows::default();
-        assert!(writer.write(&windows, None).is_err());
+        let reason = Mutex::new(None);
+        assert!(writer.write("Test", &windows, &reason, None).is_err());
         assert!(windows.lock().lost, "a writer failure must publish loss before a start can record an ordinary failure");
         assert!(!windows.lock().loss_handled, "only the reader owns exit accounting");
         let mut peer = peer;
@@ -1435,12 +2048,13 @@ mod tests {
         let mut writer = Writer::new(std::os::fd::OwnedFd::from(socket).into(), std::time::Duration::from_millis(50));
         writer.out = vec![0; kiri_proto::MAX_FRAME + 1];
         let windows = Windows::default();
-        let e = writer.write(&windows, None).unwrap_err();
+        let reason = Mutex::new(None);
+        let e = writer.write("Test", &windows, &reason, None).unwrap_err();
         assert!(e.to_string().contains("too large"), "{e}");
         assert!(!windows.lock().lost, "the link stays");
         assert_eq!(peer.read(&mut [0; 16]).map_err(|e| e.kind()), Err(io::ErrorKind::WouldBlock), "nothing sent");
         writer.out = vec![7; 8];
-        assert!(writer.write(&windows, None).is_ok());
+        assert!(writer.write("Test", &windows, &reason, None).is_ok());
         peer.set_nonblocking(false).unwrap();
         let mut got = [0; 8];
         peer.read_exact(&mut got).unwrap();
@@ -1498,14 +2112,16 @@ mod tests {
         let ch2 = channel.clone();
         let second = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            ch2.call_with(Duration::from_secs(5), false, |o| Msg::StatsRequest.encode(o), None)
+            ch2.call_with("StatsRequest", Duration::from_secs(5), false, CallPolicy::BestEffort, |o| Msg::StatsRequest.encode(o), None)
         });
 
         let began = Instant::now();
-        let err = channel.call(|o| Msg::Ping(0).encode(o), None).unwrap_err();
+        let err = channel.call("Ping", |o| Msg::Ping(0).encode(o), None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
         assert!(began.elapsed() < Duration::from_secs(2));
         assert!(channel.windows.lock().lost, "timeout must mark windows.lost immediately");
+        let recorded = channel.disconnect_reason.lock().unwrap().clone().unwrap_or_default();
+        assert!(recorded.contains("Ping"), "disconnect reason must identify the timed-out op: {recorded}");
 
         let second_err = second.join().unwrap().unwrap_err();
         assert!(
@@ -1554,15 +2170,17 @@ mod tests {
         let ch2 = channel.clone();
         let contender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            ch2.send(|o| Msg::Ping(1).encode(o))
+            ch2.send("Ping", |o| Msg::Ping(1).encode(o))
         });
 
         let began = Instant::now();
         let big = vec![b'x'; 256 * 1024];
-        let err = channel.send(|o| Msg::Input { id: "c1", data: &big }.encode(o)).unwrap_err();
+        let err = channel.send("Input", |o| Msg::Input { id: "c1", data: &big }.encode(o)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
         assert!(began.elapsed() < Duration::from_secs(2), "writer mutex released promptly");
         assert!(channel.windows.lock().lost, "stalled write marks link lost");
+        let recorded = channel.disconnect_reason.lock().unwrap().clone().unwrap_or_default();
+        assert!(recorded.contains("write Input failed"), "disconnect reason must identify write failure: {recorded}");
 
         let contender_err = contender.join().unwrap().unwrap_err();
         assert!(contender_err.to_string().contains("the VM stopped") || contender_err.kind() == io::ErrorKind::TimedOut, "{contender_err}");
@@ -1652,12 +2270,12 @@ mod tests {
 
         let ch_gc = channel.clone();
         let gc_handle = std::thread::spawn(move || {
-            ch_gc.send(|o| kiri_proto::encode_retain_layers(o, &["sha256:aaa"]))?;
-            ch_gc.call_long(|o| Msg::Ping(0).encode(o), None)
+            ch_gc.send("RetainLayers", |o| kiri_proto::encode_retain_layers(o, &["sha256:aaa"]))?;
+            ch_gc.call_long("Ping", |o| Msg::Ping(0).encode(o), None)
         });
 
         std::thread::sleep(Duration::from_millis(15));
-        let stats_reply = channel.call(|o| Msg::StatsRequest.encode(o), None).unwrap();
+        let stats_reply = channel.call("StatsRequest", |o| Msg::StatsRequest.encode(o), None).unwrap();
         assert!(matches!(stats_reply, Reply::Stats(_)), "concurrent fast call must succeed: {stats_reply:?}");
         assert!(matches!(gc_handle.join().unwrap().unwrap(), Reply::Pong));
         let _keep_peer_open = guest.join().unwrap();
@@ -1707,14 +2325,14 @@ mod tests {
             kiri_proto::kind::UNPUBLISH,
         ] {
             channel
-                .send(|o| {
+                .send("BadNoReply", |o| {
                     o.extend_from_slice(&((HEADER - 4) as u32).to_le_bytes());
                     o.extend_from_slice(&k.to_le_bytes());
                 })
                 .unwrap();
         }
 
-        let reply = channel.call(|o| Msg::Ping(99).encode(o), None).unwrap();
+        let reply = channel.call("Ping", |o| Msg::Ping(99).encode(o), None).unwrap();
         assert!(matches!(reply, Reply::Pong), "expected Pong in lockstep, got {reply:?}");
         let _keep_peer_open = guest.join().unwrap();
         assert!(!channel.windows.lock().lost);
@@ -1747,7 +2365,7 @@ mod tests {
             peer_file.write_all(&out).unwrap();
             peer_file
         });
-        let reply = channel.call_with(Duration::from_millis(500), true, |o| Msg::TrimDisk.encode(o), None).unwrap();
+        let reply = channel.call_with("TrimDisk", Duration::from_millis(500), true, CallPolicy::Fatal, |o| Msg::TrimDisk.encode(o), None).unwrap();
         assert_eq!(parse_trim_reply(reply).unwrap(), (1024, 4096, 8192));
         let _keep = guest.join().unwrap();
 
@@ -1765,11 +2383,95 @@ mod tests {
         );
         let t0 = Instant::now();
         let err = channel2
-            .call_with(Duration::from_millis(60), true, |o| Msg::TrimDisk.encode(o), None)
+            .call_with("TrimDisk", Duration::from_millis(60), true, CallPolicy::Fatal, |o| Msg::TrimDisk.encode(o), None)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(t0.elapsed() < Duration::from_secs(2), "bounded trim RPC hung for {:?}", t0.elapsed());
         assert!(channel2.windows.lock().lost);
+    }
+
+    /// Regression test for #1444: when a long call finishes just before a
+    /// queued fast call's `fast_timeout` expires (dropping `long_in_flight` to
+    /// 0 while another frame still sits ahead in the FIFO), or when a burst of
+    /// parallel fast calls takes longer in total than `fast_timeout` while
+    /// steadily draining replies, `VmLink` must NOT tear down the engine.
+    #[test]
+    fn fast_call_survives_long_call_drop_race_and_active_fifo_burst() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let lost_events = Arc::new(AtomicUsize::new(0));
+        let lost_cb = lost_events.clone();
+        // `fast_timeout` = 500 ms: long call completes at 300 ms (dropping
+        // `long_in_flight` to 0 before the fast deadline), followed by 5 queued
+        // fast calls at 140 ms each (700 ms total > 500 ms fast_timeout), with
+        // 360 ms per-step headroom against CI scheduler jitter.
+        let channel = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket).into(),
+                Duration::from_secs(2),
+                Duration::from_millis(500),
+                Duration::from_secs(10),
+                move |ev| {
+                    if matches!(ev, Event::Lost) {
+                        lost_cb.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+            .unwrap(),
+        );
+
+        let (long_seen_tx, long_seen_rx) = std::sync::mpsc::channel();
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let mut out = Vec::new();
+            // 1. Long call arrives first, signals the main thread to enqueue
+            //    the 5 fast calls, and completes at 300 ms (before fast_timeout
+            //    = 500 ms, so `long_in_flight` is already 0 when fast calls wait).
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::Ping(0))));
+            long_seen_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            out.clear();
+            Msg::Pong(0).encode(&mut out);
+            peer_file.write_all(&out).unwrap();
+
+            // 2. Five queued fast calls, each taking 140 ms (700 ms total > 500 ms).
+            for _ in 0..5 {
+                read_frame(&mut peer_file, &mut frame).unwrap();
+                let v = match kiri_proto::decode(&frame) {
+                    Ok(Msg::Ping(v)) => v,
+                    other => panic!("expected Msg::Ping, got {other:?}"),
+                };
+                std::thread::sleep(Duration::from_millis(140));
+                out.clear();
+                Msg::Pong(v).encode(&mut out);
+                peer_file.write_all(&out).unwrap();
+            }
+            peer_file
+        });
+
+        let ch_long = channel.clone();
+        let long_handle = std::thread::spawn(move || ch_long.call_long("Ping", |o| Msg::Ping(0).encode(o), None));
+        long_seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let mut fast_handles = Vec::new();
+        for i in 1..=5u64 {
+            let ch = channel.clone();
+            fast_handles.push(std::thread::spawn(move || ch.call("Ping", |o| Msg::Ping(i).encode(o), None)));
+        }
+
+        assert!(matches!(long_handle.join().unwrap().unwrap(), Reply::Pong));
+        for h in fast_handles {
+            assert!(matches!(h.join().unwrap().unwrap(), Reply::Pong));
+        }
+        let _keep = guest.join().unwrap();
+        assert!(!channel.windows.lock().lost, "active FIFO burst must not disconnect the link");
+        assert_eq!(lost_events.load(Ordering::SeqCst), 0);
+        assert!(channel.disconnect_reason.lock().unwrap().is_none());
     }
 
     #[test]
@@ -1996,5 +2698,602 @@ mod tests {
 
         let _keep = guest.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for #1645: read-only best-effort RPCs (`StatsRequest`,
+    /// `FsRead`) that time out transiently during CPU/disk saturation return
+    /// `TimedOut` to that caller alone without tearing down the link, keep the
+    /// positional FIFO synchronized when late replies arrive, survive 0-byte
+    /// write timeouts on a full send buffer, shed excess load at
+    /// `MAX_BEST_EFFORT_PENDING`, still disconnect once the agent has been
+    /// genuinely wedged for `long_timeout`, and honor `KIRI_AGENT_TIMEOUT_SECS`.
+    #[test]
+    fn best_effort_rpc_timeouts_keep_link_and_fifo_synchronized() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // 1. Transient reply timeout on StatsRequest + FsRead does not
+        //    disconnect the link, and a subsequent Ping stays in FIFO lockstep
+        //    after the late replies drain.
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let lost_events = Arc::new(AtomicUsize::new(0));
+        let lost_cb = lost_events.clone();
+        let channel = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket).into(),
+                Duration::from_secs(2),
+                Duration::from_millis(60),
+                Duration::from_secs(2),
+                move |ev| {
+                    if matches!(ev, Event::Lost) {
+                        lost_cb.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+            .unwrap(),
+        );
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let mut out = Vec::new();
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::StatsRequest)));
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::FsRead { .. })));
+
+            // Wait until both best-effort callers have timed out, then answer
+            // the late requests plus the subsequent Ping in strict FIFO order.
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            out.clear();
+            Msg::Stats(Stats {
+                uptime_ns: 1,
+                mem_total_kib: 1024,
+                mem_available_kib: 512,
+                agent_rss_kib: 64,
+                mem_used_kib: 256,
+                mem_stall: 0,
+                oom_kills: 0,
+                mem_balloon_kib: None,
+                mem_committed_kib: None,
+            })
+            .encode(&mut out);
+            peer_file.write_all(&out).unwrap();
+
+            out.clear();
+            Msg::FsData(b"late-bytes").encode(&mut out);
+            peer_file.write_all(&out).unwrap();
+
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::Ping(42))));
+            out.clear();
+            Msg::Pong(42).encode(&mut out);
+            peer_file.write_all(&out).unwrap();
+            peer_file
+        });
+
+        let err1 = channel.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o)).unwrap_err();
+        assert_eq!(err1.kind(), io::ErrorKind::TimedOut, "{err1}");
+        assert!(!channel.windows.lock().lost, "transient StatsRequest timeout must keep link alive");
+
+        let err2 = channel
+            .call_best_effort("FsRead", |o| Msg::FsRead { id: "c1", path: "/a", offset: 0, len: 16 }.encode(o))
+            .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::TimedOut, "{err2}");
+        assert!(!channel.windows.lock().lost, "transient FsRead timeout must keep link alive");
+        assert_eq!(channel.pending.lock().unwrap().len(), 2, "abandoned slots remain in FIFO until drained");
+
+        release_tx.send(()).unwrap();
+        let reply = channel.call("Ping", |o| Msg::Ping(42).encode(o), None).unwrap();
+        assert!(matches!(reply, Reply::Pong), "expected Pong in FIFO lockstep, got {reply:?}");
+        let _keep = guest.join().unwrap();
+        assert!(!channel.windows.lock().lost);
+        assert_eq!(lost_events.load(Ordering::SeqCst), 0);
+        assert!(channel.disconnect_reason.lock().unwrap().is_none());
+
+        // 2. Healthy burst of 24 simultaneous BestEffort calls behind a long
+        //    call must NEVER trigger WouldBlock load shedding (only abandoned
+        //    slots count toward MAX_BEST_EFFORT_PENDING).
+        let (socket_burst, peer_burst) = UnixStream::pair().unwrap();
+        let mut peer_burst_file: File = std::os::fd::OwnedFd::from(peer_burst).into();
+        let ch_burst = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket_burst).into(),
+                Duration::from_secs(2),
+                Duration::from_millis(200),
+                Duration::from_secs(2),
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let (long_ready_tx, long_ready_rx) = std::sync::mpsc::channel();
+        let burst_guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let mut out = Vec::new();
+            read_frame(&mut peer_burst_file, &mut frame).unwrap();
+            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::Ping(7))));
+            long_ready_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            out.clear();
+            Msg::Pong(7).encode(&mut out);
+            peer_burst_file.write_all(&out).unwrap();
+            for _ in 0..24 {
+                read_frame(&mut peer_burst_file, &mut frame).unwrap();
+                assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::StatsRequest)));
+                out.clear();
+                Msg::Stats(Stats {
+                    uptime_ns: 1,
+                    mem_total_kib: 1024,
+                    mem_available_kib: 512,
+                    agent_rss_kib: 64,
+                    mem_used_kib: 256,
+                    mem_stall: 0,
+                    oom_kills: 0,
+                    mem_balloon_kib: None,
+                    mem_committed_kib: None,
+                })
+                .encode(&mut out);
+                peer_burst_file.write_all(&out).unwrap();
+            }
+            peer_burst_file
+        });
+        let ch_bl = ch_burst.clone();
+        let bl = std::thread::spawn(move || ch_bl.call_long("Ping", |o| Msg::Ping(7).encode(o), None));
+        long_ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut burst_handles = Vec::new();
+        for _ in 0..24 {
+            let ch = ch_burst.clone();
+            burst_handles.push(std::thread::spawn(move || {
+                ch.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o))
+            }));
+        }
+        assert!(matches!(bl.join().unwrap().unwrap(), Reply::Pong));
+        for h in burst_handles {
+            assert!(matches!(h.join().unwrap().unwrap(), Reply::Stats(_)), "healthy burst must not shed");
+        }
+        let _keep_burst = burst_guest.join().unwrap();
+        assert!(!ch_burst.windows.lock().lost);
+
+        // 3. Slow, continuously progressing layer upload taking longer than
+        //    `long_timeout`: explicitly constrain socket buffers so Linux and
+        //    macOS both stream the body across > `long_timeout`, assert the
+        //    slot's `sent_ms` is restamped on write completion before replying,
+        //    and verify shedding with 16 abandoned slots while `long_in_flight > 0`
+        //    never disconnects the link.
+        let (socket_layer, peer_layer) = UnixStream::pair().unwrap();
+        {
+            use std::os::fd::AsRawFd;
+            let buf_sz: libc::c_int = 16 * 1024;
+            // SAFETY: live UnixStream descriptors with valid c_int buffer size.
+            unsafe {
+                libc::setsockopt(
+                    socket_layer.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&buf_sz as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                libc::setsockopt(
+                    peer_layer.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&buf_sz as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        let mut peer_layer_file: File = std::os::fd::OwnedFd::from(peer_layer).into();
+        let ch_layer = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket_layer).into(),
+                Duration::from_secs(2),
+                Duration::from_millis(80),
+                Duration::from_millis(220),
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let layer_dir = std::env::temp_dir().join(format!("kiri-vmlink-slowlayer-{}", super::super::engine::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&layer_dir);
+        std::fs::create_dir_all(&layer_dir).unwrap();
+        let blob_path = layer_dir.join("slow.tar");
+        let blob_bytes = vec![0x55u8; 320 * 1024];
+        std::fs::write(&blob_path, &blob_bytes).unwrap();
+        let (layer_started_tx, layer_started_rx) = std::sync::mpsc::channel();
+        let (layer_body_done_tx, layer_body_done_rx) = std::sync::mpsc::channel();
+        let (layer_reply_tx, layer_reply_rx) = std::sync::mpsc::channel();
+        let layer_guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let mut out = Vec::new();
+            read_frame(&mut peer_layer_file, &mut frame).unwrap();
+            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::LayerBegin(_))));
+            layer_started_tx.send(()).unwrap();
+            // Pace the first 14 x 16 KiB chunks at 20 ms (~280 ms > long_timeout = 220 ms),
+            // then drain the final 96 KiB immediately so the guest does not keep sleeping
+            // on kernel-buffered bytes after `send_layer` has already restamped `sent_ms`.
+            let mut left = blob_bytes.len();
+            let mut buf = [0u8; 16 * 1024];
+            while left > 0 {
+                let want = left.min(buf.len());
+                io::Read::read_exact(&mut peer_layer_file, &mut buf[..want]).unwrap();
+                left -= want;
+                if left > 96 * 1024 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            layer_body_done_tx.send(()).unwrap();
+            layer_reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let diff = format!("sha256:{}", "e".repeat(64));
+            out.clear();
+            Msg::LayerStored(kiri_proto::LayerStored { unpacked_bytes: 1024, elapsed_ns: 1, diff_id: &diff }).encode(&mut out);
+            peer_layer_file.write_all(&out).unwrap();
+            for _ in 0..20 {
+                read_frame(&mut peer_layer_file, &mut frame).unwrap();
+                assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::StatsRequest)));
+                out.clear();
+                Msg::Stats(Stats {
+                    uptime_ns: 1,
+                    mem_total_kib: 1024,
+                    mem_available_kib: 512,
+                    agent_rss_kib: 64,
+                    mem_used_kib: 256,
+                    mem_stall: 0,
+                    oom_kills: 0,
+                    mem_balloon_kib: None,
+                    mem_committed_kib: None,
+                })
+                .encode(&mut out);
+                peer_layer_file.write_all(&out).unwrap();
+            }
+            peer_layer_file
+        });
+        let pre_upload_ms = ch_layer.started.elapsed().as_millis() as u64;
+        let ch_lu = ch_layer.clone();
+        let blob_path_c = blob_path.clone();
+        let layer_handle = std::thread::spawn(move || {
+            let cache = Mutex::new(HashMap::new());
+            ch_lu.send_layer(&cache, &format!("sha256:{}", "f".repeat(64)), "", &blob_path_c)
+        });
+        layer_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        layer_body_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Wait for `send_layer` to release `writer` (completing its post-write
+        // `sent_ms` restamp), then directly verify `sent_ms` advanced past the
+        // pre-upload timestamp and `stalled_for` is fresh.
+        let _w_idle = ch_layer.writer.lock().unwrap();
+        drop(_w_idle);
+        {
+            let pending = ch_layer.pending.lock().unwrap();
+            let front = pending.front().expect("LayerBegin slot must still be pending");
+            assert!(
+                front.sent_ms >= pre_upload_ms + 180,
+                "post-write sent_ms must be restamped after slow body upload (front={}, pre={})",
+                front.sent_ms,
+                pre_upload_ms
+            );
+            let stalled = ch_layer.stalled_for(Some(front), 0);
+            assert!(
+                stalled < Duration::from_millis(200),
+                "post-write stalled_for must be fresh right after upload (stalled={stalled:?}, front={}, pre={})",
+                front.sent_ms,
+                pre_upload_ms
+            );
+        }
+        // Verify shedding with 16 abandoned slots while `long_in_flight > 0`
+        // returns `WouldBlock` without disconnecting the active layer upload,
+        // even when the front slot looks stalled past `long_timeout`.
+        while ch_layer.started.elapsed() < Duration::from_millis(240) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let saved_front_sent_ms;
+        {
+            let mut pending = ch_layer.pending.lock().unwrap();
+            let front = pending.front_mut().unwrap();
+            saved_front_sent_ms = front.sent_ms;
+            front.sent_ms = 0;
+            for idx in 0..MAX_BEST_EFFORT_PENDING {
+                let (ftx, _frx) = mpsc::sync_channel(1);
+                pending.push_back(PendingSlot {
+                    id: 900_000 + idx as u64,
+                    sent_ms: saved_front_sent_ms,
+                    abandoned: true,
+                    tx: ftx,
+                });
+            }
+        }
+        let shed_during_long = ch_layer.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o)).unwrap_err();
+        assert_eq!(shed_during_long.kind(), io::ErrorKind::WouldBlock, "{shed_during_long}");
+        assert!(!ch_layer.windows.lock().lost, "shedding during active long call must not disconnect");
+        {
+            let mut pending = ch_layer.pending.lock().unwrap();
+            pending.retain(|s| s.id < 900_000);
+            pending.front_mut().unwrap().sent_ms = saved_front_sent_ms;
+        }
+
+        let mut post_layer_stats = Vec::new();
+        for _ in 0..20 {
+            let ch = ch_layer.clone();
+            post_layer_stats.push(std::thread::spawn(move || {
+                ch.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o))
+            }));
+        }
+        layer_reply_tx.send(()).unwrap();
+        assert!(layer_handle.join().unwrap().is_ok(), "slow healthy layer upload must succeed");
+        for h in post_layer_stats {
+            assert!(matches!(h.join().unwrap().unwrap(), Reply::Stats(_)));
+        }
+        let _keep_layer = layer_guest.join().unwrap();
+        let _ = std::fs::remove_dir_all(&layer_dir);
+        assert!(!ch_layer.windows.lock().lost);
+
+        // 4. Idle-before-spike: waiting longer than `long_timeout` with an
+        //    empty queue before a slow StatsRequest must NOT disconnect.
+        let (socket_idle, peer_idle) = UnixStream::pair().unwrap();
+        let mut peer_idle_file: File = std::os::fd::OwnedFd::from(peer_idle).into();
+        let ch_idle = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket_idle).into(),
+                Duration::from_secs(2),
+                Duration::from_millis(40),
+                Duration::from_millis(200),
+                |_| {},
+            )
+            .unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(230));
+        let idle_err = ch_idle.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o)).unwrap_err();
+        assert_eq!(idle_err.kind(), io::ErrorKind::TimedOut, "{idle_err}");
+        assert!(!ch_idle.windows.lock().lost, "idle time before a spike must not look like a wedge");
+        let mut frame = Vec::new();
+        read_frame(&mut peer_idle_file, &mut frame).unwrap();
+        assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::StatsRequest)));
+
+        // 5. Backpressure cap sheds excess BestEffort polls once
+        //    MAX_BEST_EFFORT_PENDING abandoned slots accumulate (queued
+        //    concurrently for wide CI timing headroom), then disconnects once
+        //    genuinely wedged past `long_timeout`.
+        let (socket2, peer2) = UnixStream::pair().unwrap();
+        let mut peer2_file: File = std::os::fd::OwnedFd::from(peer2).into();
+        let channel2 = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket2).into(),
+                Duration::from_secs(2),
+                Duration::from_millis(30),
+                Duration::from_millis(600),
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let peer2_reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while peer2_file.read(&mut buf).unwrap_or(0) > 0 {}
+        });
+        let mut abandon_handles = Vec::new();
+        for _ in 0..MAX_BEST_EFFORT_PENDING {
+            let ch = channel2.clone();
+            abandon_handles.push(std::thread::spawn(move || {
+                ch.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o))
+            }));
+        }
+        for h in abandon_handles {
+            let e = h.join().unwrap().unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        }
+        assert!(!channel2.windows.lock().lost);
+        assert_eq!(channel2.pending.lock().unwrap().len(), MAX_BEST_EFFORT_PENDING);
+        let busy = channel2.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o)).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock, "abandoned-slot cap must shed load: {busy}");
+        assert!(!channel2.windows.lock().lost, "load shedding must not disconnect");
+        assert_eq!(channel2.pending.lock().unwrap().len(), MAX_BEST_EFFORT_PENDING);
+
+        // Once stalled >= long_timeout (600 ms), even a best-effort call detects
+        // the genuinely wedged agent and disconnects cleanly.
+        std::thread::sleep(Duration::from_millis(620));
+        let wedged = channel2.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o)).unwrap_err();
+        assert_eq!(wedged.kind(), io::ErrorKind::TimedOut, "{wedged}");
+        assert!(channel2.windows.lock().lost, "sustained wedge past long_timeout must disconnect");
+        assert!(channel2.windows.is_lost());
+        peer2_reader.join().unwrap();
+
+        // 6. Zero-byte write timeout on a full socket send buffer keeps the
+        //    link alive for both `call_best_effort` and `send_best_effort`
+        //    (`SetTime`), pops the unsent slot cleanly, resets the write-stall
+        //    clock on reader progress, and disconnects once an unbroken stall
+        //    reaches `long_timeout`.
+        let (socket3, peer3) = UnixStream::pair().unwrap();
+        let mut peer3_file: File = std::os::fd::OwnedFd::from(peer3).into();
+        let channel3 = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket3).into(),
+                Duration::from_millis(30),
+                Duration::from_millis(60),
+                Duration::from_millis(500),
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let mut filler = Vec::new();
+        Msg::Remove { id: "fill" }.encode(&mut filler);
+        let mut filled_frames = 0usize;
+        {
+            use std::os::fd::AsRawFd;
+            let fd = channel3.abort_conn.as_raw_fd();
+            loop {
+                // SAFETY: valid buffer and non-blocking stream socket fd.
+                let n = unsafe { libc::write(fd, filler.as_ptr().cast(), filler.len()) };
+                if n <= 0 {
+                    break;
+                }
+                filled_frames += 1;
+            }
+        }
+        assert!(filled_frames > 0, "expected to fill socket send buffer");
+        let werr = channel3.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o)).unwrap_err();
+        assert_eq!(werr.kind(), io::ErrorKind::TimedOut, "{werr}");
+        assert!(!channel3.windows.lock().lost, "0-byte best-effort write timeout must not disconnect");
+        assert!(channel3.pending.lock().unwrap().is_empty(), "unsent best-effort slot must be popped");
+
+        // `send_best_effort` (`SetTime`) also survives a 0-byte write timeout.
+        let serr = channel3.send_best_effort("SetTime", |o| Msg::SetTime(1).encode(o)).unwrap_err();
+        assert_eq!(serr.kind(), io::ErrorKind::TimedOut, "{serr}");
+        assert!(!channel3.windows.lock().lost, "0-byte best-effort send timeout must not disconnect");
+
+        // Reader progress (an Exited event from the guest) resets the effective
+        // write-stall window so a stall past `long_timeout` after progress was
+        // observed still stays connected.
+        std::thread::sleep(Duration::from_millis(520));
+        let mut ev_buf = Vec::new();
+        Msg::Exited(kiri_proto::Exited { id: "c1", code: 0, oom_killed: false, run_ns: 0, setup_ns: 0 }).encode(&mut ev_buf);
+        peer3_file.write_all(&ev_buf).unwrap();
+        let deadline_prog = std::time::Instant::now() + Duration::from_secs(2);
+        while channel3.progress_seq.load(Ordering::Acquire) == 0 {
+            assert!(std::time::Instant::now() < deadline_prog);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let werr_after_prog = channel3.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o)).unwrap_err();
+        assert_eq!(werr_after_prog.kind(), io::ErrorKind::TimedOut, "{werr_after_prog}");
+        assert!(!channel3.windows.lock().lost, "reader progress must reset write-stall window");
+
+        // Sustained unbroken 0-byte write stall >= long_timeout disconnects.
+        std::thread::sleep(Duration::from_millis(550));
+        let werr2 = channel3.call_best_effort("StatsRequest", |o| Msg::StatsRequest.encode(o)).unwrap_err();
+        assert_eq!(werr2.kind(), io::ErrorKind::TimedOut, "{werr2}");
+        assert!(channel3.windows.lock().lost, "sustained write stall past long_timeout must disconnect");
+        assert!(channel3.windows.is_lost());
+        drop(peer3_file);
+
+        // 7. Partial write under BestEffort MUST disconnect immediately so no
+        //    half-frame can remain on the wire. Constrain socket buffers so
+        //    Linux and macOS both perform a partial write before WouldBlock.
+        let (socket4, peer4) = UnixStream::pair().unwrap();
+        {
+            use std::os::fd::AsRawFd;
+            let buf_sz: libc::c_int = 16 * 1024;
+            // SAFETY: live UnixStream descriptors with valid c_int buffer size.
+            unsafe {
+                libc::setsockopt(
+                    socket4.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&buf_sz as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                libc::setsockopt(
+                    peer4.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&buf_sz as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        let _peer4 = peer4;
+        let channel4 = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket4).into(),
+                Duration::from_millis(30),
+                Duration::from_millis(200),
+                Duration::from_secs(5),
+                |_| {},
+            )
+            .unwrap(),
+        );
+        // A large FsRead path (> socket send buffer, within MAX_FRAME) writes
+        // at least one byte before hitting WouldBlock + TimedOut (partial=true).
+        let big_path = "a".repeat(512 * 1024);
+        let perr = channel4
+            .call_best_effort("FsRead", |o| Msg::FsRead { id: "c1", path: &big_path, offset: 0, len: 1 }.encode(o))
+            .unwrap_err();
+        assert_eq!(perr.kind(), io::ErrorKind::TimedOut, "{perr}");
+        assert!(channel4.windows.lock().lost, "partial BestEffort write must disconnect immediately");
+        assert!(channel4.windows.is_lost());
+
+        // 8. KIRI_AGENT_TIMEOUT_SECS parsing and clamping.
+        assert_eq!(parse_agent_timeout_secs(None), FAST_CALL_TIMEOUT);
+        assert_eq!(parse_agent_timeout_secs(Some("")), FAST_CALL_TIMEOUT);
+        assert_eq!(parse_agent_timeout_secs(Some("  ")), FAST_CALL_TIMEOUT);
+        assert_eq!(parse_agent_timeout_secs(Some("not-a-number")), FAST_CALL_TIMEOUT);
+        assert_eq!(parse_agent_timeout_secs(Some("-10")), FAST_CALL_TIMEOUT);
+        assert_eq!(parse_agent_timeout_secs(Some("0")), Duration::from_secs(MIN_AGENT_TIMEOUT_SECS));
+        assert_eq!(parse_agent_timeout_secs(Some("1")), Duration::from_secs(MIN_AGENT_TIMEOUT_SECS));
+        assert_eq!(parse_agent_timeout_secs(Some("90")), Duration::from_secs(90));
+        assert_eq!(parse_agent_timeout_secs(Some(" 120 ")), Duration::from_secs(120));
+        assert_eq!(parse_agent_timeout_secs(Some("9999")), Duration::from_secs(MAX_AGENT_TIMEOUT_SECS));
+    }
+
+    #[test]
+    fn binfmt_install_and_status_stream_round_trip() {
+        use std::os::unix::net::UnixStream;
+        let tmp = std::env::temp_dir().join(format!("kiri-vmlink-binfmt-{}", std::process::id()));
+        let payload = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00payload-bytes";
+        std::fs::write(&tmp, payload).unwrap();
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut host = File::from(std::os::fd::OwnedFd::from(a));
+        let mut guest = File::from(std::os::fd::OwnedFd::from(b));
+        let srv = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut guest, &mut frame).unwrap();
+            let Msg::Copy(spec) = kiri_proto::decode(&frame).unwrap() else { panic!("expected Copy") };
+            assert_eq!(spec.op, kiri_proto::copy_op::BINFMT);
+            assert_eq!(spec.id, "qemu-x86_64");
+            assert_ne!(spec.flags & kiri_proto::copy_flags::CHUNKED, 0);
+            let mut got = Vec::new();
+            io::copy(&mut CopyChunks(&mut guest, 0, false), &mut got).unwrap();
+            let mut out = Vec::new();
+            Msg::CopyDone.encode(&mut out);
+            guest.write_all(&out).unwrap();
+            got
+        });
+        install_binfmt_over_stream(&mut host, "qemu-x86_64", &tmp).unwrap();
+        assert_eq!(srv.join().unwrap(), payload);
+        let _ = std::fs::remove_file(&tmp);
+
+        let (a2, b2) = UnixStream::pair().unwrap();
+        let mut host2 = File::from(std::os::fd::OwnedFd::from(a2));
+        let mut guest2 = File::from(std::os::fd::OwnedFd::from(b2));
+        let srv2 = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut guest2, &mut frame).unwrap();
+            let Msg::Copy(spec) = kiri_proto::decode(&frame).unwrap() else { panic!("expected Copy") };
+            assert_eq!((spec.op, spec.id), (kiri_proto::copy_op::BINFMT, "status"));
+            let mut out = Vec::new();
+            Msg::CopyDone.encode(&mut out);
+            guest2.write_all(&out).unwrap();
+            let body = b"rosetta\nqemu-i386\n";
+            guest2.write_all(&(body.len() as u32).to_le_bytes()).unwrap();
+            guest2.write_all(body).unwrap();
+            guest2.write_all(&0u32.to_le_bytes()).unwrap();
+            guest2.write_all(&out).unwrap();
+        });
+        let handlers = query_binfmt_over_stream(&mut host2).unwrap();
+        srv2.join().unwrap();
+        assert_eq!(handlers, vec!["rosetta", "qemu-i386"]);
+
+        // Early guest refusal while streaming a large payload must surface
+        // the guest's Msg::Error rather than EPIPE/ECONNRESET.
+        let big = std::env::temp_dir().join(format!("kiri-vmlink-binfmt-big-{}", std::process::id()));
+        std::fs::write(&big, vec![0x41u8; 2 * 1024 * 1024]).unwrap();
+        let (a3, b3) = UnixStream::pair().unwrap();
+        let mut host3 = File::from(std::os::fd::OwnedFd::from(a3));
+        let mut guest3 = File::from(std::os::fd::OwnedFd::from(b3));
+        let srv3 = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut guest3, &mut frame).unwrap();
+            let mut out = Vec::new();
+            Msg::Error("binfmt registration is disabled inside kiri box sandboxes").encode(&mut out);
+            guest3.write_all(&out).unwrap();
+            drop(guest3);
+        });
+        let err = install_binfmt_over_stream(&mut host3, "qemu-x86_64", &big).unwrap_err();
+        srv3.join().unwrap();
+        let _ = std::fs::remove_file(&big);
+        assert!(err.to_string().contains("disabled inside kiri box sandboxes"), "got: {err}");
+
+        assert!(is_unsupported_binfmt_op_error(&io::Error::other("unknown copy op 17")));
+        assert!(is_unsupported_binfmt_op_error(&io::Error::other("container status: no such container")));
+        assert!(!is_unsupported_binfmt_op_error(&io::Error::new(io::ErrorKind::ConnectionReset, "connection reset by peer")));
+        assert!(!is_unsupported_binfmt_op_error(&io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF")));
     }
 }

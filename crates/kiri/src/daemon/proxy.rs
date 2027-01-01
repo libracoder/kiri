@@ -241,11 +241,9 @@ pub fn save(v: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
     let mut text = serde_json::to_string_pretty(v).map_err(std::io::Error::other)?;
     text.push('\n');
-    write_private(&tmp, text.as_bytes())?;
-    std::fs::rename(&tmp, &path)?;
+    kiri_image::jsonfile::replace(&path, text.as_bytes(), kiri_image::jsonfile::Durable::Now)?;
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     LAST_WARNED_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     Ok(())
@@ -541,6 +539,56 @@ pub fn container_env() -> Vec<String> {
     container_env_for(&effective())
 }
 
+/// The variables Kiri's builder gets, whatever "pass to containers" says: it
+/// fetches base images, as a pull does. `mirror` is Kiri's own image mirror,
+/// never reached through a proxy.
+pub(super) fn builder_env(mirror: Option<&str>) -> Vec<String> {
+    let host_loopback = if cfg!(target_os = "macos") { super::ports::host_loopback() } else { crate::hostrelay::wsl_host_active() };
+    builder_env_for(effective(), mirror, host_loopback)
+}
+
+/// True when `u` points at a loopback host (with or without an explicit port),
+/// covering `localhost`, `127.0.0.0/8`, `::1`, and IPv4-mapped IPv6 loopback.
+fn is_loopback_proxy(u: &str) -> bool {
+    if crate::hostrelay::loopback(u).is_some() {
+        return true;
+    }
+    let after = u.find("://").map_or(u, |i| &u[i + 3..]);
+    let authority = after.split('/').next().unwrap_or(after);
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or(hostport)
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Drop unreachable loopback proxies individually where containers can't reach
+/// the host's loopback: a reachable proxy on the other scheme still applies,
+/// and registries may still answer directly when none remain.
+fn builder_env_for(mut e: Effective, mirror: Option<&str>, host_loopback: bool) -> Vec<String> {
+    if !host_loopback {
+        if e.http.as_deref().is_some_and(is_loopback_proxy) {
+            e.http = None;
+        }
+        if e.https.as_deref().is_some_and(is_loopback_proxy) {
+            e.https = None;
+        }
+    }
+    e.no_proxy.extend(mirror.map(str::to_owned));
+    container_env_for(&e)
+}
+
 pub(super) fn container_env_for(e: &Effective) -> Vec<String> {
     let inside = |u: &str| match crate::hostrelay::loopback(u) {
         Some((port, span)) => format!("{}host.docker.internal:{port}{}", &u[..span.start], &u[span.end..]),
@@ -601,24 +649,6 @@ fn redact_report(mut v: Value, strip_credentials: bool) -> Value {
     v
 }
 
-
-/// Writes a file only this user can read: proxy settings may carry a
-/// `http://user:pass@host` credential. Unlinks any stale temp file first and
-/// uses `create_new(true)` so a pre-existing symlink is never followed.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = std::fs::remove_file(path);
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-        f.write_all(bytes)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -701,6 +731,39 @@ mod tests {
         });
         assert!(env.contains(&"HTTP_PROXY=socks5h://alice:pw@host.docker.internal:1080".to_owned()), "{env:?}");
         assert!(env.contains(&"HTTPS_PROXY=socks5h://host.docker.internal:10808".to_owned()), "{env:?}");
+    }
+
+    /// The builder's proxy: Kiri's mirror is reached directly, and a proxy on
+    /// a loopback containers can't reach is left out (#1531).
+    #[test]
+    fn the_builder_gets_the_proxy_pulls_use_when_it_can_reach_it() {
+        let on = |url: &str| super::Effective { http: Some(url.into()), https: None, no_proxy: vec![".corp".into()], pac: false };
+        let env = super::builder_env_for(on("http://127.0.0.1:7890"), Some("172.17.0.1:47391"), true);
+        assert!(env.contains(&"HTTPS_PROXY=http://host.docker.internal:7890".to_owned()), "{env:?}");
+        let skip = env.iter().find_map(|e| e.strip_prefix("NO_PROXY=")).unwrap();
+        assert!([".corp", "172.17.0.1:47391"].iter().all(|h| skip.split(',').any(|s| s == *h)), "{skip}");
+        assert!(super::builder_env_for(on("http://127.0.0.1:7890"), None, false).is_empty());
+        assert!(super::builder_env_for(on("http://127.0.0.1"), None, false).is_empty());
+        assert!(super::builder_env_for(on("http://127.0.0.2"), None, false).is_empty());
+        assert!(super::builder_env_for(on("http://[::ffff:127.0.0.1]"), None, false).is_empty());
+        assert!(super::builder_env_for(on("http://localhost"), None, false).is_empty());
+        assert!(super::builder_env_for(on("http://10.0.0.1:3128"), None, false).contains(&"HTTPS_PROXY=http://10.0.0.1:3128".to_owned()));
+        // Mixed loopback HTTP + reachable HTTPS keeps the reachable HTTPS proxy when host_loopback is off.
+        let mixed = super::builder_env_for(
+            super::Effective {
+                http: Some("http://127.0.0.1:7890".into()),
+                https: Some("http://10.0.0.2:3128".into()),
+                no_proxy: vec![".corp".into()],
+                pac: false,
+            },
+            Some("172.17.0.1:47391"),
+            false,
+        );
+        assert!(!mixed.iter().any(|e| e.starts_with("HTTP_PROXY=")), "{mixed:?}");
+        assert!(mixed.contains(&"HTTPS_PROXY=http://10.0.0.2:3128".to_owned()), "{mixed:?}");
+        let mixed_skip = mixed.iter().find_map(|e| e.strip_prefix("NO_PROXY=")).unwrap();
+        assert!(mixed_skip.split(',').any(|s| s == "172.17.0.1:47391"), "{mixed_skip}");
+        assert!(super::builder_env_for(super::Effective::default(), Some("172.17.0.1:47391"), true).is_empty());
     }
 
     #[test]

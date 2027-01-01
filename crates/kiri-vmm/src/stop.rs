@@ -23,6 +23,8 @@ pub(crate) fn retire(
 }
 
 fn wait(stopped: &mut impl FnMut() -> io::Result<bool>, deadline: Instant) -> io::Result<bool> {
+    let mut step = Duration::from_micros(200);
+    let cap = Duration::from_millis(10);
     loop {
         if stopped()? {
             return Ok(true);
@@ -31,7 +33,8 @@ fn wait(stopped: &mut impl FnMut() -> io::Result<bool>, deadline: Instant) -> io
         if left.is_zero() {
             return Ok(false);
         }
-        std::thread::sleep(left.min(Duration::from_millis(10)));
+        std::thread::sleep(left.min(step));
+        step = (step * 2).min(cap);
     }
 }
 

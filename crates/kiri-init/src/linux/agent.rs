@@ -100,6 +100,63 @@ fn leave(procs: &mut HashMap<libc::pid_t, Proc>, host_process: bool) {
         }
     }
     super::rmtree::stop_trash_reaper();
+    super::layers::stop_measuring();
+}
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static BOX_MODE: AtomicBool = AtomicBool::new(false);
+static BOOTED_AS_BOX: OnceLock<bool> = OnceLock::new();
+static NO_MAC_SHARE: OnceLock<bool> = OnceLock::new();
+static EROFS_LAYER_HEX: OnceLock<Option<String>> = OnceLock::new();
+
+/// Marks this `kiri-init` host process as running in isolated `--box` mode.
+pub(super) fn mark_box_mode() {
+    BOX_MODE.store(true, Ordering::Release);
+}
+
+fn proc_cmdline_has(token: &str) -> bool {
+    std::fs::read_to_string("/proc/cmdline")
+        .map(|s| s.split_whitespace().any(|t| t == token))
+        .unwrap_or(false)
+}
+
+/// True when booted as a `kiri box` sandbox microVM (`kiri.box` on `/proc/cmdline`).
+/// Sandbox VMs strip all host-daemon relays (DHCP, DNS relay, VM host/egress
+/// relays, SSH agent, GPU bridge, engine/containerd sockets, USB) and expose
+/// only the control vsock channel plus the loopback L7 egress proxy listener.
+pub(super) fn booted_as_box() -> bool {
+    *BOOTED_AS_BOX.get_or_init(|| proc_cmdline_has("kiri.box"))
+}
+
+/// Parses `kiri.erofs=<64-lowercase-hex>` from a kernel command line string.
+pub(super) fn parse_erofs_layer_hex(cmdline: &str) -> Option<String> {
+    cmdline.split_whitespace().find_map(|tok| {
+        let hex = tok.strip_prefix("kiri.erofs=")?;
+        (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| hex.to_owned())
+    })
+}
+
+/// Optional 64-hex EROFS base-layer digest passed by the host via
+/// `kiri.erofs=<hex>` when attaching a flattened read-only EROFS image on `/dev/vda`.
+pub(super) fn erofs_layer_hex() -> Option<&'static str> {
+    EROFS_LAYER_HEX
+        .get_or_init(|| std::fs::read_to_string("/proc/cmdline").ok().and_then(|s| parse_erofs_layer_hex(&s)))
+        .as_deref()
+}
+
+/// True when the host told a sandbox microVM it has no VirtioFS host shares
+/// (`kiri.nomac` on `/proc/cmdline`), so `kiri-init` can skip mounting `kiri-mac`.
+pub(super) fn has_no_mac_share() -> bool {
+    *NO_MAC_SHARE.get_or_init(|| proc_cmdline_has("kiri.nomac"))
+}
+
+/// True when running in `kiri box` sandbox mode (either `kiri.box` inside a
+/// macOS microVM or `--box` on a Linux host/WSL 2).
+pub(super) fn is_box_mode() -> bool {
+    BOX_MODE.load(Ordering::Acquire) || (!super::transport::is_host_process() && booted_as_box())
 }
 
 fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::DaemonExe>, procs: &mut HashMap<libc::pid_t, Proc>) -> io::Result<()> {
@@ -107,19 +164,27 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
     // In the VM a DHCP lease gives the uplink and DNS; on a Linux host the
     // host has them already.
     let host_process = super::transport::is_host_process();
+    let sandbox = is_box_mode();
     // The published ports the kernel forwards, by container (on a Linux
     // host; in the VM, TCP ones reached over the NAT network).
     let mut published: Vec<(String, super::netlink::Dnat)> = Vec::new();
+    let mut guarded: Vec<(String, Vec<super::netlink::InternalPortGuard>)> = Vec::new();
     let mut host_dns = HostDns::default();
-    if host_process {
+    if host_process && !sandbox {
         host_dns.get();
         if super::sys::is_wsl()
             && let Err(e) = super::localtime::ensure_localtime()
         {
             eprintln!("kiri-init: localtime: {e}");
         }
+    } else if !host_process {
+        // Warm up the guest kernel IORING_OP_SOCKET(AF_VSOCK) boundary probe
+        // once before any container forks (#1238).
+        let _ = super::seccomp::warm_guest_io_uring_vsock_probe();
     }
-    let mut dhcp: Option<Dhcp> = if host_process {
+    let mut dhcp: Option<Dhcp> = if sandbox {
+        None
+    } else if host_process {
         if let Err(e) = net::host_uplink() {
             if e.kind() == io::ErrorKind::AddrInUse {
                 return Err(e);
@@ -140,42 +205,60 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
     let term = if host_process { Some(term_signals()?) } else { None };
     // On a Linux host, its firewall may start, reload or flush after the engine,
     // and interfaces/routes (foreign bridges, default-route bridges, VPNs) may appear or change.
-    let firewall = if host_process { net::firewall_events() } else { None };
-    let link_events = if host_process { net::link_route_events() } else { None };
-    let netns_lock = if host_process { net::netns_lock_fd() } else { None };
+    let firewall = if host_process && !sandbox { net::firewall_events() } else { None };
+    let link_events = if host_process && !sandbox { net::link_route_events() } else { None };
+    let netns_lock = if host_process && !sandbox { net::netns_lock_fd() } else { None };
     let mut bridges = Bridges::default();
     // In the VM, lookups the gateway's resolver fails go through the host.
     let mut dns = super::dns::Dns::default();
-    dns.relay = !host_process;
+    dns.relay = !host_process && !sandbox;
     let forward = super::relay::listen()?;
     // host.docker.internal (`:1026`) and host egress (`:1038`) relays to the
     // Mac (VM only), served in a forked worker process (#1085) so kernel
     // sockets (such as `mount(2)` for an NFS or CIFS volume) never deadlock
     // against this single-threaded event loop. A Linux host maps
     // host.docker.internal to the bridge gateway and redirects nothing here.
-    let mut vm_relays = if host_process {
+    let mut vm_relays = if host_process || sandbox {
         None
     } else {
         Some(super::relay::start_vm_relays(net::HOST_ADDR, net::HOST_RELAY_PORT, net::EGRESS_RELAY_PORT)?)
     };
     let framed = super::relay::listen_framed()?;
-    let ssh_agent = super::relay::listen_ssh_agent()?;
+    let box_egress = if sandbox {
+        Some(super::relay::listen_box_egress()?)
+    } else {
+        None
+    };
+    let ssh_agent = if sandbox { None } else { Some(super::relay::listen_ssh_agent()?) };
+    let host_bridge = if sandbox {
+        None
+    } else {
+        super::relay::listen_host_bridge()
+            .inspect_err(|e| eprintln!("kiri-init: no host bridge socket: {e}"))
+            .ok()
+    };
+    // Per-container GPU bridge socket (VM only; mounted only into `--gpus` containers).
+    let gpu_bridge = if host_process || sandbox {
+        None
+    } else {
+        super::relay::listen_gpu_bridge().inspect_err(|e| eprintln!("kiri-init: no GPU bridge socket: {e}")).ok()
+    };
     // The engine's API for containers that mount the docker socket (VM only).
-    let engine_api = if host_process {
+    let engine_api = if host_process || sandbox {
         None
     } else {
         super::relay::listen_engine().inspect_err(|e| eprintln!("kiri-init: no engine socket for containers: {e}")).ok()
     };
     // containerd's API for containers that mount its socket (VM only).
-    let containerd_api = if host_process {
+    let containerd_api = if host_process || sandbox {
         None
     } else {
         super::relay::listen_unix(super::peerio::CONTAINERD_SOCK).inspect_err(|e| eprintln!("kiri-init: no containerd socket for containers: {e}")).ok()
     };
     let copies = super::copy::listen()?;
     // USB passthrough (VM only: on a Linux host containers see the host's devices).
-    let usb = if host_process { None } else { super::usb::listen().inspect_err(|e| eprintln!("kiri-init: no USB passthrough: {e}")).ok() };
-    let udp = super::relay::listen_udp()?;
+    let usb = if host_process || sandbox { None } else { super::usb::listen().inspect_err(|e| eprintln!("kiri-init: no USB passthrough: {e}")).ok() };
+    let udp = if sandbox { None } else { Some(super::relay::listen_udp()?) };
     let pressure = memory_pressure_trigger();
     let mut last_pressure = std::time::Instant::now() - std::time::Duration::from_secs(1);
     // `docker system df`: measured in a child process (never a thread: see
@@ -215,12 +298,33 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         dns.interest(&mut fds);
         fds.push(libc::pollfd { fd: forward.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: framed.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-        fds.push(libc::pollfd { fd: ssh_agent.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        let box_egress_relays = relays.iter().filter(|r| !r.dead && r.is_box_egress()).count();
+        let box_egress_fd = if box_egress_relays < super::relay::MAX_BOX_EGRESS_RELAYS {
+            box_egress.as_ref().map_or(-1, |l| l.as_raw_fd())
+        } else {
+            -1
+        };
+        fds.push(libc::pollfd { fd: box_egress_fd, events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: ssh_agent.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
+        let host_bridge_relays = relays.iter().filter(|r| !r.dead && r.is_host_bridge()).count();
+        let host_bridge_fd = if host_bridge_relays < super::relay::MAX_HOST_BRIDGE_RELAYS {
+            host_bridge.as_ref().map_or(-1, |l| l.as_raw_fd())
+        } else {
+            -1
+        };
+        fds.push(libc::pollfd { fd: host_bridge_fd, events: libc::POLLIN, revents: 0 });
+        let gpu_relays = relays.iter().filter(|r| !r.dead && r.is_gpu_bridge()).count();
+        let gpu_fd = if gpu_relays < super::relay::MAX_GPU_RELAYS {
+            gpu_bridge.as_ref().map_or(-1, |l| l.as_raw_fd())
+        } else {
+            -1
+        };
+        fds.push(libc::pollfd { fd: gpu_fd, events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: engine_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: containerd_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: copies.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: usb.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
-        fds.push(libc::pollfd { fd: udp.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: udp.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: pressure.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLPRI, revents: 0 });
         fds.push(libc::pollfd { fd: term.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: firewall.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
@@ -258,6 +362,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
         let mut timeout = dhcp.as_ref().map_or(-1, Dhcp::timeout_ms);
         if hung {
             let wait = TTY_HUP_WAIT.as_millis() as i32;
+            timeout = if timeout < 0 { wait } else { timeout.min(wait) };
+        }
+        if relays.iter().any(|r| r.is_half_closed() || r.is_host_connecting()) {
+            let wait = super::relay::HALF_CLOSED_POLL_MS;
             timeout = if timeout < 0 { wait } else { timeout.min(wait) };
         }
         let wait = dns.timeout_ms();
@@ -350,6 +458,20 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 }
                 continue;
             }
+            if let Some(l) = box_egress.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
+                let mut active = relays.iter().filter(|r| !r.dead && r.is_box_egress()).count();
+                for _ in 0..16 {
+                    if active >= super::relay::MAX_BOX_EGRESS_RELAYS {
+                        break;
+                    }
+                    let Some(r) = super::relay::accept_box_egress(l) else { break };
+                    if !r.dead {
+                        active += 1;
+                    }
+                    relays.push(r);
+                }
+                continue;
+            }
             if pressure.as_ref().is_some_and(|f| f.as_raw_fd() == pfd.fd) {
                 // At most ten a second: the host reacts to the first one.
                 if last_pressure.elapsed() >= std::time::Duration::from_millis(100) {
@@ -362,8 +484,8 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 }
                 continue;
             }
-            if pfd.fd == udp.as_raw_fd() {
-                while let Some(r) = super::relay::accept_udp(&udp) {
+            if let Some(l) = udp.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
+                while let Some(r) = super::relay::accept_udp(l) {
                     relays.push(r);
                 }
                 continue;
@@ -385,8 +507,36 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 super::copy::accept(&copies, &running, paths);
                 continue;
             }
-            if pfd.fd == ssh_agent.as_raw_fd() {
-                while let Some(r) = super::relay::accept_ssh_agent(&ssh_agent) {
+            if let Some(l) = ssh_agent.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
+                while let Some(r) = super::relay::accept_ssh_agent(l) {
+                    relays.push(r);
+                }
+                continue;
+            }
+            if let Some(l) = host_bridge.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
+                let mut active = relays.iter().filter(|r| !r.dead && r.is_host_bridge()).count();
+                for _ in 0..super::relay::MAX_HOST_BRIDGE_RELAYS {
+                    if active >= super::relay::MAX_HOST_BRIDGE_RELAYS {
+                        break;
+                    }
+                    let Some(r) = super::relay::accept_host_bridge(l) else { break };
+                    if !r.dead {
+                        active += 1;
+                    }
+                    relays.push(r);
+                }
+                continue;
+            }
+            if let Some(l) = gpu_bridge.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
+                let mut active = relays.iter().filter(|r| !r.dead && r.is_gpu_bridge()).count();
+                for _ in 0..16 {
+                    if active >= super::relay::MAX_GPU_RELAYS {
+                        break;
+                    }
+                    let Some(r) = super::relay::accept_gpu_bridge(l) else { break };
+                    if !r.dead {
+                        active += 1;
+                    }
                     relays.push(r);
                 }
                 continue;
@@ -471,6 +621,9 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             }
         }
 
+        for r in &mut relays {
+            r.poll_peer_close();
+        }
         relays.retain(|r| !r.dead);
 
         // After the replies that arrived with this wake-up were read, so one
@@ -481,7 +634,7 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
             drain_signals(&sigfd);
             reap(procs);
         }
-        if !host_process && super::relay::take_vm_relays_crash() {
+        if !host_process && !sandbox && super::relay::take_vm_relays_crash() {
             vm_relays = super::relay::start_vm_relays(net::HOST_ADDR, net::HOST_RELAY_PORT, net::EGRESS_RELAY_PORT)
                 .inspect_err(|e| eprintln!("kiri-init: restarting VM host relays: {e}"))
                 .ok();
@@ -501,9 +654,11 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
 
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             if !read_frame(&mut conn, &mut frame)? {
-                // The host went away: on a Linux host, the daemon died. Its
-                // containers do not outlive it (there is no live restore).
+                // The host went away: on a Linux host, the daemon died or
+                // closed the control link. Log so guest-console.log is never
+                // blank on an unexpected disconnect (#1444).
                 if host_process {
+                    eprintln!("kiri-init: control connection closed by daemon; stopping {} container(s)", procs.len());
                     stop_containers(procs);
                 }
                 return Ok(());
@@ -684,15 +839,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 }
                 Ok(Msg::Kill { id, signal }) => {
                     if let Some(p) = procs.values_mut().find(|p| p.run.id == id && p.exited.is_none()) {
-                        // A child still filling a new volume finishes first
-                        // (see `Process::wait_root`); one that ended before
-                        // its root was ready has failed its start, and is
-                        // torn down by `settle_roots`, not signalled.
-                        if p.run.wait_root() != Root::Ended {
-                            // SAFETY: signalling a child we started and have not
-                            // reaped, so its pid can't belong to another process.
-                            unsafe { libc::kill(p.run.pid, signal as libc::c_int) };
-                        }
+                        // Never block single-threaded kiri-init waiting for a
+                        // volume fill here: defer the signal until `settle_roots`
+                        // sees `Root::Ready` (#1444).
+                        p.run.kill_or_defer(signal as libc::c_int);
                     }
                     continue; // no reply: the exit, if any, is reported as Exited
                 }
@@ -735,8 +885,8 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                     // or on loopback (127.0.0.1) so `--network host` containers
                     // reach published ports via the host relay even without eth0.
                     let gateway = dhcp.as_ref().and_then(|d| d.lease.as_ref()).map(|l| l.gateway);
-                    let loopback = p.host_ip == super::netlink::LOOPBACK;
-                    if !host_process && (p.udp || (!loopback && gateway.is_none())) {
+                    let vm_local = p.host_ip == super::netlink::LOOPBACK || p.host_ip == [0; 4];
+                    if !host_process && (p.udp || (!vm_local && gateway.is_none())) {
                         Msg::Error("published ports are relayed on this platform").encode(&mut out);
                     } else {
                         let d = super::netlink::Dnat { udp: p.udp, host_ip: p.host_ip, host_port: p.host_port, to_ip: p.to_ip, to_port: p.to_port };
@@ -751,10 +901,37 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                         }
                     }
                 }
+                Ok(Msg::GuardPorts { id, specs }) => {
+                    if !host_process {
+                        Msg::Ack.encode(&mut out);
+                    } else {
+                        let parsed = parse_internal_port_guards(specs);
+                        guarded.retain(|(i, _)| i != id);
+                        if !parsed.is_empty() {
+                            guarded.push((id.to_owned(), parsed));
+                        }
+                        let all: Vec<_> = guarded.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+                        match net::set_internal_port_guards(all) {
+                            Ok(()) => Msg::Ack.encode(&mut out),
+                            Err(e) => {
+                                guarded.retain(|(i, _)| i != id);
+                                Msg::Error(&format!("guard_ports {id}: {e}")).encode(&mut out)
+                            }
+                        }
+                    }
+                }
                 Ok(Msg::Unpublish { id }) => {
-                    let before = published.len();
+                    let before_pub = published.len();
                     published.retain(|(i, _)| i != id);
-                    if published.len() != before {
+                    let before_guard = guarded.len();
+                    guarded.retain(|(i, _)| i != id);
+                    if guarded.len() != before_guard && host_process {
+                        let all: Vec<_> = guarded.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+                        if let Err(e) = net::set_internal_port_guards(all) {
+                            eprintln!("kiri-init: unguard {id}: {e}");
+                        }
+                    }
+                    if published.len() != before_pub {
                         let all = published.iter().map(|(_, d)| *d).collect::<Vec<_>>();
                         let gateway = dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or([0; 4], |l| l.gateway);
                         if let Err(e) = if host_process { net::unpublish(&all) } else { net::publish_vm(&all, gateway) } {
@@ -851,12 +1028,18 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                 Ok(Msg::Update { id, limits }) => match live_pid(procs, id) {
                     Some(pid) => {
                         let cg = procs.get(&pid).and_then(|p| p.run.cgroup()).map(std::path::Path::to_path_buf).unwrap_or_else(|| paths.cgroup.join(id));
-                        match super::cgroup::apply_limits(&cg, &limits) {
+                        match super::cgroup::apply_limits_in(&cg, Some(&paths.cgroup_root), &limits) {
                             Ok(()) => Msg::Ack.encode(&mut out),
                             Err(e) => Msg::Error(&format!("update: {e}")).encode(&mut out),
                         }
                     }
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
+                },
+                Ok(Msg::ResizeDisk { id, bytes }) => match container::valid_id(id)
+                    .and_then(|()| super::volmount::resize_container_disk(&paths.containers.join(id), bytes))
+                {
+                    Ok(()) => Msg::Ack.encode(&mut out),
+                    Err(e) => Msg::Error(&format!("resize disk: {e}")).encode(&mut out),
                 },
                 Ok(Msg::Freeze { id, frozen }) => match freeze_target(procs, id, frozen) {
                     Ok(pid) => {
@@ -1111,6 +1294,39 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
     }
 }
 
+fn parse_internal_port_guards(specs: &str) -> Vec<super::netlink::InternalPortGuard> {
+    let mut out = Vec::new();
+    for line in specs.lines() {
+        let mut parts = line.split('\t');
+        let (Some(fam), Some(proto), Some(ip), Some(port)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let udp = match proto {
+            "tcp" => false,
+            "udp" => true,
+            _ => continue,
+        };
+        let Ok(host_port) = port.parse::<u16>() else { continue };
+        if host_port == 0 {
+            continue;
+        }
+        match fam {
+            "4" => {
+                if let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() {
+                    out.push(super::netlink::InternalPortGuard::V4 { udp, host_ip: addr.octets(), host_port });
+                }
+            }
+            "6" => {
+                if let Ok(addr) = ip.parse::<std::net::Ipv6Addr>() {
+                    out.push(super::netlink::InternalPortGuard::V6 { udp, host_ip: addr.octets(), host_port });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn encode_layer_inventory(layers_dir: &Path, out: &mut Vec<u8>) -> io::Result<()> {
     let entries = layers::inventory(layers_dir)?;
     let lines: Vec<String> = entries
@@ -1242,11 +1458,17 @@ fn settle_roots(procs: &mut HashMap<libc::pid_t, Proc>, dns: &mut super::dns::Dn
     for (pid, p) in procs.iter_mut().filter(|(_, p)| !p.run.entered()) {
         match p.run.root() {
             Root::Ended => ended.push(*pid),
-            // Its start was cancelled while it filled a volume: the fill is
-            // done, so it goes now (see `Process::cancel`).
-            Root::Ready if p.run.take_cancel() && p.exited.is_none() => {
-                // SAFETY: SIGKILL to our own child, not reaped yet.
-                unsafe { libc::kill(p.run.pid, libc::SIGKILL) };
+            // Its start was cancelled or signalled while it filled a volume:
+            // the fill is done, so deliver now without having stalled the loop.
+            Root::Ready if p.exited.is_none() => {
+                if p.run.take_cancel() {
+                    let _ = p.run.take_pending_kill();
+                    // SAFETY: SIGKILL to our own child, not reaped yet.
+                    unsafe { libc::kill(p.run.pid, libc::SIGKILL) };
+                } else if let Some(sig) = p.run.take_pending_kill() {
+                    // SAFETY: signal to our own child, not reaped yet.
+                    unsafe { libc::kill(p.run.pid, sig) };
+                }
             }
             _ => {}
         }
@@ -1636,6 +1858,7 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
         super::copy::exited(pid);
         super::relay::exited(pid);
         super::rmtree::exited(pid);
+        super::layers::measurer_exited(pid);
         if let Some(p) = procs.get_mut(&pid) {
             // A build step's ssh agent relays last as long as its process.
             super::stepssh::forget(&p.run.id);
@@ -2062,6 +2285,7 @@ mod running_tests {
             cgroup_root: "/sys/fs/cgroup".into(),
             run_dir: "/run/kiri".into(),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
         procs.insert(300, new_proc(Process::starting_for_test("c1", 300, r.into(), None), 0, 0));
         assert_eq!(super::running_rootfs(&procs, &paths, "c1"), Some("/c/c1/rootfs".into()), "not /proc/300/root, which is the agent's own root");
@@ -2269,6 +2493,18 @@ mod layer_inventory_tests {
         let _: u64 = parts[2].parse().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_valid_erofs_layer_hex_and_rejects_malformed() {
+        let valid = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            super::parse_erofs_layer_hex(&format!("console=hvc0 kiri.box kiri.erofs={valid} quiet")),
+            Some(valid)
+        );
+        assert_eq!(super::parse_erofs_layer_hex("kiri.box kiri.erofs=short"), None);
+        assert_eq!(super::parse_erofs_layer_hex(&format!("kiri.erofs={}", "A".repeat(64))), None);
+        assert_eq!(super::parse_erofs_layer_hex("kiri.box"), None);
     }
 }
 

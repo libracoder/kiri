@@ -526,11 +526,14 @@ fn exec_forge_with_socket(
     sub_args: &[String],
 ) -> io::Result<()> {
     use std::os::unix::process::CommandExt as _;
+    #[cfg(target_os = "macos")]
+    crate::setup::ensure_cred_helper_installed();
     let mut cmd = std::process::Command::new(&bin.path);
     if let Some(p) = prog {
         cmd.arg0(p);
     }
     cmd.args(sub_args);
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     if std::env::var_os("KIRI_SOCKET").is_none_or(|v| v.is_empty())
         && crate::client::alive()
         && let Ok(sock) = crate::client::socket()

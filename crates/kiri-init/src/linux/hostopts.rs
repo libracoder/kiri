@@ -113,12 +113,20 @@ pub struct HostOpts {
     /// Timer slack (`timerslack_ns`, in nanoseconds) applied to the container's
     /// init process so high-frequency background pollers coalesce cleanly (#989).
     pub timer_slack_ns: Option<u64>,
+    /// Make the container's own mount tree recursively shared (`MS_REC | MS_SHARED`)
+    /// after `pivot_root` so nested workloads like Cilium in `kiri-k8s` see
+    /// shared propagation on `/`, `/sys`, `/run`, and `/var/run` across
+    /// restarts without sharing peer groups with the host (#1420).
+    pub rootfs_rshared: bool,
     /// Keep `/dev/loopN` and `/dev/loopNpM` block nodes in the machine's `/dev`
     /// tmpfs synced with `/sys/class/block` on kernel uevents (#977).
     pub devsync_loop: bool,
     /// The AppArmor profile the process runs under (see `apparmor`); none
     /// leaves it as the agent is.
     pub apparmor: Option<String>,
+    /// True when the daemon confirmed the selected AppArmor profile enforces
+    /// `deny network vsock,` (blocking `IORING_OP_SOCKET(AF_VSOCK)`).
+    pub apparmor_vsock_deny: bool,
     /// SELinux process execution label (`system_u:system_r:container_t:s0:cX,cY`).
     pub selinux: Option<String>,
     /// SELinux private mount label (`system_u:object_r:container_file_t:s0:cX,cY`).
@@ -143,6 +151,9 @@ pub struct HostOpts {
     /// Join the pod holder's user namespace (resolved via `net.uts_join_pid`)
     /// instead of creating a new user namespace.
     pub userns_join: bool,
+    /// Per-container writable-layer storage limit in bytes (`storage\t<bytes>`),
+    /// enforced via a sparse loopback ext4 image backing `upper` + `work`.
+    pub storage_bytes: Option<u64>,
 }
 
 impl HostOpts {
@@ -254,7 +265,16 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
                 o.timer_slack_ns = Some(ns);
             }
             ["devsync", "loop"] => o.devsync_loop = true,
+            ["storage", bytes] => {
+                let n: u64 = bytes.parse().map_err(|_| bad(line))?;
+                if n < (64 << 20) || n > (16u64 << 40) {
+                    return Err(bad(line));
+                }
+                o.storage_bytes = Some(n);
+            }
+            ["rootfs_prop", "rshared"] => o.rootfs_rshared = true,
             ["apparmor", p] if valid_profile(p) => o.apparmor = Some((*p).to_owned()),
+            ["apparmor-vsock-deny", "1"] => o.apparmor_vsock_deny = true,
             ["selinux", c] if super::selinux::valid_context(c) => o.selinux = Some((*c).to_owned()),
             ["selinux-mount", c] if super::selinux::valid_context(c) => o.selinux_mount = Some((*c).to_owned()),
             ["selinux-shared", c] if super::selinux::valid_context(c) => o.selinux_shared = Some((*c).to_owned()),
@@ -442,12 +462,62 @@ pub(super) fn parse_strict_id(s: &str) -> Option<u32> {
     s.parse::<u32>().ok().filter(|&v| v < u32::MAX)
 }
 
+const KUBELET_DEVICE_ROOTS: [&str; 5] = [
+    "/var/lib/kubelet",
+    "/var/lib/k0s/kubelet",
+    "/var/lib/rancher/k3s/agent/kubelet",
+    "/var/lib/rancher/rke2/agent/kubelet",
+    "/var/snap/microk8s/common/var/lib/kubelet",
+];
+
+fn parse_kubelet_root(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') || raw.contains(['\0', '\t', '\n', '\r']) || raw.split('/').any(|c| c == "." || c == "..") {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains("//") {
+        return None;
+    }
+    if is_forbidden_kubelet_base(Path::new(trimmed)) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn is_forbidden_kubelet_base(p: &Path) -> bool {
+    p == Path::new("/") || p.starts_with("/dev") || p.starts_with("/proc") || p.starts_with("/sys")
+}
+
+fn matching_kubelet_device_root_with(host: &str, extra_root: Option<&str>) -> Option<String> {
+    let under = |root: &str| {
+        host.strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+    };
+    if let Some(root) = KUBELET_DEVICE_ROOTS.into_iter().find(|r| under(r)) {
+        return Some(root.to_owned());
+    }
+    extra_root
+        .and_then(parse_kubelet_root)
+        .filter(|r| under(r))
+}
+
+#[cfg(test)]
+fn matching_kubelet_device_root(host: &str) -> Option<String> {
+    let extra = std::env::var("KIRI_KUBELET_ROOT").ok();
+    matching_kubelet_device_root_with(host, extra.as_deref())
+}
+
 /// The nodes `--device` asks for and the rules that let the container use
 /// them. When `privileged` is false, directories, symlinks escaping `/dev` (or
-/// `/var/lib/kubelet` for CSI raw block volumes), paths outside those roots,
-/// and direct `/dev/` block devices are refused so unprivileged containers
-/// cannot escalate into host disks or `/dev/` walks.
+/// a kubelet root for CSI raw block volumes), paths outside those roots, and
+/// direct `/dev/` block devices are refused so unprivileged containers cannot
+/// escalate into host disks or `/dev/` walks.
 pub fn resolve_devices(opts: &HostOpts, privileged: bool) -> io::Result<(Vec<Node>, Vec<Rule>)> {
+    let extra = std::env::var("KIRI_KUBELET_ROOT").ok();
+    resolve_devices_with(opts, privileged, extra.as_deref())
+}
+
+fn resolve_devices_with(opts: &HostOpts, privileged: bool, extra_kubelet_root: Option<&str>) -> io::Result<(Vec<Node>, Vec<Rule>)> {
     let mut nodes = Vec::new();
     let mut rules = opts.rules.clone();
     for d in &opts.devices {
@@ -466,16 +536,19 @@ pub fn resolve_devices(opts: &HostOpts, privileged: bool) -> io::Result<(Vec<Nod
                         return Err(gather_error(&d.host, "device symlink escapes /dev"));
                     }
                 }
-            } else if d.host.starts_with("/var/lib/kubelet/") && d.host != "/var/lib/kubelet/" && !has_parent {
+            } else if let Some(kubelet_root) = matching_kubelet_device_root_with(&d.host, extra_kubelet_root).filter(|_| !has_parent) {
                 // CSI raw block volume (`volumeDevices`) prepared by root kubelet:
-                // verify the canonical target stays strictly inside `/var/lib/kubelet`
-                // so a symlink cannot escape to `/dev/vda` or another host disk.
-                let base = fs::canonicalize("/var/lib/kubelet")
+                // verify the canonical target stays strictly inside the kubelet
+                // root so a symlink cannot escape to `/dev/vda` or another host disk.
+                let base = fs::canonicalize(&kubelet_root)
                     .map_err(|e| gather_error(&d.host, errno_text(&e)))?;
+                if is_forbidden_kubelet_base(&base) {
+                    return Err(gather_error(&d.host, &format!("kubelet root {kubelet_root} resolves to forbidden path")));
+                }
                 let canon = fs::canonicalize(hp)
                     .map_err(|e| gather_error(&d.host, errno_text(&e)))?;
                 if !canon.starts_with(&base) || canon == base {
-                    return Err(gather_error(&d.host, "device symlink escapes /var/lib/kubelet"));
+                    return Err(gather_error(&d.host, &format!("device symlink escapes {kubelet_root}")));
                 }
                 kubelet_csi_device = true;
             } else {
@@ -665,8 +738,16 @@ pub fn apply_sysctls(pid: libc::pid_t, netns: Option<&fs::File>, sysctls: &[Sysc
 /// processes in the whole VM, never root's; what holds a fork bomb back is
 /// a container's pids limit (`--pids-limit`), unset by default as with
 /// Docker.
+///
+/// Open files, as many as a container gets: the kernel gives PID 1 1024, and
+/// each connection to a published port holds two, so some 500 at once used
+/// them up and the rest were closed unanswered.
 pub fn agent_rlimits() -> Vec<(u32, u64, u64)> {
-    vec![(libc::RLIMIT_NPROC as u32, u64::MAX, u64::MAX), (libc::RLIMIT_CORE as u32, u64::MAX, u64::MAX)]
+    vec![
+        (libc::RLIMIT_NPROC as u32, u64::MAX, u64::MAX),
+        (libc::RLIMIT_CORE as u32, u64::MAX, u64::MAX),
+        (libc::RLIMIT_NOFILE as u32, 1_048_576, 1_048_576),
+    ]
 }
 
 /// Sets the resource limits in the child, before it drops capabilities
@@ -788,7 +869,13 @@ mod tests {
         // PID 1 a process limit from the memory (32142 in an 8 GiB VM) and a
         // soft core size of 0.
         const INF: u64 = u64::MAX;
-        assert_eq!(agent_rlimits(), [(libc::RLIMIT_NPROC as u32, INF, INF), (libc::RLIMIT_CORE as u32, INF, INF)]);
+        assert_eq!(agent_rlimits()[..2], [(libc::RLIMIT_NPROC as u32, INF, INF), (libc::RLIMIT_CORE as u32, INF, INF)]);
+    }
+
+    #[test]
+    fn the_agent_may_open_files_for_every_relayed_connection() {
+        let (_, soft, _) = agent_rlimits().into_iter().find(|l| l.0 == libc::RLIMIT_NOFILE as u32).expect("a limit on open files");
+        assert!(soft >= 2 * 1024 + 1024, "{soft}: two for each of 1024 connections, and the agent's own");
     }
 
     #[test]
@@ -860,9 +947,11 @@ mod tests {
         assert_eq!(o.readonly, Some(vec![c"/proc/sys".to_owned(), c"/data".to_owned()]));
         assert!(o.cgroupns_host);
         assert_eq!(o.timer_slack_ns, None);
+        assert!(!o.rootfs_rshared);
         let buf = list(&[
             "timerslack\t10000000",
             "devsync\tloop",
+            "rootfs_prop\trshared",
             "apparmor\tkiri-default",
             "selinux\tsystem_u:system_r:container_t:s0:c1,c2",
             "selinux-mount\tsystem_u:object_r:container_file_t:s0:c1,c2",
@@ -874,6 +963,7 @@ mod tests {
         let o = parse(l).unwrap();
         assert_eq!(o.timer_slack_ns, Some(10_000_000));
         assert!(o.devsync_loop);
+        assert!(o.rootfs_rshared);
         assert_eq!(o.apparmor.as_deref(), Some("kiri-default"));
         assert_eq!(o.selinux.as_deref(), Some("system_u:system_r:container_t:s0:c1,c2"));
         assert_eq!(o.selinux_mount.as_deref(), Some("system_u:object_r:container_file_t:s0:c1,c2"));
@@ -886,7 +976,7 @@ mod tests {
         let buf = list(&["group\tvideo"]);
         let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
         assert_eq!(parse(l).unwrap().apparmor, None);
-        for bad_path in ["masked\tproc/kcore", "masked\t/../etc", "readonly\t/proc/../etc"] {
+        for bad_path in ["masked\tproc/kcore", "masked\t/../etc", "readonly\t/proc/../etc", "rootfs_prop\trprivate"] {
             let buf = list(&[bad_path]);
             let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
             assert!(parse(l).is_err(), "{bad_path}");
@@ -992,11 +1082,19 @@ mod tests {
         }
 
         // C1: unprivileged resolve_devices rejects non-/dev paths, /dev/ directory,
-        // traversal, and invalid permissions.
+        // traversal, and invalid permissions, and recognizes both standard and k0s
+        // kubelet CSI raw block device roots.
+        assert_eq!(matching_kubelet_device_root("/var/lib/kubelet/plugins/csi/dev1").as_deref(), Some("/var/lib/kubelet"));
+        assert_eq!(matching_kubelet_device_root("/var/lib/k0s/kubelet/plugins/csi/dev1").as_deref(), Some("/var/lib/k0s/kubelet"));
+        for bad_root in ["/var/lib/kubelet", "/var/lib/kubelet/", "/var/lib/k0s/kubelet", "/var/lib/k0s/kubelet/", "/var/lib/kubelet-evil/dev1"] {
+            assert_eq!(matching_kubelet_device_root(bad_root), None, "{bad_root:?} must not match");
+        }
         for (hp, cp, perms) in [
             ("/etc/passwd", "/dev/x", "r"),
             ("/dev/", "/dev/x", "rwm"),
             ("/dev/../etc/passwd", "/dev/x", "r"),
+            ("/var/lib/k0s/kubelet/", "/dev/x", "rw"),
+            ("/var/lib/k0s/kubelet/../dev/sda", "/dev/x", "rw"),
             ("/dev/null", "/dev/null", "rwmx"),
             ("/dev/null", "/dev/null", ""),
         ] {
@@ -1031,6 +1129,41 @@ mod tests {
             perms: "rw".into(),
         });
         assert!(resolve_devices(&bad_cp, false).is_err());
+
+        // Built-in distro kubelet roots and custom KIRI_KUBELET_ROOT validation.
+        for (hp, expected) in [
+            ("/var/lib/kubelet/plugins/csi/v1", Some("/var/lib/kubelet")),
+            ("/var/lib/k0s/kubelet/plugins/csi/v1", Some("/var/lib/k0s/kubelet")),
+            ("/var/lib/rancher/k3s/agent/kubelet/plugins/csi/v1", Some("/var/lib/rancher/k3s/agent/kubelet")),
+            ("/var/lib/rancher/rke2/agent/kubelet/plugins/csi/v1", Some("/var/lib/rancher/rke2/agent/kubelet")),
+            ("/var/snap/microk8s/common/var/lib/kubelet/plugins/csi/v1", Some("/var/snap/microk8s/common/var/lib/kubelet")),
+            ("/var/lib/kubelet/", None),
+            ("/etc/shadow", None),
+        ] {
+            assert_eq!(matching_kubelet_device_root_with(hp, None).as_deref(), expected, "hp={hp}");
+        }
+        assert_eq!(
+            matching_kubelet_device_root_with("/mnt/kubelet/plugins/csi/v1", Some("/mnt/kubelet/")).as_deref(),
+            Some("/mnt/kubelet")
+        );
+        for bad_root in ["/", "/dev", "/dev/sub", "/proc", "/sys", "relative", "/mnt/../etc", "/mnt//kubelet"] {
+            assert!(parse_kubelet_root(bad_root).is_none(), "bad root {bad_root:?} must be refused");
+        }
+        // A custom kubelet_root that symlinks to /dev must be refused by canonicalize check.
+        let tmp = std::env::temp_dir().join(format!("kiri-hostopts-kroot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let sym_dev = tmp.join("kroot-to-dev");
+        std::os::unix::fs::symlink("/dev", &sym_dev).unwrap();
+        let mut sym_opts = HostOpts::default();
+        sym_opts.devices.push(Device {
+            host: format!("{}/null", sym_dev.display()),
+            container: "/dev/mynull".into(),
+            perms: "rw".into(),
+        });
+        let err = resolve_devices_with(&sym_opts, false, Some(sym_dev.to_str().unwrap())).unwrap_err();
+        assert!(err.to_string().contains("forbidden path"), "got: {err}");
+        let _ = fs::remove_dir_all(&tmp);
 
         // groups_policy and cpuset/hugetlb unified lines parse and validate.
         let buf = list(&[
@@ -1070,6 +1203,22 @@ mod tests {
             "userns_uid\t0\t4294967295\t2",
             "userns_gid\tabc\t65536\t1",
             "userns_join\t2",
+        ] {
+            let buf = list(&[bad_line]);
+            let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+            assert!(parse(l).is_err(), "{bad_line:?} must be refused");
+        }
+
+        // Storage limit option parses valid bounds and refuses out-of-range/malformed values.
+        let buf = list(&[&format!("storage\t{}", 20u64 << 30)]);
+        let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+        assert_eq!(parse(l).unwrap().storage_bytes, Some(20u64 << 30));
+        for bad_line in [
+            "storage\t0",
+            "storage\t1048576",
+            "storage\t999999999999999999",
+            "storage\tnotanumber",
+            "storage\t67108864\textra",
         ] {
             let buf = list(&[bad_line]);
             let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };

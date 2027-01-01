@@ -622,7 +622,7 @@ pub fn spawn_keeper_with_exe(
     let arg2 = CString::new(pod_id).unwrap();
     let argv = [arg0.as_ptr(), arg1.as_ptr(), arg2.as_ptr(), std::ptr::null()];
 
-    let mut env_c: Vec<CString> = Vec::with_capacity(6 + extra_env.len());
+    let mut env_c: Vec<CString> = Vec::with_capacity(8 + extra_env.len());
     let mut push_env = |k: &str, v: &[u8]| -> io::Result<()> {
         let mut bytes = Vec::with_capacity(k.len() + 1 + v.len());
         bytes.extend_from_slice(k.as_bytes());
@@ -641,6 +641,9 @@ pub fn spawn_keeper_with_exe(
     }
     if let Some(data) = std::env::var_os("KIRI_AGENT_DATA") {
         push_env("KIRI_AGENT_DATA", data.as_os_str().as_bytes())?;
+    }
+    if let Some(root) = std::env::var_os("KIRI_KUBELET_ROOT") {
+        push_env("KIRI_KUBELET_ROOT", root.as_os_str().as_bytes())?;
     }
     for (k, v) in extra_env {
         push_env(k, v.as_bytes())?;
@@ -988,8 +991,20 @@ impl CtlClient {
 
     /// Sends an unsolicited container `Output` frame (`call_id = 0`) subject to
     /// the outbox output budget.
-    fn send_output(&mut self, plain_frame: &[u8]) -> io::Result<bool> {
-        kiri_proto::wrap_keeper_frame(0, plain_frame, &mut self.wire_buf);
+    fn send_output(
+        &mut self,
+        id: &str,
+        stream: Stream,
+        data: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<bool> {
+        let overhead = OUTPUT_FRAME_OVERHEAD + 8 + id.len();
+        if data.len() > self.outbox.output_room(overhead) {
+            return Ok(false);
+        }
+        scratch.clear();
+        Msg::Output { id, stream, data }.encode(scratch);
+        kiri_proto::wrap_keeper_frame(0, scratch, &mut self.wire_buf);
         self.outbox.send_output(self.fd(), &self.wire_buf)
     }
 
@@ -1274,6 +1289,7 @@ fn keeper_paths(pod_dir: &Path, pod_id: &str) -> Paths {
         cgroup_root,
         run_dir: pod_dir.join("c"),
         record_extra_cgroups: false,
+        cgroup_strict: false,
     }
 }
 
@@ -1925,12 +1941,8 @@ fn serve_ctl_inner(
                                 unsafe { (*sp).push(bytes) };
                                 log_writer.wake_writer();
                             }
-                            if let Some(ref mut c) = controller
-                                && c.outbox.can_queue_output(overhead + bytes.len())
-                            {
-                                reply_buf.clear();
-                                Msg::Output { id: &p.run.id, stream, data: bytes }.encode(&mut reply_buf);
-                                let _ = c.send_output(&reply_buf);
+                            if let Some(ref mut c) = controller {
+                                let _ = c.send_output(&p.run.id, stream, bytes, &mut reply_buf);
                             }
                         } else if n == 0 {
                             *slot = None;
@@ -2679,7 +2691,7 @@ fn serve_ctl_inner(
                                             Some(p) => {
                                                 let cg = p.run.cgroup().map(Path::to_path_buf).or_else(|| paths.map(|pa| pa.cgroup.join(id)));
                                                 match cg {
-                                                    Some(cg) => match cgroup::apply_limits(&cg, &limits) {
+                                                    Some(cg) => match cgroup::apply_limits_in(&cg, paths.map(|pa| pa.cgroup_root.as_path()), &limits) {
                                                         Ok(()) => {
                                                             reply_buf.clear();
                                                             Msg::Ack.encode(&mut reply_buf);
@@ -3450,7 +3462,132 @@ mod tests {
     }
 
     #[test]
+    fn keeper_output_can_fill_the_controller_budget_exactly() {
+        let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let pid = std::process::id();
+        let peer = VerifiedPeer {
+            pid,
+            // SAFETY: geteuid has no pointer arguments or preconditions.
+            uid: unsafe { libc::geteuid() },
+            pidfd: sys::pidfd_open(pid).unwrap(),
+            exe_dev: 0,
+            exe_ino: 0,
+        };
+        let id = "exec-1";
+        let data = b"last bytes";
+        let overhead = OUTPUT_FRAME_OVERHEAD + 8 + id.len();
+        let mut client = CtlClient::new(writer, peer, overhead + data.len());
+        let mut scratch = Vec::new();
+
+        assert!(
+            !client
+                .send_output(id, Stream::Stdout, b"one byte!!+", &mut scratch)
+                .unwrap()
+        );
+        assert!(
+            client
+                .send_output(id, Stream::Stdout, data, &mut scratch)
+                .unwrap()
+        );
+
+        let (call_id, frame) = recv_frame(&mut reader);
+        assert_eq!(call_id, 0);
+        assert!(matches!(
+            kiri_proto::decode(&frame).unwrap(),
+            Msg::Output { id: "exec-1", stream: Stream::Stdout, data: bytes } if bytes == data
+        ));
+    }
+
+    const ISOLATED_CTL_ENV: &str = "KIRI_KEEPER_ISOLATED_CTL_TEST";
+    const ISOLATED_CTL_DONE_PREFIX: &str = "KIRI_KEEPER_ISOLATED_CTL_TEST_OK:";
+
+    struct IsolatedCtlGuard {
+        test_fn: &'static str,
+    }
+
+    impl Drop for IsolatedCtlGuard {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                println!("\n{ISOLATED_CTL_DONE_PREFIX}{}", self.test_fn);
+            }
+        }
+    }
+
+    /// Re-execs a `serve_ctl_loop_with` unit test alone in its own child test
+    /// process with `SIGCHLD` reset to `SIG_DFL` and blocked before `exec`.
+    ///
+    /// Isolates process-wide `SIGCHLD` `signalfd` and `waitpid(-1)` reaping
+    /// from sibling tests, and ensures every thread in the child binary
+    /// (including libtest harness and test client threads) inherits `SIGCHLD`
+    /// blocked so child exits always wake `serve_ctl_loop_with`'s `signalfd`.
+    fn enter_isolated_ctl_test(test_fn: &'static str) -> Option<IsolatedCtlGuard> {
+        if std::env::var_os(ISOLATED_CTL_ENV).as_deref() == Some(std::ffi::OsStr::new(test_fn)) {
+            // Confirm the pre_exec SIGCHLD mask survived exec and libtest startup.
+            // SAFETY: querying the calling thread's signal mask into a local sigset_t.
+            unsafe {
+                let mut cur: libc::sigset_t = std::mem::zeroed();
+                assert_eq!(libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &mut cur), 0);
+                assert_eq!(
+                    libc::sigismember(&cur, libc::SIGCHLD),
+                    1,
+                    "SIGCHLD must be blocked on all threads in isolated ctl test {test_fn}",
+                );
+            }
+            return Some(IsolatedCtlGuard { test_fn });
+        }
+
+        let module = module_path!();
+        let rel = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let exact = format!("{rel}::{test_fn}");
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+            .env(ISOLATED_CTL_ENV, test_fn);
+        // SAFETY: runs between fork and exec; calls only async-signal-safe
+        // sigemptyset, sigaddset, sigaction, and sigprocmask.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut dfl: libc::sigaction = std::mem::zeroed();
+                dfl.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut dfl.sa_mask);
+                if libc::sigaction(libc::SIGCHLD, &dfl, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGCHLD);
+                if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let out = cmd.output().expect("spawn isolated keeper ctl test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "isolated keeper test {exact} failed ({}):\n{stdout}{stderr}",
+            out.status,
+        );
+        let done_marker = format!("{ISOLATED_CTL_DONE_PREFIX}{test_fn}");
+        assert!(
+            stdout.contains("running 1 test")
+                && stdout.contains("1 passed; 0 failed")
+                && stdout.lines().any(|line| line == done_marker),
+            "isolated keeper test {exact} did not run to completion (zero tests selected?):\n{stdout}{stderr}",
+        );
+        None
+    }
+
+    #[test]
     fn ctl_loop_slots_readers_attach_refusals_and_nonblocking_controller() {
+        let Some(_iso) = enter_isolated_ctl_test("ctl_loop_slots_readers_attach_refusals_and_nonblocking_controller") else {
+            return;
+        };
         // Keep root short so `<root>/<64-hex>/ctl.sock` stays under Linux SUN_LEN (108 bytes).
         let root = PathBuf::from(format!("/tmp/kk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -3584,6 +3721,9 @@ mod tests {
 
     #[test]
     fn node_wide_messages_are_refused_by_keeper_and_pidfd_avoids_pid_reuse() {
+        let Some(_iso) = enter_isolated_ctl_test("node_wide_messages_are_refused_by_keeper_and_pidfd_avoids_pid_reuse") else {
+            return;
+        };
         // 1. Verify controller message allowlist refuses node-wide operations.
         assert!(is_keeper_controller_msg(&Msg::Attach));
         assert!(is_keeper_controller_msg(&Msg::InventoryQuery));
@@ -3673,6 +3813,9 @@ mod tests {
 
     #[test]
     fn pod_roots_isolation_pod_id_check_procs_index_and_agent_data_guard() {
+        let Some(_iso) = enter_isolated_ctl_test("pod_roots_isolation_pod_id_check_procs_index_and_agent_data_guard") else {
+            return;
+        };
         // Requires root (mount overlay, cgroup2, bind mount). Skip gracefully if unprivileged.
         if effective_uid() != 0 {
             return;
@@ -3750,6 +3893,7 @@ mod tests {
             cgroup_root: cg_root.clone(),
             run_dir: dir.join("c"),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
         let rec_bg = rec.clone();
         let server = std::thread::spawn(move || {
@@ -3867,6 +4011,9 @@ mod tests {
 
     #[test]
     fn keeper_netns_pin_holder_join_and_unpin_on_stop() {
+        let Some(_iso) = enter_isolated_ctl_test("keeper_netns_pin_holder_join_and_unpin_on_stop") else {
+            return;
+        };
         if effective_uid() != 0 {
             return;
         }
@@ -3913,6 +4060,7 @@ mod tests {
             cgroup_root: cg_root.clone(),
             run_dir: dir.join("c"),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
         let rec_bg = rec.clone();
         let server = std::thread::spawn(move || {
@@ -4003,6 +4151,11 @@ mod tests {
 
     #[test]
     fn detached_mode_kills_execs_keeps_containers_flushes_exits_on_resume_and_refuses_unknown_flags() {
+        let Some(_iso) = enter_isolated_ctl_test(
+            "detached_mode_kills_execs_keeps_containers_flushes_exits_on_resume_and_refuses_unknown_flags",
+        ) else {
+            return;
+        };
         if unsafe { libc::geteuid() } != 0 {
             return;
         }
@@ -4051,6 +4204,7 @@ mod tests {
             cgroup_root: super::super::cgroup2_root().unwrap_or_else(|_| PathBuf::from("/sys/fs/cgroup")),
             run_dir: dir.join("c"),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
         let (stop_r, stop_w) = make_cloexec_pipe().unwrap();
         let rec_srv = rec.clone();

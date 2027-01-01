@@ -1349,9 +1349,24 @@ fn manifest(store: &kiri_image::Store, i: &Image) -> Option<(Vec<u8>, String)> {
     Some((bytes, digest))
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// `/v2/<token>/<registry>/<repo…>/manifests/<tag|digest>` or `…/blobs/<digest>`.
 fn parse(path: &str, token: &str) -> Option<(String, String, bool, String)> {
-    let rest = path.strip_prefix("/v2/")?.strip_prefix(token)?.strip_prefix('/')?;
+    let after_v2 = path.strip_prefix("/v2/")?;
+    let (got_token, rest) = after_v2.split_once('/')?;
+    if !ct_eq(got_token.as_bytes(), token.as_bytes()) {
+        return None;
+    }
     let (registry, rest) = rest.split_once('/')?;
     let (repo, kind, reference) = if let Some((repo, r)) = rest.rsplit_once("/manifests/") {
         (repo, true, r)
@@ -1410,7 +1425,7 @@ fn lookup_with_engine(
                     let raw_pin = images
                         .iter()
                         .filter(in_repo)
-                        .any(|i| i.digest == reference || i.index_digest.as_deref() == Some(reference.as_str()))
+                        .any(|i| store.image_owns_manifest_digest(i, &reference))
                         .then(|| store.pin(&reference));
                     let repo_images: Vec<(Image, Vec<kiri_image::store::Pin>)> = images
                         .iter()
@@ -1507,7 +1522,7 @@ fn lookup_with_engine(
             (matching, pins, layer_pin)
         })
         .ok()?;
-    if repo_images.iter().any(|i| i.referenced_digests().any(|d| d == reference)) {
+    if repo_images.iter().any(|i| store.image_referenced_digests(i).iter().any(|d| *d == reference)) {
         let pin = store.pin(&reference);
         if let Ok(path) = store.verified_blob_path(&reference)
             && path.is_file()

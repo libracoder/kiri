@@ -15,7 +15,7 @@ use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, SECURITY_ATTR
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_NOT_CONNECTED, ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_NOT_CONNECTED, ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -214,7 +214,7 @@ impl Pipe {
             return Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED as i32));
         }
         // SAFETY: the OVERLAPPED outlives the call, which overlapped() waits on.
-        match overlapped(self.h, |ov| unsafe { ConnectNamedPipe(self.h, ov) }) {
+        match overlapped(self.h, &self.aborted, |ov| unsafe { ConnectNamedPipe(self.h, ov) }) {
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) => Ok(()),
             r => r.map(drop),
         }
@@ -231,24 +231,36 @@ impl Pipe {
             return Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED as i32));
         }
         let len = buf.len().min(u32::MAX as usize) as u32;
-        // SAFETY: buf is valid for len bytes until overlapped() returns.
-        match overlapped_within(self.h, timeout, |ov| unsafe { ReadFile(self.h, buf.as_mut_ptr(), len, ptr::null_mut(), ov) }) {
-            // The rest of a longer message comes with the next read.
-            Err(e) if e.raw_os_error() == Some(ERROR_MORE_DATA as i32) => Ok(buf.len()),
-            r => r.map(|n| n as usize),
-        }
+        // SAFETY: buf is valid for len bytes until overlapped_within() returns.
+        overlapped_within(self.h, &self.aborted, timeout, |ov| unsafe { ReadFile(self.h, buf.as_mut_ptr(), len, ptr::null_mut(), ov) }).map(|n| n as usize)
     }
 
     /// Writes `data` as one message; an empty one tells the client EOF.
     pub fn write(&self, data: &[u8]) -> io::Result<()> {
+        self.write_within(data, None)
+    }
+
+    /// `write`, giving up (`TimedOut`) when the write does not finish within `timeout`.
+    pub fn write_within(&self, data: &[u8], timeout: Option<std::time::Duration>) -> io::Result<()> {
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
         let mut rest = data;
         loop {
             if self.is_aborted() {
                 return Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED as i32));
             }
+            let rem = match deadline {
+                Some(d) => {
+                    let r = d.saturating_duration_since(std::time::Instant::now());
+                    if r.is_zero() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "Kiri did not accept input in time"));
+                    }
+                    Some(r.max(std::time::Duration::from_millis(1)))
+                }
+                None => None,
+            };
             let len = rest.len().min(u32::MAX as usize) as u32;
-            // SAFETY: rest is valid for len bytes until overlapped() returns.
-            let n = overlapped(self.h, |ov| unsafe { WriteFile(self.h, rest.as_ptr(), len, ptr::null_mut(), ov) })? as usize;
+            // SAFETY: rest is valid for len bytes until overlapped_within() returns.
+            let n = overlapped_within(self.h, &self.aborted, rem, |ov| unsafe { WriteFile(self.h, rest.as_ptr(), len, ptr::null_mut(), ov) })? as usize;
             rest = &rest[n..];
             if rest.is_empty() {
                 return Ok(());
@@ -304,13 +316,13 @@ impl Drop for Pipe {
 }
 
 /// Starts an overlapped call and waits for it, with an event of its own.
-fn overlapped(h: HANDLE, call: impl FnOnce(*mut OVERLAPPED) -> i32) -> io::Result<u32> {
-    overlapped_within(h, None, call)
+fn overlapped(h: HANDLE, aborted: &AtomicBool, call: impl FnOnce(*mut OVERLAPPED) -> i32) -> io::Result<u32> {
+    overlapped_within(h, aborted, None, call)
 }
 
-/// `overlapped`, cancelling the call when it has not completed within
-/// `timeout` (then TimedOut).
-fn overlapped_within(h: HANDLE, timeout: Option<std::time::Duration>, call: impl FnOnce(*mut OVERLAPPED) -> i32) -> io::Result<u32> {
+/// `overlapped`, requesting cancellation if a pending call exceeds `timeout`
+/// (returning `TimedOut`) or if `abort()` raced with starting the I/O.
+fn overlapped_within(h: HANDLE, aborted: &AtomicBool, timeout: Option<std::time::Duration>, call: impl FnOnce(*mut OVERLAPPED) -> i32) -> io::Result<u32> {
     // SAFETY: a manual-reset, unnamed event, closed below.
     let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
     if event == 0 {
@@ -321,29 +333,44 @@ fn overlapped_within(h: HANDLE, timeout: Option<std::time::Duration>, call: impl
     let result = unsafe {
         let mut ov: OVERLAPPED = std::mem::zeroed();
         ov.hEvent = event;
-        let started = call(&mut ov) != 0 || matches!(GetLastError(), ERROR_IO_PENDING | ERROR_MORE_DATA);
-        let mut n = 0u32;
-        let mut timed_out = false;
-        if started && let Some(t) = timeout {
-            let ms = t.as_millis().min(u32::MAX as u128 - 1) as u32;
-            if WaitForSingleObject(event, ms) == WAIT_TIMEOUT {
-                timed_out = true;
-                // The call then completes as aborted, which the wait below sees.
-                CancelIoEx(h, &ov);
+        let status = if call(&mut ov) != 0 { ERROR_SUCCESS } else { GetLastError() };
+        match status {
+            ERROR_SUCCESS | ERROR_MORE_DATA | ERROR_IO_PENDING => {
+                let mut cancelled_for_timeout = false;
+                if aborted.load(Ordering::SeqCst) {
+                    // `abort()` ran after the pre-check and before `call(&mut ov)` registered the IRP.
+                    CancelIoEx(h, &ov);
+                } else if status == ERROR_IO_PENDING
+                    && let Some(t) = timeout
+                {
+                    let ms = t.as_millis().min(u32::MAX as u128 - 1) as u32;
+                    if WaitForSingleObject(event, ms) == WAIT_TIMEOUT {
+                        cancelled_for_timeout = CancelIoEx(h, &ov) != 0 && !aborted.load(Ordering::SeqCst);
+                    }
+                }
+                let mut n = 0u32;
+                let done = if GetOverlappedResult(h, &ov, &mut n, 1) != 0 { ERROR_SUCCESS } else { GetLastError() };
+                // Recheck `aborted` after `GetOverlappedResult` completes so an
+                // abort arriving during the wait is never translated to TimedOut.
+                let timed_out_cancel = cancelled_for_timeout && !aborted.load(Ordering::SeqCst);
+                overlapped_result(done, n, timed_out_cancel)
             }
-        }
-        if !started {
-            Err(io::Error::last_os_error())
-        } else if GetOverlappedResult(h, &ov, &mut n, 1) == 0 {
-            let e = io::Error::last_os_error();
-            if timed_out { Err(io::Error::new(io::ErrorKind::TimedOut, "Kiri did not answer in time")) } else { Err(e) }
-        } else {
-            Ok(n)
+            error => Err(io::Error::from_raw_os_error(error as i32)),
         }
     };
     // SAFETY: the event is ours and no call uses it any more.
     unsafe { CloseHandle(event) };
     result
+}
+
+fn overlapped_result(status: u32, transferred: u32, cancelled_for_timeout: bool) -> io::Result<u32> {
+    match status {
+        // A message read can deliver bytes even when completion races cancellation.
+        // The rest of the message comes with the next read.
+        ERROR_SUCCESS | ERROR_MORE_DATA => Ok(transferred),
+        ERROR_OPERATION_ABORTED if cancelled_for_timeout => Err(io::Error::new(io::ErrorKind::TimedOut, "Kiri did not answer in time")),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
 }
 
 /// A security descriptor granting full access only to this user, SYSTEM and
@@ -419,5 +446,58 @@ fn process_user_sid(process: HANDLE) -> Option<String> {
         }
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
         sid_to_string(user.User.Sid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn overlapped_completion_preserves_bytes_after_timeout() {
+        assert_eq!(overlapped_result(ERROR_SUCCESS, 23, true).unwrap(), 23);
+        assert_eq!(overlapped_result(ERROR_MORE_DATA, 64 * 1024, true).unwrap(), 64 * 1024);
+        assert_eq!(overlapped_result(ERROR_MORE_DATA, 17, false).unwrap(), 17);
+        assert_eq!(overlapped_result(ERROR_OPERATION_ABORTED, 0, true).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(overlapped_result(ERROR_OPERATION_ABORTED, 0, false).unwrap_err().raw_os_error(), Some(ERROR_OPERATION_ABORTED as i32));
+        assert_eq!(overlapped_result(ERROR_BROKEN_PIPE, 0, true).unwrap_err().raw_os_error(), Some(ERROR_BROKEN_PIPE as i32));
+    }
+
+    #[test]
+    fn timed_pipe_reads_preserve_partial_messages() {
+        let name = format!(r"\\.\pipe\kiri-partial-read-{}", std::process::id());
+        let server = Pipe::create(&name, true).unwrap();
+        let client = Pipe::open(&name).unwrap();
+        server.connect().unwrap();
+
+        let mut buf = [0; 8];
+        let timeout = Some(Duration::ZERO);
+        assert_eq!(server.read_within(&mut buf, timeout).unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        let message = b"first-and-last";
+        client.write(message).unwrap();
+        let first = server.read_within(&mut buf, timeout).unwrap();
+        assert_eq!(&buf[..first], &message[..8]);
+        let last = server.read_within(&mut buf, timeout).unwrap();
+        assert_eq!(&buf[..last], &message[8..]);
+    }
+
+    #[test]
+    fn abort_during_timed_read_returns_operation_aborted() {
+        let name = format!(r"\\.\pipe\kiri-abort-timed-{}", std::process::id());
+        let server = std::sync::Arc::new(Pipe::create(&name, true).unwrap());
+        let _client = Pipe::open(&name).unwrap();
+        server.connect().unwrap();
+
+        let closer = server.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            closer.abort();
+        });
+        let mut buf = [0; 8];
+        let err = server.read_within(&mut buf, Some(Duration::from_secs(5))).unwrap_err();
+        t.join().unwrap();
+        assert_eq!(err.raw_os_error(), Some(ERROR_OPERATION_ABORTED as i32));
     }
 }

@@ -369,9 +369,9 @@ pub fn find_windows_cli_plugins(exe: Option<&Path>, local_app_data: Option<&Path
     candidates.into_iter().find(|p| p.is_dir())
 }
 
-/// Ensures `bin_dir/kiri-forge.exe` and `bin_dir/kfg.exe` mirror `kiri_exe`
-/// (hardlinked when supported, otherwise copied atomically) for Windows
-/// multicall dispatch.
+/// Ensures `bin_dir/kiri-forge.exe`, `bin_dir/kfg.exe`, `bin_dir/kbx.exe`, and
+/// `bin_dir/docker-credential-wincred.exe` mirror `kiri_exe` (hardlinked when
+/// supported, otherwise copied atomically) for Windows multicall dispatch.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn ensure_windows_forge_exe(bin_dir: &Path, kiri_exe: &Path) -> io::Result<()> {
     let Ok(src_meta) = std::fs::metadata(kiri_exe) else {
@@ -380,7 +380,7 @@ pub fn ensure_windows_forge_exe(bin_dir: &Path, kiri_exe: &Path) -> io::Result<(
     if !src_meta.is_file() {
         return Ok(());
     }
-    for exe_name in ["kiri-forge.exe", "kfg.exe"] {
+    for exe_name in ["kiri-forge.exe", "kfg.exe", "kbx.exe", "docker-credential-wincred.exe"] {
         let target = bin_dir.join(exe_name);
         if let Ok(dst_meta) = std::fs::metadata(&target)
             && dst_meta.is_file()
@@ -440,6 +440,140 @@ fn same_windows_dir(a: &str, b: &str) -> bool {
     normalize_windows_dir(a) == normalize_windows_dir(b)
 }
 
+fn path_entry_eq(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        same_windows_dir(&a.to_string_lossy(), &b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b || a.components().eq(b.components())
+    }
+}
+
+/// Builds an augmented `PATH` for a child `docker`, `docker compose`, or
+/// `docker buildx` process, appending any existing `extra_dirs` not already
+/// present so credential helpers (`docker-credential-osxkeychain`,
+/// `docker-credential-wincred`, `ecr-login`, `gcr`, etc.) are found even when
+/// Kiri was launched from a GUI/launchd/desktop environment with a minimal
+/// `PATH` (#1450, #1595, #1702).
+///
+/// Existing `PATH` entries stay in front untouched so user-installed helpers
+/// are never shadowed. Empty entries (such as splitting an empty `PATH`) are
+/// dropped so `.` is never implicitly added on Unix.
+pub fn augmented_cred_helper_path(
+    current: Option<&std::ffi::OsStr>,
+    extra_dirs: &[PathBuf],
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<OsString> {
+    let mut entries: Vec<PathBuf> = current
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut changed = false;
+    for dir in extra_dirs {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() || !is_dir(dir) {
+            continue;
+        }
+        if !entries.iter().any(|existing| path_entry_eq(existing, dir)) {
+            entries.push(dir.clone());
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    std::env::join_paths(entries).ok()
+}
+
+fn abs_env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// Candidate directories where Docker credential helpers live on this OS,
+/// ordered so standard user/package-manager helpers come before Kiri's
+/// built-in fallback helper.
+pub fn cred_helper_search_dirs(state_name: &str) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        if let Some(home) = abs_env_dir("HOME") {
+            dirs.push(home.join(".docker").join("bin"));
+            dirs.push(home.join(state_name).join("bin"));
+        }
+        dirs
+    }
+    #[cfg(windows)]
+    {
+        let _ = state_name;
+        let mut dirs = Vec::new();
+        if let Some(profile) = abs_env_dir("USERPROFILE") {
+            dirs.push(profile.join(".docker").join("bin"));
+        }
+        for pf in [abs_env_dir("ProgramFiles"), abs_env_dir("ProgramW6432")]
+            .into_iter()
+            .flatten()
+        {
+            dirs.push(pf.join(r"Docker\Docker\resources\bin"));
+        }
+        if let Some(local) = abs_env_dir("LOCALAPPDATA") {
+            dirs.push(local.join("Kiri").join("bin"));
+        }
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf))
+            .filter(|p| p.is_absolute())
+        {
+            dirs.push(dir.clone());
+            dirs.push(dir.join("bin"));
+        }
+        dirs
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut dirs = vec![PathBuf::from("/usr/local/bin")];
+        if let Some(home) = abs_env_dir("HOME") {
+            dirs.push(home.join(".docker").join("bin"));
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(state_name).join("bin"));
+        }
+        dirs
+    }
+}
+
+fn command_path_env(cmd: &std::process::Command) -> Option<OsString> {
+    for (k, v) in cmd.get_envs() {
+        #[cfg(windows)]
+        let is_path = k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH"));
+        #[cfg(not(windows))]
+        let is_path = k == "PATH";
+        if is_path {
+            return v.map(std::ffi::OsStr::to_os_string);
+        }
+    }
+    std::env::var_os("PATH")
+}
+
+/// Ensures Kiri's bin directory and standard credential-helper directories are
+/// present at the end of `cmd`'s `PATH` (#1450, #1595, #1702).
+#[allow(dead_code)]
+pub fn ensure_cred_helper_path(cmd: &mut std::process::Command, state_name: &str) {
+    let current = command_path_env(cmd);
+    let extra = cred_helper_search_dirs(state_name);
+    if let Some(joined) = augmented_cred_helper_path(current.as_deref(), &extra, |p| p.is_dir()) {
+        cmd.env("PATH", joined);
+    }
+}
+
 /// The Docker CLI plugins Kiri ships on Windows (`bin\cli-plugins`).
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 const WINDOWS_CLI_PLUGINS: [(&str, &str); 2] = [
@@ -472,6 +606,18 @@ pub fn windows_system_plugin_dirs() -> Vec<PathBuf> {
         out.push(pf_dir);
     }
     out
+}
+
+/// Whether Docker Desktop is installed on this PC, for all users or only this one.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn docker_desktop_installed() -> bool {
+    let dir = |var| std::env::var_os(var).map(PathBuf::from);
+    docker_desktop_in(dir("ProgramFiles").as_deref(), dir("LOCALAPPDATA").as_deref())
+}
+
+fn docker_desktop_in(program_files: Option<&Path>, local_app_data: Option<&Path>) -> bool {
+    program_files.is_some_and(|d| d.join("Docker/Docker/Docker Desktop.exe").is_file())
+        || local_app_data.is_some_and(|d| d.join("Programs/DockerDesktop/Docker Desktop.exe").is_file())
 }
 
 /// Whether `dir` is one of Kiri's Windows `cli-plugins` folders (`our_plugins`,
@@ -642,8 +788,10 @@ fn is_kiri_plugin_file(
     local_app_data: Option<&Path>,
     stamp: Option<(u64, u64, u32)>,
 ) -> bool {
-    is_kiri_windows_plugin_symlink(dst, our_plugins, local_app_data)
-        || src.is_some_and(|s| same_file_id(dst, s))
+    if std::fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        return is_kiri_windows_plugin_symlink(dst, our_plugins, local_app_data);
+    }
+    src.is_some_and(|s| same_file_id(dst, s))
         || (stamp.is_some() && file_stamp(dst) == stamp)
         || src.is_some_and(|s| same_file_contents(dst, s))
 }
@@ -878,9 +1026,9 @@ pub fn repair_windows_config(dir: &Path, opts: WindowsRepairOpts<'_>) -> io::Res
     for (stem, exe_name) in WINDOWS_CLI_PLUGINS {
         let src = opts.plugins_dir.map(|p| p.join(exe_name)).filter(|p| p.is_file());
         let dst = user_plugins_dir.join(exe_name);
-        let dst_exists = match std::fs::symlink_metadata(&dst) {
-            Ok(_) => true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        let (dst_exists, dst_dangling) = match std::fs::symlink_metadata(&dst) {
+            Ok(meta) => (true, meta.file_type().is_symlink() && matches!(dst.try_exists(), Ok(false))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (false, false),
             Err(e) => return Err(e),
         };
         let dst_ours = dst_exists
@@ -891,7 +1039,7 @@ pub fn repair_windows_config(dir: &Path, opts: WindowsRepairOpts<'_>) -> io::Res
                 opts.local_app_data,
                 stamps.get(exe_name).copied(),
             );
-        if dst_exists && !dst_ours {
+        if dst_exists && !dst_ours && !dst_dangling {
             stamps.remove(exe_name);
             out.kept_plugins.push((stem.to_owned(), plugin_origin_path(&dst)));
             continue;
@@ -906,7 +1054,7 @@ pub fn repair_windows_config(dir: &Path, opts: WindowsRepairOpts<'_>) -> io::Res
                 cand.is_file() && !is_kiri_windows_plugin_symlink(cand, opts.plugins_dir, opts.local_app_data)
             });
         if let Some(existing) = found_elsewhere {
-            if dst_ours {
+            if dst_ours || dst_dangling {
                 std::fs::remove_file(&dst)?;
                 out.plugins_added = true;
             }
@@ -966,6 +1114,23 @@ pub fn repair_windows_config(dir: &Path, opts: WindowsRepairOpts<'_>) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_desktop_is_found_for_all_users_or_one() {
+        let root = std::env::temp_dir().join(format!("kiri-desktop-{}", std::process::id()));
+        let (pf, local) = (root.join("pf"), root.join("local"));
+        let none = docker_desktop_in(Some(&pf), Some(&local));
+        let mut found = Vec::new();
+        for dir in [pf.join("Docker/Docker"), local.join("Programs/DockerDesktop")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Docker Desktop.exe"), b"").unwrap();
+            found.push(docker_desktop_in(Some(&pf), Some(&local)));
+            std::fs::remove_file(dir.join("Docker Desktop.exe")).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!none);
+        assert_eq!(found, [true, true]);
+    }
 
     const OURS: &str = "kiri";
     const KIRI_HOST: &str = "unix:///Users/me/.kiri/run/docker.sock";
@@ -1612,22 +1777,30 @@ mod tests {
         let kiri_exe = bin.join("kiri.exe");
         let forge_exe = bin.join("kiri-forge.exe");
         let kfg_exe = bin.join("kfg.exe");
+        let kbx_exe = bin.join("kbx.exe");
+        let wincred_exe = bin.join("docker-credential-wincred.exe");
 
         // No kiri.exe yet -> no-op.
         ensure_windows_forge_exe(&bin, &kiri_exe).unwrap();
         assert!(!forge_exe.exists());
         assert!(!kfg_exe.exists());
+        assert!(!kbx_exe.exists());
+        assert!(!wincred_exe.exists());
 
         std::fs::write(&kiri_exe, b"kiri-v1").unwrap();
         ensure_windows_forge_exe(&bin, &kiri_exe).unwrap();
         assert_eq!(std::fs::read(&forge_exe).unwrap(), b"kiri-v1");
         assert_eq!(std::fs::read(&kfg_exe).unwrap(), b"kiri-v1");
+        assert_eq!(std::fs::read(&kbx_exe).unwrap(), b"kiri-v1");
+        assert_eq!(std::fs::read(&wincred_exe).unwrap(), b"kiri-v1");
 
-        // Upgrade kiri.exe to different size -> updates kiri-forge.exe and kfg.exe.
+        // Upgrade kiri.exe to different size -> updates kiri-forge.exe, kfg.exe, kbx.exe and docker-credential-wincred.exe.
         std::fs::write(&kiri_exe, b"kiri-v2-longer").unwrap();
         ensure_windows_forge_exe(&bin, &kiri_exe).unwrap();
         assert_eq!(std::fs::read(&forge_exe).unwrap(), b"kiri-v2-longer");
         assert_eq!(std::fs::read(&kfg_exe).unwrap(), b"kiri-v2-longer");
+        assert_eq!(std::fs::read(&kbx_exe).unwrap(), b"kiri-v2-longer");
+        assert_eq!(std::fs::read(&wincred_exe).unwrap(), b"kiri-v2-longer");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1747,5 +1920,169 @@ mod tests {
         assert_eq!(std::fs::read(user_plugins.join("docker-buildx.exe")).unwrap(), foreign_same_len);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_repair_replaces_dangling_plugin_symlink_and_preserves_live_identical_foreign_symlink() {
+        let root = scratch_home("win-1475-dangling");
+        let docker = root.join(".docker");
+        let user_plugins = docker.join("cli-plugins");
+        let local_app = root.join("AppData/Local");
+        let kiri_plugins = local_app.join("Kiri/bin/cli-plugins");
+        let foreign_dir = root.join("OtherEngine/bin");
+        let sys_dir = root.join("Program Files/Docker/cli-plugins");
+        std::fs::create_dir_all(&user_plugins).unwrap();
+        std::fs::create_dir_all(&kiri_plugins).unwrap();
+        std::fs::create_dir_all(&foreign_dir).unwrap();
+
+        let compose_bytes = b"shared-compose-binary-v5";
+        let buildx_bytes = b"shared-buildx-binary-v038";
+        std::fs::write(kiri_plugins.join("docker-compose.exe"), compose_bytes).unwrap();
+        std::fs::write(kiri_plugins.join("docker-buildx.exe"), buildx_bytes).unwrap();
+        // Live foreign plugin with IDENTICAL bytes to Kiri's buildx: must stay untouched!
+        let foreign_buildx = foreign_dir.join("docker-buildx.exe");
+        std::fs::write(&foreign_buildx, buildx_bytes).unwrap();
+
+        std::os::unix::fs::symlink(root.join("GoneEngine/docker-compose.exe"), user_plugins.join("docker-compose.exe")).unwrap();
+        std::os::unix::fs::symlink(&foreign_buildx, user_plugins.join("docker-buildx.exe")).unwrap();
+
+        let r = repair_windows_config(
+            &docker,
+            WindowsRepairOpts {
+                ours: "kiri",
+                description: "Kiri (WSL2)",
+                host: "npipe:////./pipe/kiri",
+                plugins_dir: Some(&kiri_plugins),
+                local_app_data: Some(&local_app),
+                system_plugin_dirs: &[],
+                force_context_write: false,
+                set_current_if_empty: false,
+                force_use: false,
+                desktop_installed: false,
+            },
+        )
+        .unwrap();
+        assert!(r.plugins_added);
+        assert_eq!(std::fs::read(user_plugins.join("docker-compose.exe")).unwrap(), compose_bytes);
+        assert!(
+            !std::fs::symlink_metadata(user_plugins.join("docker-compose.exe")).unwrap().file_type().is_symlink(),
+            "dangling symlink replaced with Kiri plugin file"
+        );
+        // Live identical-bytes foreign symlink must NOT be misclassified or replaced.
+        assert_eq!(std::fs::read_link(user_plugins.join("docker-buildx.exe")).unwrap(), foreign_buildx);
+        assert_eq!(r.kept_plugins.len(), 1);
+        assert_eq!(r.kept_plugins[0].0, "docker-buildx");
+        let stamps = read_managed_stamps(&docker.join(WINDOWS_MANAGED_PLUGINS_FILE));
+        assert!(stamps.contains_key("docker-compose.exe"));
+        assert!(!stamps.contains_key("docker-buildx.exe"));
+
+        // Dangling symlink also yields (is removed) when a live system plugin exists.
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::fs::write(sys_dir.join("docker-compose.exe"), b"desktop-compose").unwrap();
+        std::fs::remove_file(user_plugins.join("docker-compose.exe")).unwrap();
+        std::os::unix::fs::symlink(root.join("GoneEngine/docker-compose.exe"), user_plugins.join("docker-compose.exe")).unwrap();
+        let sys_refs = [sys_dir.as_path()];
+        let r2 = repair_windows_config(
+            &docker,
+            WindowsRepairOpts {
+                ours: "kiri",
+                description: "Kiri (WSL2)",
+                host: "npipe:////./pipe/kiri",
+                plugins_dir: Some(&kiri_plugins),
+                local_app_data: Some(&local_app),
+                system_plugin_dirs: &sys_refs,
+                force_context_write: false,
+                set_current_if_empty: false,
+                force_use: false,
+                desktop_installed: true,
+            },
+        )
+        .unwrap();
+        assert!(r2.plugins_added);
+        assert!(std::fs::symlink_metadata(user_plugins.join("docker-compose.exe")).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn augmented_cred_helper_path_appends_missing_dirs_without_shadowing_or_dot() {
+        let base = std::env::temp_dir().join(format!("kiri-cred-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let usr_bin = base.join("usr_bin");
+        let brew_bin = base.join("brew_bin");
+        let kiri_bin = base.join("kiri_bin");
+        let missing_bin = base.join("missing_bin");
+        std::fs::create_dir_all(&usr_bin).unwrap();
+        std::fs::create_dir_all(&brew_bin).unwrap();
+        std::fs::create_dir_all(&kiri_bin).unwrap();
+
+        let minimal = std::env::join_paths([&usr_bin]).unwrap();
+        let extra = vec![brew_bin.clone(), missing_bin.clone(), kiri_bin.clone()];
+
+        // Minimal launchd PATH gets existing helper dirs appended in order, after existing entries.
+        let joined = augmented_cred_helper_path(Some(minimal.as_os_str()), &extra, |p| p.is_dir())
+            .expect("should append missing dirs");
+        let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(parts, vec![usr_bin.clone(), brew_bin.clone(), kiri_bin.clone()]);
+
+        // Already-present dirs (even with a trailing slash) are not duplicated.
+        let already = std::env::join_paths([
+            usr_bin.clone(),
+            PathBuf::from(format!("{}/", brew_bin.display())),
+            kiri_bin.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            augmented_cred_helper_path(Some(already.as_os_str()), &extra, |p| p.is_dir()),
+            None
+        );
+
+        // Empty PATH must never produce an empty component (which means `.` on Unix).
+        let from_empty = augmented_cred_helper_path(
+            Some(std::ffi::OsStr::new("")),
+            &extra,
+            |p| p.is_dir(),
+        )
+        .expect("should populate from empty PATH");
+        let from_empty_parts: Vec<PathBuf> = std::env::split_paths(&from_empty).collect();
+        assert_eq!(from_empty_parts, vec![brew_bin.clone(), kiri_bin.clone()]);
+        assert!(from_empty_parts.iter().all(|p| !p.as_os_str().is_empty()));
+
+        // Relative extra directories (e.g. from empty/relative HOME) are never appended.
+        let rel = [PathBuf::from(".kiri/bin"), PathBuf::from(".docker/bin")];
+        assert_eq!(
+            augmented_cred_helper_path(Some(minimal.as_os_str()), &rel, |_| true),
+            None
+        );
+
+        // Respects explicit PATH already set on a Command instead of overwriting it.
+        let mut cmd = std::process::Command::new("docker");
+        cmd.env("PATH", &minimal);
+        let cur = command_path_env(&cmd).unwrap();
+        assert_eq!(cur, minimal);
+
+        // End-to-end check on Unix: a child process started with a minimal launchd-like
+        // PATH (`/usr/bin:/bin`) finds `docker-credential-osxkeychain` from `kiri_bin`
+        // once augmented, while keeping `/usr/bin:/bin` ahead of it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let helper = kiri_bin.join("docker-credential-osxkeychain");
+            std::fs::write(&helper, "#!/bin/sh\necho ok\n").unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let launchd = std::ffi::OsStr::new("/usr/bin:/bin");
+            let aug = augmented_cred_helper_path(Some(launchd), &[kiri_bin.clone()], |p| p.is_dir())
+                .expect("should append kiri_bin to launchd PATH");
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", "command -v docker-credential-osxkeychain"])
+                .env("PATH", aug)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "helper not found on augmented PATH");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), helper.to_string_lossy());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

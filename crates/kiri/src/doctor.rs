@@ -119,11 +119,16 @@ fn checks() -> Vec<Check> {
     };
     let mut out = engine_checks(&got, &socket, forwarded, local);
     if !forwarded {
+        let socket_url = format!("unix://{socket}");
         let create = format!(
-            "docker context create {c} --docker host=unix://{socket} && docker context use {c}",
+            "docker context create {c} --docker host={socket_url} && docker context use {c}",
             c = CONTEXT.get()
         );
-        out.insert(1, docker(&ours_unix, &create));
+        let pin = format!("export DOCKER_HOST={socket_url}");
+        out.insert(1, docker(&ours_unix, &create, &pin));
+        if let Some(auth) = cred_helper_check() {
+            out.push(auth);
+        }
     }
     #[cfg(target_os = "macos")]
     out.push(names(crate::daemon::dns::installed()));
@@ -214,6 +219,7 @@ fn engine_checks(
     }
     out.extend(domains(&got[3]));
     out.extend(storage(&got[2]));
+    out.extend(nested_virtualization_check(&got[2]));
     out
 }
 
@@ -317,6 +323,38 @@ fn storage(info: &Answer) -> Option<Check> {
     }
 }
 
+#[cfg(any(unix, test))]
+/// Nested virtualization (`/dev/kvm` inside the macOS VM, #1437): reported when
+/// enabled in `vm.json` / `KIRI_NESTED_VIRTUALIZATION` so unsupported Macs or
+/// pending restarts explain clearly why `/dev/kvm` is absent.
+fn nested_virtualization_check(info: &Answer) -> Option<Check> {
+    let Some(Ok(i)) = info else { return None };
+    let configured = i["KiriNestedVirtualizationConfigured"].as_bool()?;
+    if !configured {
+        return None;
+    }
+    let supported = i["KiriNestedVirtualizationSupported"].as_bool().unwrap_or(false);
+    if !supported {
+        let reason = i["KiriNestedVirtualizationReason"]
+            .as_str()
+            .unwrap_or("requires Apple M3 or newer and macOS 15 or newer");
+        return Some(check(
+            "nested-virt",
+            Status::Warn,
+            format!("enabled in vm.json, but unsupported on this Mac ({reason}); /dev/kvm is unavailable"),
+        ));
+    }
+    if i["KiriVmAwake"] == true {
+        if i["KiriNestedVirtualization"] == true {
+            Some(check("nested-virt", Status::Ok, "enabled (/dev/kvm available with --device /dev/kvm)"))
+        } else {
+            Some(check("nested-virt", Status::Warn, "enabled in vm.json; restart Kiri to enable /dev/kvm"))
+        }
+    } else {
+        Some(check("nested-virt", Status::Ok, "enabled (applies on next VM start)"))
+    }
+}
+
 /// macOS sends `*.kiri.local` lookups to Kiri only with its resolver file.
 #[cfg(any(target_os = "macos", test))]
 fn names(installed: bool) -> Check {
@@ -335,11 +373,16 @@ fn names(installed: bool) -> Check {
 
 /// Whether a docker host is this Kiri's socket: `Some(false)` only when
 /// both are local sockets and resolve to different files (another Kiri,
-/// such as the installed one next to Kiri Dev). On Linux, a root daemon
+/// such as the installed one next to Kiri Dev), or when it is a Windows
+/// named pipe, which a Linux `docker` in WSL sees through the contexts it
+/// shares with Windows but can't use. On Linux, a root daemon
 /// without `KIRI_SOCKET` binds both `/run/kiri/docker.sock` and
 /// `~/.kiri/run/docker.sock`, so both belong to this Kiri.
 #[cfg(unix)]
 fn ours_unix(host: &str) -> Option<bool> {
+    if host.starts_with("npipe:") {
+        return Some(false);
+    }
     let raw = std::path::Path::new(host.strip_prefix("unix://")?);
     let theirs = std::fs::canonicalize(raw).ok()?;
     let ours = std::fs::canonicalize(crate::client::socket().ok()?).ok()?;
@@ -373,7 +416,7 @@ enum Reached {
 
 /// Which engine plain `docker` reaches, asked of docker itself, so a
 /// context, DOCKER_HOST and a packaged wrapper count as they do for the user.
-fn docker(ours: &dyn Fn(&str) -> Option<bool>, create: &str) -> Check {
+fn docker(ours: &dyn Fn(&str) -> Option<bool>, create: &str, pin: &str) -> Check {
     let until = Instant::now() + DOCKER_WAIT;
     let docker = || {
         let mut c = Command::new("docker");
@@ -443,15 +486,23 @@ fn docker(ours: &dyn Fn(&str) -> Option<bool>, create: &str) -> Check {
         .as_ref()
         .map_or((None, None), |(n, h)| (Some(n.as_str()), Some(h.as_str())));
     let host = env_host.as_deref().or(ctx_host);
-    let ours = host.and_then(ours);
-    let have_ours = || {
+    let is_ours = ours;
+    let ours = host.and_then(is_ours);
+    let kiri_host = || {
         run_for(
-            docker().args(["context", "inspect", CONTEXT.get()]),
+            docker().args([
+                "context",
+                "inspect",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+                CONTEXT.get(),
+            ]),
             Instant::now() + Duration::from_secs(2),
         )
         .ok()
         .flatten()
-        .is_some_and(|r| r.ok)
+        .filter(|r| r.ok)
+        .map(|r| first_line(&text(&r.out)).to_owned())
     };
     let fix = match pinned {
         Some(var) => format!("unset {var}, or point it at Kiri"),
@@ -459,10 +510,20 @@ fn docker(ours: &dyn Fn(&str) -> Option<bool>, create: &str) -> Check {
         None if ours != Some(false) && matches!(reached, Reached::Server(ref n) if n == "Kiri") => {
             String::new()
         }
-        None if have_ours() => format!("docker context use {}", CONTEXT.get()),
-        None => create.to_owned(),
+        None => context_fix(kiri_host().map(|h| is_ours(&h)), create, pin),
     };
     docker_verdict(&reached, &why, name, host, pinned, ours, &fix)
+}
+
+/// What to run when plain `docker` misses Kiri, given whether Kiri's context
+/// exists and points at this Kiri: use it, pin `DOCKER_HOST` when the name is
+/// taken by a host this `docker` can't use, or create it.
+fn context_fix(kiri_context: Option<Option<bool>>, create: &str, pin: &str) -> String {
+    match kiri_context {
+        Some(Some(false)) => pin.to_owned(),
+        Some(_) => format!("docker context use {}", CONTEXT.get()),
+        None => create.to_owned(),
+    }
 }
 
 fn docker_verdict(
@@ -480,7 +541,8 @@ fn docker_verdict(
         (None, None) => "context unknown".into(),
     };
     // Already pointed at Kiri: no answer then is the engine's trouble, not docker's.
-    let at_kiri = ours == Some(true) || (pinned.is_none() && context == Some(CONTEXT.get()));
+    let at_kiri = ours == Some(true)
+        || (pinned.is_none() && context == Some(CONTEXT.get()) && ours != Some(false));
     match reached {
         Reached::Server(n) if n == "Kiri" && ours == Some(false) => check(
             "docker",
@@ -629,16 +691,18 @@ const FORWARD_SCRIPT: &str = r#"export HOME=/var/lib/kiri-daemon KIRI_DOCTOR_FOR
 #[cfg(windows)]
 fn checks() -> Vec<Check> {
     let mut out = engine_from_wsl();
+    // Nothing is told apart here (`ours` is always None), so there's no pin to suggest.
+    let use_context = format!(
+        "docker context use {} (Kiri creates it at start)",
+        CONTEXT.get()
+    );
     out.insert(
         1.min(out.len()),
-        docker(
-            &|_| None,
-            &format!(
-                "docker context use {} (Kiri creates it at start)",
-                CONTEXT.get()
-            ),
-        ),
+        docker(&|_| None, &use_context, &use_context),
     );
+    if let Some(auth) = cred_helper_check() {
+        out.push(auth);
+    }
     out
 }
 
@@ -750,6 +814,198 @@ fn to_json(checks: &[Check]) -> Value {
         "ok": !checks.iter().any(|c| c.status == Status::Fail),
         "checks": checks.iter().map(|c| json!({"name": c.name, "status": c.status.word(), "detail": c.detail})).collect::<Vec<_>>(),
     })
+}
+
+/// Whether `name` is a safe Docker credential helper suffix (`docker-credential-<name>`).
+fn valid_cred_helper_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn is_cred_helper_exe(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn cred_helper_candidates(name: &str, exe_suffix: &str) -> (String, Vec<String>) {
+    if exe_suffix.eq_ignore_ascii_case(".exe") {
+        let lower = name.to_ascii_lowercase();
+        let has_win_ext = [".exe", ".cmd", ".bat", ".com"]
+            .iter()
+            .any(|ext| lower.ends_with(ext));
+        if has_win_ext {
+            let bin = format!("docker-credential-{name}");
+            return (bin.clone(), vec![bin]);
+        }
+        let primary = format!("docker-credential-{name}.exe");
+        let cands = [".exe", ".cmd", ".bat", ".com"]
+            .into_iter()
+            .map(|ext| format!("docker-credential-{name}{ext}"))
+            .collect();
+        return (primary, cands);
+    }
+    let bin = format!("docker-credential-{name}{exe_suffix}");
+    (bin.clone(), vec![bin])
+}
+
+fn helper_matches_builtin(name: &str, builtin: Option<&str>, exe_suffix: &str) -> bool {
+    let Some(builtin) = builtin else {
+        return false;
+    };
+    if name == builtin {
+        return true;
+    }
+    if exe_suffix.eq_ignore_ascii_case(".exe") {
+        let lower = name.to_ascii_lowercase();
+        let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
+        return stripped == builtin;
+    }
+    false
+}
+
+/// Checks whether Docker `config.json`'s `credsStore` or `credHelpers` name a
+/// `docker-credential-<name>` binary that is missing from the current `PATH`
+/// (#1450, #1595, #1702). Returns `None` when no helper is configured or all
+/// configured helpers are reachable on `PATH`.
+fn cred_helper_check_in(
+    config: &Value,
+    path_var: Option<&std::ffi::OsStr>,
+    kiri_bin: Option<&std::path::Path>,
+    builtin_helper: Option<&str>,
+    exe_suffix: &str,
+) -> Option<Check> {
+    let mut configured: Vec<(&str, &str)> = Vec::new();
+    if let Some(store) = config
+        .get("credsStore")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| valid_cred_helper_name(s))
+    {
+        configured.push(("credsStore", store));
+    }
+    if let Some(helpers) = config.get("credHelpers").and_then(Value::as_object) {
+        let mut names: Vec<&str> = helpers
+            .values()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| valid_cred_helper_name(s))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        for h in names {
+            if !configured.iter().any(|(_, existing)| *existing == h) {
+                configured.push(("credHelpers", h));
+            }
+        }
+    }
+    if configured.is_empty() {
+        return None;
+    }
+    let path_dirs: Vec<std::path::PathBuf> = path_var
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    for (field, name) in configured {
+        let (bin, candidates) = cred_helper_candidates(name, exe_suffix);
+        if path_dirs
+            .iter()
+            .any(|d| candidates.iter().any(|c| is_cred_helper_exe(&d.join(c))))
+        {
+            continue;
+        }
+        if let Some(kb) = kiri_bin
+            && candidates.iter().any(|c| is_cred_helper_exe(&kb.join(c)))
+        {
+            return Some(check(
+                "auth",
+                Status::Warn,
+                format!(
+                    "{field} `{name}` (`{bin}`) is in {}, not on PATH: open a new terminal or add it to PATH",
+                    kb.display()
+                ),
+            ));
+        }
+        if helper_matches_builtin(name, builtin_helper, exe_suffix) {
+            return Some(check(
+                "auth",
+                Status::Warn,
+                format!(
+                    "{field} `{name}` (`{bin}`) not found on PATH: run `kiri setup` or open Kiri once"
+                ),
+            ));
+        }
+        return Some(check(
+            "auth",
+            Status::Warn,
+            format!(
+                "{field} `{name}` (`{bin}`) not found on PATH: install `{bin}` or remove `{field}` from Docker config.json"
+            ),
+        ));
+    }
+    None
+}
+
+fn abs_env_dir(var: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn cred_helper_check() -> Option<Check> {
+    let docker_dir = abs_env_dir("DOCKER_CONFIG").or_else(|| {
+        #[cfg(windows)]
+        let home = abs_env_dir("USERPROFILE");
+        #[cfg(not(windows))]
+        let home = abs_env_dir("HOME");
+        home.map(|h| h.join(".docker"))
+    })?;
+    let bytes = std::fs::read(docker_dir.join("config.json")).ok()?;
+    let text = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).ok()?;
+    let config: Value = serde_json::from_str(text).ok()?;
+    let kiri_bin = {
+        #[cfg(windows)]
+        {
+            abs_env_dir("LOCALAPPDATA").map(|d| d.join("Kiri").join("bin"))
+        }
+        #[cfg(not(windows))]
+        {
+            abs_env_dir("HOME").map(|h| h.join(crate::flavor::STATE.get()).join("bin"))
+        }
+    };
+    let builtin = if cfg!(target_os = "macos") {
+        Some("osxkeychain")
+    } else if cfg!(windows) {
+        Some("wincred")
+    } else {
+        None
+    };
+    cred_helper_check_in(
+        &config,
+        std::env::var_os("PATH").as_deref(),
+        kiri_bin.as_deref(),
+        builtin,
+        std::env::consts::EXE_SUFFIX,
+    )
 }
 
 #[cfg(test)]
@@ -929,6 +1185,56 @@ mod tests {
     }
 
     #[test]
+    fn nested_virtualization_doctor_check_covers_configured_unsupported_and_pending() {
+        assert_eq!(nested_virtualization_check(&ok(json!({}))), None);
+        assert_eq!(
+            nested_virtualization_check(&ok(json!({
+                "KiriNestedVirtualizationConfigured": false,
+                "KiriNestedVirtualizationSupported": true,
+            }))),
+            None
+        );
+        let unsupported = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": false,
+            "KiriNestedVirtualizationReason": "requires Apple M3 or newer and macOS 15 or newer",
+        })))
+        .unwrap();
+        assert_eq!(unsupported.status, Status::Warn);
+        assert!(unsupported.detail.contains("unsupported on this Mac"), "{}", unsupported.detail);
+
+        let pending = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": true,
+            "KiriVmAwake": true,
+            "KiriNestedVirtualization": false,
+        })))
+        .unwrap();
+        assert_eq!(pending.status, Status::Warn);
+        assert!(pending.detail.contains("restart Kiri"), "{}", pending.detail);
+
+        let active = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": true,
+            "KiriVmAwake": true,
+            "KiriNestedVirtualization": true,
+        })))
+        .unwrap();
+        assert_eq!(active.status, Status::Ok);
+        assert!(active.detail.contains("/dev/kvm"), "{}", active.detail);
+
+        let asleep = nested_virtualization_check(&ok(json!({
+            "KiriNestedVirtualizationConfigured": true,
+            "KiriNestedVirtualizationSupported": true,
+            "KiriVmAwake": false,
+            "KiriNestedVirtualization": false,
+        })))
+        .unwrap();
+        assert_eq!(asleep.status, Status::Ok);
+        assert!(asleep.detail.contains("next VM start"), "{}", asleep.detail);
+    }
+
+    #[test]
     fn docker_is_ok_only_at_this_kiri_and_its_advice_fits_the_case() {
         let ctx = CONTEXT.get();
         let kiri = Reached::Server("Kiri".into());
@@ -1025,6 +1331,35 @@ mod tests {
             )
             .detail
             .starts_with("`docker` got no answer in 10 s")
+        );
+    }
+
+    #[test]
+    fn wsl_docker_is_not_sent_to_the_windows_named_pipe_context() {
+        let ctx = CONTEXT.get();
+        let pipe = format!("npipe:////./pipe/{ctx}");
+        #[cfg(unix)]
+        assert_eq!(ours_unix(&pipe), Some(false));
+        let (create, pin) = ("create", "export DOCKER_HOST=unix:///run/kiri/docker.sock");
+        assert_eq!(context_fix(Some(Some(false)), create, pin), pin);
+        assert_eq!(
+            context_fix(Some(None), create, pin),
+            format!("docker context use {ctx}")
+        );
+        assert_eq!(context_fix(None, create, pin), create);
+        // Already on that context: it's the context that's wrong, not the engine.
+        let on_pipe = docker_verdict(
+            &Reached::Failed,
+            "Cannot connect",
+            Some(ctx),
+            Some(&pipe),
+            None,
+            Some(false),
+            pin,
+        );
+        assert_eq!(
+            on_pipe.detail,
+            format!("`docker` reaches no engine (context `{ctx}`): Cannot connect; {pin}")
         );
     }
 
@@ -1162,6 +1497,137 @@ mod tests {
         assert_eq!(j["checks"][1]["name"], "ui");
         assert_eq!(j["checks"][1]["status"], "warn");
         assert!(render(&checks).contains("fc-cache -rf"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cred_helper_check_warns_when_helper_missing_from_path() {
+        let dir = std::env::temp_dir().join(format!("kiri-doc-cred-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path_dir = dir.join("path");
+        let kiri_bin = dir.join("kiri-bin");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&kiri_bin).unwrap();
+
+        let make_exe = |p: &std::path::Path| {
+            std::fs::write(p, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+
+        // No credsStore -> silent (None).
+        assert_eq!(
+            cred_helper_check_in(&json!({}), Some(path_dir.as_os_str()), Some(&kiri_bin), Some("osxkeychain"), ""),
+            None
+        );
+
+        // Builtin credsStore missing everywhere -> suggests `kiri setup`.
+        let missing = cred_helper_check_in(
+            &json!({"credsStore": "osxkeychain"}),
+            Some(path_dir.as_os_str()),
+            Some(&kiri_bin),
+            Some("osxkeychain"),
+            "",
+        )
+        .expect("should warn when builtin helper is missing");
+        assert_eq!(missing.name, "auth");
+        assert_eq!(missing.status, Status::Warn);
+        assert!(missing.detail.contains("kiri setup"), "{}", missing.detail);
+
+        // Helper present in ~/.kiri/bin but not on PATH -> tells user to add it or open a new terminal.
+        make_exe(&kiri_bin.join("docker-credential-osxkeychain"));
+        let off_path = cred_helper_check_in(
+            &json!({"credsStore": "osxkeychain"}),
+            Some(path_dir.as_os_str()),
+            Some(&kiri_bin),
+            Some("osxkeychain"),
+            "",
+        )
+        .expect("should warn when helper is only in kiri_bin");
+        assert_eq!(off_path.status, Status::Warn);
+        assert!(off_path.detail.contains("not on PATH"), "{}", off_path.detail);
+
+        // Helper on PATH -> silent (None).
+        let full_path = std::env::join_paths([&path_dir, &kiri_bin]).unwrap();
+        assert_eq!(
+            cred_helper_check_in(
+                &json!({"credsStore": "osxkeychain"}),
+                Some(full_path.as_os_str()),
+                Some(&kiri_bin),
+                Some("osxkeychain"),
+                ""
+            ),
+            None
+        );
+
+        // External missing helper (e.g. Docker Desktop leftover `desktop`) -> actionable warning.
+        let external = cred_helper_check_in(
+            &json!({"credsStore": "desktop"}),
+            Some(full_path.as_os_str()),
+            Some(&kiri_bin),
+            Some("osxkeychain"),
+            "",
+        )
+        .expect("should warn for missing external helper");
+        assert!(external.detail.contains("docker-credential-desktop"), "{}", external.detail);
+
+        // Path traversal in credsStore is ignored safely.
+        assert_eq!(
+            cred_helper_check_in(
+                &json!({"credsStore": "../evil"}),
+                Some(path_dir.as_os_str()),
+                Some(&kiri_bin),
+                Some("osxkeychain"),
+                ""
+            ),
+            None
+        );
+
+        // Windows: `.exe` is not double-appended (any casing), and `.cmd` helpers (like gcloud) are found.
+        for cfg_name in ["wincred.exe", "wincred.Exe"] {
+            let win_missing = cred_helper_check_in(
+                &json!({"credsStore": cfg_name}),
+                Some(path_dir.as_os_str()),
+                Some(&kiri_bin),
+                Some("wincred"),
+                ".exe",
+            )
+            .expect("should warn for missing wincred");
+            assert!(
+                !win_missing.detail.to_ascii_lowercase().contains(".exe.exe"),
+                "must not double-append .exe: {}",
+                win_missing.detail
+            );
+            assert!(win_missing.detail.contains("kiri setup"), "{}", win_missing.detail);
+        }
+
+        make_exe(&path_dir.join("docker-credential-wincred.exe"));
+        assert_eq!(
+            cred_helper_check_in(
+                &json!({"credsStore": "wincred.exe"}),
+                Some(path_dir.as_os_str()),
+                Some(&kiri_bin),
+                Some("wincred"),
+                ".exe"
+            ),
+            None
+        );
+
+        make_exe(&path_dir.join("docker-credential-gcloud.cmd"));
+        assert_eq!(
+            cred_helper_check_in(
+                &json!({"credHelpers": {"gcr.io": "gcloud"}}),
+                Some(path_dir.as_os_str()),
+                Some(&kiri_bin),
+                Some("wincred"),
+                ".exe"
+            ),
+            None
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

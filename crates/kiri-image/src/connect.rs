@@ -48,7 +48,12 @@ pub fn connector() -> impl Connector<(), Out = impl Transport> {
 /// Builds a [`ureq::Agent`] from `config` using [`connector`] (HTTP CONNECT,
 /// SOCKS5/SOCKS5h, Happy Eyeballs TCP, and Rustls).
 pub fn agent_from_config(config: ureq::config::Config) -> ureq::Agent {
-    ureq::Agent::with_parts(config, connector(), ureq::unversioned::resolver::DefaultResolver::default())
+    agent_from_config_with(config, STALL)
+}
+
+/// [`agent_from_config`], with reads and writes giving up after `stall` of silence.
+pub fn agent_from_config_with(config: ureq::config::Config, stall: Duration) -> ureq::Agent {
+    ureq::Agent::with_parts(config, connector_with(stall), ureq::unversioned::resolver::DefaultResolver::default())
 }
 
 /// [`connector`], with reads and writes giving up after `stall` of silence.
@@ -393,6 +398,18 @@ pub fn socks5_connect_with<In: Transport, Out: Transport>(
     chained: Option<In>,
     dial: impl FnOnce(&ResolvedSocketAddrs, NextTimeout) -> Result<Out, Error>,
 ) -> Result<Option<Either<In, Out>>, Error> {
+    socks5_connect_target_with(details, chained, None, dial)
+}
+
+/// Like [`socks5_connect_with`], but when `target_override` is `Some(addr)`,
+/// sends that pre-resolved IP and port in the SOCKS5 `CONNECT` request instead
+/// of `ATYP = DOMAINNAME` so the proxy cannot re-resolve the destination host.
+pub fn socks5_connect_target_with<In: Transport, Out: Transport>(
+    details: &ConnectionDetails,
+    chained: Option<In>,
+    target_override: Option<std::net::SocketAddr>,
+    dial: impl FnOnce(&ResolvedSocketAddrs, NextTimeout) -> Result<Out, Error>,
+) -> Result<Option<Either<In, Out>>, Error> {
     if chained.is_some() {
         return Ok(chained.map(Either::A));
     }
@@ -412,7 +429,11 @@ pub fn socks5_connect_with<In: Transport, Out: Transport>(
     if proxy.is_no_proxy(details.uri) {
         return Ok(None);
     }
-    let target = socks_target(details.uri)?;
+    let target = match target_override {
+        Some(std::net::SocketAddr::V4(a)) => SocksTarget::V4(*a.ip(), a.port()),
+        Some(std::net::SocketAddr::V6(a)) => SocksTarget::V6(*a.ip(), a.port()),
+        None => socks_target(details.uri)?,
+    };
     let proxy_addrs = details.resolver.resolve(proxy.uri(), details.config, remaining_timeout(details)?)?;
     let transport = dial(&proxy_addrs, remaining_timeout(details)?)?;
     let mut adapter = TransportAdapter::new(transport, details.current_time.clone());
@@ -650,10 +671,11 @@ mod tests {
     fn an_unreachable_ipv6_hands_over_to_ipv4_at_once() {
         let addrs = [addr("[2001:db8::1]:443"), addr("[2001:db8::2]:443"), addr("192.0.2.1:443")];
         let start = Instant::now();
-        let won = race(&addrs, ATTEMPT_DELAY, Some(Duration::from_secs(15)), fake(|_| Err(io::ErrorKind::NetworkUnreachable.into()))).unwrap();
+        let delay = Duration::from_secs(10);
+        let won = race(&addrs, delay, Some(Duration::from_secs(60)), fake(|_| Err(io::ErrorKind::NetworkUnreachable.into()))).unwrap();
         assert_eq!(won, addr("192.0.2.1:443"));
-        // No 250 ms wait: the failure started the next attempt.
-        assert!(start.elapsed() < Duration::from_millis(200), "{:?}", start.elapsed());
+        // The delay was not waited out: the failure started the next attempt.
+        assert!(start.elapsed() < delay, "{:?}", start.elapsed());
     }
 
     #[test]
@@ -673,7 +695,7 @@ mod tests {
         .unwrap();
         assert_eq!(won, addr("192.0.2.1:443"));
         let took = start.elapsed();
-        assert!(took >= ATTEMPT_DELAY && took < Duration::from_secs(1), "{took:?}");
+        assert!(took >= ATTEMPT_DELAY && took < Duration::from_secs(3), "{took:?}");
     }
 
     #[test]

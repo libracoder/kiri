@@ -331,7 +331,11 @@ fn distro_unix_source(
     wsl: Option<&Wsl>,
 ) -> Result<String, Error> {
     let cleaned = clean(src);
-    if ENGINE_SOCKS.contains(&cleaned.as_str()) || is_wsl_engine_socket(&cleaned) || cleaned == SSH_AGENT_SOCK {
+    if ENGINE_SOCKS.contains(&cleaned.as_str())
+        || is_wsl_engine_socket(&cleaned)
+        || cleaned == SSH_AGENT_SOCK
+        || cleaned == HOST_BRIDGE_SOCK
+    {
         return Ok(cleaned);
     }
     if cleaned == distro_root || cleaned.strip_prefix(distro_root).is_some_and(|r| r.starts_with('/')) {
@@ -344,6 +348,7 @@ fn distro_unix_source(
     if ENGINE_SOCKS.contains(&lex.as_str())
         || is_wsl_engine_socket(&lex)
         || lex == SSH_AGENT_SOCK
+        || lex == HOST_BRIDGE_SOCK
         || lex == "/sys"
         || lex.starts_with("/sys/")
     {
@@ -486,7 +491,12 @@ pub fn source_with_roots(src: &str, wsl: &Wsl, distro_root: impl Fn(&str) -> Opt
         }
         return Ok(clean(&format!("/{inner}")));
     }
-    if host == "." && path.eq_ignore_ascii_case("pipe/docker_engine") {
+    let own_pipe = format!("pipe/{}", crate::flavor::CONTEXT);
+    if host == "."
+        && (path.eq_ignore_ascii_case("pipe/docker_engine")
+            || path.eq_ignore_ascii_case("pipe/kiri")
+            || path.eq_ignore_ascii_case(&own_pipe))
+    {
         return Ok("/var/run/docker.sock".to_owned());
     }
     // `//var/run/docker.sock`: a doubled slash, not a server.
@@ -553,8 +563,7 @@ fn clean(p: &str) -> String {
 
 /// Where a container that mounts the engine's socket is given one in the
 /// VM: the agent relays it to the daemon (crates/kiri-init/src/linux/relay.rs).
-#[cfg(target_os = "macos")]
-const VM_ENGINE_SOCK: &str = "/run/host-services/docker.sock";
+pub(super) const VM_ENGINE_SOCK: &str = "/run/host-services/docker.sock";
 
 /// The paths clients mean as "the engine" when they mount it into a
 /// container: Docker's own, and on the Mac the socket the client was given
@@ -562,6 +571,7 @@ const VM_ENGINE_SOCK: &str = "/run/host-services/docker.sock";
 /// mounts into Ryuk).
 const ENGINE_SOCKS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock", "/private/var/run/docker.sock"];
 const SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
+const HOST_BRIDGE_SOCK: &str = kiri_proto::HOST_BRIDGE_SOCK;
 
 /// Where a path really is: its links followed, and the file it leads to
 /// as device and inode, which also matches a hard link or another mount of
@@ -589,12 +599,12 @@ pub fn real(p: &str) -> Option<Real> {
 
 /// What to mount for a bind of `src`, when it is the engine's socket. On a
 /// Mac the VM's relay to this daemon, as Docker Desktop and OrbStack give
-/// the VM's engine. On a Linux host (and WSL) the socket Kiri gives
-/// containers (caller.rs) for a path that is Kiri's socket, by any name,
-/// link or hard link (the package's `/var/run/docker.sock` link among
-/// them), and for a missing `/var/run/docker.sock` rather than a new empty
-/// directory. Another engine's socket at that path (Docker's own) is
-/// mounted as it is.
+/// the VM's engine. On a Linux host the socket Kiri gives containers
+/// (caller.rs) for a path that is Kiri's socket, by any name, link or hard
+/// link (the package's `/var/run/docker.sock` link among them), and for a
+/// missing `/var/run/docker.sock` rather than a new empty directory. Another
+/// engine's socket at that path (Docker's own) is mounted as it is on plain
+/// Linux (see [`engine_socket_for_container`] for WSL and Ryuk handling).
 pub fn engine_socket(src: &str) -> Option<String> {
     let own = super::socket_path().ok()?;
     let own = own.to_string_lossy();
@@ -611,13 +621,17 @@ pub fn engine_socket(src: &str) -> Option<String> {
     containerd_socket_for(src, &ctrd.to_string_lossy(), |p| Path::new(p).exists())
 }
 
-/// [`engine_socket`] for a create request that arrived from `wsl_distro`:
-/// inside an integrated WSL distro, `/var/run/docker.sock` (and `/run/docker.sock`)
-/// refers to Kiri's engine socket regardless of whether the host or engine
-/// distro has another socket at `/var/run/docker.sock`.
-pub fn engine_socket_for_distro(src: &str, wsl_distro: Option<&str>) -> Option<String> {
-    if wsl_distro.is_some() {
-        let text = clean(src);
+/// [`engine_socket`] for a container create request:
+/// - Inside WSL (from the Windows named pipe OR an integrated WSL distro),
+///   `/var/run/docker.sock` and `/run/docker.sock` always resolve to Kiri's
+///   container-facing socket even if Docker CE has its own socket in the distro.
+/// - On plain Linux, Testcontainers' Ryuk container (`is_ryuk`) mounting
+///   `/var/run/docker.sock` or `/run/docker.sock` always receives Kiri's socket
+///   so cleanup targets Kiri instead of a side-by-side Docker CE daemon; for
+///   other containers mounting a foreign socket, logs a warning and preserves it.
+pub fn engine_socket_for_container(src: &str, wsl_distro: Option<&str>, is_ryuk: bool) -> Option<String> {
+    let text = clean(src);
+    if wsl_distro.is_some() || wsl().is_some() {
         if ENGINE_SOCKS.contains(&text.as_str()) || is_wsl_engine_socket(&text) {
             let own = super::socket_path().ok()?;
             #[cfg(target_os = "macos")]
@@ -629,7 +643,24 @@ pub fn engine_socket_for_distro(src: &str, wsl_distro: Option<&str>) -> Option<S
             return Some(super::caller::container_socket(&own).to_string_lossy().into_owned());
         }
     }
-    engine_socket(src)
+    if let Some(s) = engine_socket(src) {
+        return Some(s);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = is_ryuk;
+    #[cfg(not(target_os = "macos"))]
+    if ENGINE_SOCKS.contains(&text.as_str()) {
+        if is_ryuk {
+            let own = super::socket_path().ok()?;
+            return Some(super::caller::container_socket(&own).to_string_lossy().into_owned());
+        }
+        crate::diag::warn!(
+            "container mounts a non-Kiri Docker socket",
+            source = src,
+            hint = "pass Kiri's socket path directly to talk to Kiri from inside the container"
+        );
+    }
+    None
 }
 
 /// Whether a bind of `src` is of containerd's socket (see `engine_socket`).
@@ -680,7 +711,12 @@ fn engine_socket_with_alias(src: &str, own: &str, alias: Option<&str>, resolve: 
         || found.as_ref().is_some_and(|r| is_wsl_engine_socket(&r.path));
     #[cfg(target_os = "macos")]
     {
-        let named = ENGINE_SOCKS.contains(&text.as_str()) || found.as_ref().is_some_and(|r| ENGINE_SOCKS.contains(&r.path.as_str()));
+        let desktop_sock = std::env::var_os("HOME")
+            .map(|h| clean(&format!("{}/.docker/run/docker.sock", Path::new(&h).display())));
+        let is_missing_desktop_sock = found.is_none() && desktop_sock.as_deref().is_some_and(|p| text == p);
+        let named = ENGINE_SOCKS.contains(&text.as_str())
+            || found.as_ref().is_some_and(|r| ENGINE_SOCKS.contains(&r.path.as_str()))
+            || is_missing_desktop_sock;
         (is_own || named || matches_text(own) || alias.is_some_and(matches_text)).then(|| VM_ENGINE_SOCK.to_owned())
     }
     #[cfg(not(target_os = "macos"))]
@@ -865,6 +901,9 @@ mod tests {
         assert_eq!(ok(r"\\wsl.localhost\Kiri\home\me\:/app:ro"), t("/home/me", "/app", "ro"));
         assert_eq!(ok("//wsl.localhost/kiri/srv:/srv"), t("/srv", "/srv", ""));
         assert_eq!(ok(r"\\.\pipe\docker_engine:/var/run/docker.sock"), t("/var/run/docker.sock", "/var/run/docker.sock", ""));
+        assert_eq!(ok(r"\\.\pipe\kiri:/var/run/docker.sock"), t("/var/run/docker.sock", "/var/run/docker.sock", ""));
+        assert_eq!(ok("//./pipe/kiri:/var/run/docker.sock:ro"), t("/var/run/docker.sock", "/var/run/docker.sock", "ro"));
+        assert_eq!(ok(r"\\.\pipe\KIRI:/var/run/docker.sock"), t("/var/run/docker.sock", "/var/run/docker.sock", ""));
         assert_eq!(ok("//var/run/docker.sock:/var/run/docker.sock:rw"), t("/var/run/docker.sock", "/var/run/docker.sock", "rw"));
         // Distro unknown: taken as Kiri's own.
         let any = Wsl { root: "/mnt/".into(), distro: None };
@@ -1034,6 +1073,10 @@ mod tests {
         assert_eq!(
             split_for("/run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock", Some(&w), Some("Ubuntu"), false).unwrap(),
             t("/run/host-services/ssh-auth.sock", "/run/host-services/ssh-auth.sock", "")
+        );
+        assert_eq!(
+            split_for("/run/host-services/host-bridge.sock:/run/host-services/host-bridge.sock", Some(&w), Some("Ubuntu"), false).unwrap(),
+            t("/run/host-services/host-bridge.sock", "/run/host-services/host-bridge.sock", "")
         );
         assert_eq!(
             split_for("/sys/fs/cgroup:/sys/fs/cgroup", Some(&w), Some("Ubuntu"), false).unwrap(),
@@ -1210,5 +1253,27 @@ mod tests {
         assert_eq!(followed("/loop"), None);
         assert_eq!(resolve_in_root(&root.join("missing"), "/etc/../x").unwrap(), ("/x".to_owned(), false));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_socket_for_container_resolves_wsl_ryuk_and_missing_desktop_sock() {
+        let mapped = engine_socket_for_container("/var/run/docker.sock", Some("Ubuntu"), false)
+            .expect("WSL distro /var/run/docker.sock must map to Kiri's container socket");
+        let ryuk_mapped = engine_socket_for_container("/run/docker.sock", None, true);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(mapped, VM_ENGINE_SOCK);
+            assert_eq!(ryuk_mapped.as_deref(), Some(VM_ENGINE_SOCK));
+            if let Ok(home) = std::env::var("HOME") {
+                let missing = format!("{home}/.docker/run/docker.sock");
+                if !Path::new(&missing).exists() {
+                    assert_eq!(engine_socket(&missing).as_deref(), Some(VM_ENGINE_SOCK));
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(ryuk_mapped.as_deref(), Some(mapped.as_str()));
+        }
     }
 }

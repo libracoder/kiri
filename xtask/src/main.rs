@@ -1,7 +1,7 @@
 //! Build tasks for Kiri. Run with `cargo xtask <task>`.
 //!
-//!   guest    build kiri-init for the guest and pack guest/out/initramfs.cpio
-//!   kernel   build the guest kernel into guest/out/Image (needs a Docker engine)
+//!   guest    build kiri-init for the guest and pack initramfs.cpio + initramfs-box.cpio
+//!   kernel   build the engine and sandbox guest kernels into guest/out (needs a Docker engine)
 //!   disk     make the empty data disk template guest/out/data.img (needs a Docker engine)
 //!   host     build the `kiri` binary and sign it with the virtualization entitlement
 //!   app      host + target/Kiri.app: the guest, the icon and a bundled docker CLI,
@@ -103,6 +103,14 @@ impl Arch {
         match self {
             Arch::Arm64 => "Image",
             Arch::X86_64 => "bzImage",
+        }
+    }
+
+    /// Stripped sandbox kernel file in guest/out and in the app.
+    fn box_kernel(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "Image-box",
+            Arch::X86_64 => "bzImage-box",
         }
     }
 
@@ -256,11 +264,24 @@ fn guest(root: &Path, arch: Arch) -> io::Result<()> {
     cpio.char_dev("dev/console", 0o600, 5, 1);
     cpio.file("init", 0o755, &init);
     for (dest, bytes) in &tools {
-        cpio.file(dest, 0o755, bytes);
+        let mode = if dest.starts_with("etc/") { 0o644 } else { 0o755 };
+        cpio.file(dest, mode, bytes);
     }
     let path = arch.guest_out(root)?.join("initramfs.cpio");
     fs::write(&path, cpio.finish())?;
     println!("{} ({} KiB)", path.display(), fs::metadata(&path)?.len() / 1024);
+
+    // Minimal initramfs for `kiri box` sandboxes: `/init` only (no ext4 tools),
+    // saving ~3.5 MiB of initramfs unpacking and guest RAM per microVM.
+    let mut box_cpio = Cpio::default();
+    for dir in ["dev", "proc", "sys", "run", "tmp", "etc", "lib"] {
+        box_cpio.dir(dir);
+    }
+    box_cpio.char_dev("dev/console", 0o600, 5, 1);
+    box_cpio.file("init", 0o755, &init);
+    let box_path = arch.guest_out(root)?.join("initramfs-box.cpio");
+    fs::write(&box_path, box_cpio.finish())?;
+    println!("{} ({} KiB)", box_path.display(), fs::metadata(&box_path)?.len() / 1024);
     Ok(())
 }
 
@@ -1020,15 +1041,180 @@ fn unpack_forge_archive(archive: &Path, unpacked_dir: &Path) -> io::Result<PathB
     Ok(bin)
 }
 
-/// Downloads, SHA-256 verifies, and unpacks the pinned standalone `kiri-forge` release.
+/// Extracts a simple JSON string field value (e.g. `"version"` or `"sha256"`).
+fn json_string_field(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let after_key = json.split_once(&pat)?.1;
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+    let rest = after_colon.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn is_valid_forge_version(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.') && v.bytes().next().is_some_and(|b| b.is_ascii_digit())
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_forge_feed(json: &str) -> io::Result<(String, String)> {
+    let version = json_string_field(json, "version").filter(|v| is_valid_forge_version(v)).ok_or_else(|| io::Error::other("invalid version in kiri-forge feed"))?;
+    let sha = json_string_field(json, "sha256").map(|s| s.to_ascii_lowercase()).filter(|s| is_valid_sha256_hex(s)).ok_or_else(|| io::Error::other("invalid sha256 in kiri-forge feed"))?;
+    Ok((version, sha))
+}
+
+fn sha256sums_has_entry(sums: &str, filename: &str, expected_sha: &str) -> bool {
+    let want = format!("{expected_sha}  {filename}");
+    sums.lines().any(|line| line.trim_end_matches('\r') == want)
+}
+
+fn curl_text(url: &str) -> io::Result<String> {
+    let out = Command::new("curl")
+        .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--max-time", "15"])
+        .arg(url)
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("curl {url} failed: {}", out.status)));
+    }
+    String::from_utf8(out.stdout).map_err(|e| io::Error::other(format!("{url}: non-UTF-8 response: {e}")))
+}
+
+fn verify_forge_sums_signature(sums: &str, sums_asc: &str) -> io::Result<()> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let work = std::env::temp_dir().join(format!("kiri-forge-gpg-{}-{stamp}", std::process::id()));
+    let gnupg = work.join("gnupg");
+    fs::create_dir_all(&gnupg)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&gnupg, fs::Permissions::from_mode(0o700))?;
+    }
+    let cleanup = || { let _ = fs::remove_dir_all(&work); };
+    let key_path = work.join("kiri-archive-key.asc");
+    let sums_path = work.join("SHA256SUMS");
+    let asc_path = work.join("SHA256SUMS.asc");
+    if let Err(e) = fs::write(&key_path, cli_pins::KIRI_ARCHIVE_KEY_ASC).and_then(|()| fs::write(&sums_path, sums)).and_then(|()| fs::write(&asc_path, sums_asc)) {
+        cleanup();
+        return Err(e);
+    }
+    let imp = Command::new("gpg").env("GNUPGHOME", &gnupg).args(["--batch", "--quiet", "--import"]).arg(&key_path).output();
+    let imp = match imp {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            cleanup();
+            return Err(io::Error::other(format!("gpg --import failed: {}", String::from_utf8_lossy(&o.stderr).trim())));
+        }
+        Err(e) => {
+            cleanup();
+            return Err(io::Error::other(format!("gpg unavailable to verify SHA256SUMS.asc: {e}")));
+        }
+    };
+    let _ = imp;
+    let ver = Command::new("gpg").env("GNUPGHOME", &gnupg).args(["--batch", "--status-fd", "1", "--verify"]).arg(&asc_path).arg(&sums_path).output();
+    cleanup();
+    let ver = ver?;
+    let status_out = String::from_utf8_lossy(&ver.stdout);
+    let expected_prefix = format!("[GNUPG:] VALIDSIG {} ", cli_pins::KIRI_ARCHIVE_KEY_FP_HEX);
+    if !ver.status.success() || !status_out.lines().any(|l| l.starts_with(&expected_prefix)) {
+        return Err(io::Error::other(format!("OpenPGP verification failed for kiri-forge SHA256SUMS.asc: {}", String::from_utf8_lossy(&ver.stderr).trim())));
+    }
+    Ok(())
+}
+
+/// Compares two dotted numeric versions (e.g. `0.1.6` vs `0.1.10`) without lexicographic bugs.
+fn compare_dotted_version(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> Vec<u64> { s.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect() };
+    let (va, vb) = (parse(a), parse(b));
+    let n = va.len().max(vb.len());
+    for i in 0..n {
+        let (x, y) = (va.get(i).copied().unwrap_or(0), vb.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Resolves the latest signed `kiri-forge` release for `pair` (unless `KIRI_FORGE_PINNED=1`
+/// or `KIRI_FORGE_LATEST=0`), rejecting downgrades below the pinned version and falling back
+/// cleanly to the pinned version in `cli_pins.rs` when offline unless `KIRI_FORGE_LATEST=1`
+/// was explicitly required.
+fn resolve_latest_forge(pair: &str, pin: (&str, &str)) -> io::Result<(String, String)> {
+    let pinned_only = matches!(std::env::var("KIRI_FORGE_PINNED").as_deref(), Ok("1" | "true" | "yes"))
+        || matches!(std::env::var("KIRI_FORGE_LATEST").as_deref(), Ok("0" | "false" | "no"));
+    if pinned_only {
+        return Ok((pin.0.to_owned(), pin.1.to_owned()));
+    }
+    let require_latest = matches!(std::env::var("KIRI_FORGE_LATEST").as_deref(), Ok("1" | "true" | "yes"));
+    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let feed_url = format!("{}?v={epoch}", cli_pins::forge_latest_feed_url(pair));
+    let fetched = (|| -> io::Result<(String, String)> {
+        let feed = curl_text(&feed_url)?;
+        let (version, sha) = parse_forge_feed(&feed)?;
+        match compare_dotted_version(&version, pin.0) {
+            std::cmp::Ordering::Less => {
+                return Err(io::Error::other(format!(
+                    "feed version {version} for kiri-forge ({pair}) is older than pinned {}",
+                    pin.0
+                )));
+            }
+            std::cmp::Ordering::Equal => {
+                if sha != pin.1 {
+                    return Err(io::Error::other(format!(
+                        "feed sha256 {sha} for kiri-forge {version} ({pair}) disagrees with pinned {}",
+                        pin.1
+                    )));
+                }
+                return Ok((version, sha));
+            }
+            std::cmp::Ordering::Greater => {}
+        }
+        let archive_name = cli_pins::forge_archive_name(&version, pair);
+        let sums = curl_text(&format!("https://download.runkiri.com/forge/{version}/SHA256SUMS"))?;
+        let sums_asc = curl_text(&format!("https://download.runkiri.com/forge/{version}/SHA256SUMS.asc"))?;
+        verify_forge_sums_signature(&sums, &sums_asc)?;
+        if !sha256sums_has_entry(&sums, &archive_name, &sha) {
+            return Err(io::Error::other(format!("forge {version} SHA256SUMS has no matching entry for {archive_name}")));
+        }
+        Ok((version, sha))
+    })();
+    match fetched {
+        Ok(resolved) => Ok(resolved),
+        Err(e) if !require_latest => {
+            eprintln!("note: could not resolve latest kiri-forge for {pair} ({e}); using pinned {}", pin.0);
+            Ok((pin.0.to_owned(), pin.1.to_owned()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Downloads, SHA-256 verifies, and unpacks the latest signed (or pinned) standalone `kiri-forge` release.
+/// If a newer release resolves but its archive download fails, falls back to the pinned release
+/// (including any cached pinned archive) unless `KIRI_FORGE_LATEST=1` was explicitly required.
 fn ensure_pinned_forge(root: &Path, pair: &str, pin: (&str, &str)) -> io::Result<PathBuf> {
-    let (version, want_sha) = pin;
+    let require_latest = matches!(std::env::var("KIRI_FORGE_LATEST").as_deref(), Ok("1" | "true" | "yes"));
+    let (version, want_sha) = resolve_latest_forge(pair, pin)?;
     let cache = shared_cli_cache(root);
-    let archive_name = cli_pins::forge_archive_name(version, pair);
-    let tgz = fetch(&cache, &archive_name, &cli_pins::forge_url(version, pair))?;
-    verify(&tgz, want_sha)?;
     let unpacked = root.join(format!("target/cli-unpacked/forge-{pair}"));
-    unpack_forge_archive(&tgz, &unpacked)
+    let fetch_and_unpack = |ver: &str, sha: &str| -> io::Result<PathBuf> {
+        let archive_name = cli_pins::forge_archive_name(ver, pair);
+        let tgz = fetch(&cache, &archive_name, &cli_pins::forge_url(ver, pair))?;
+        verify(&tgz, sha)?;
+        unpack_forge_archive(&tgz, &unpacked)
+    };
+    match fetch_and_unpack(&version, &want_sha) {
+        Ok(p) => Ok(p),
+        Err(e) if !require_latest && version != pin.0 => {
+            eprintln!(
+                "note: could not download/verify kiri-forge {version} for {pair} ({e}); falling back to pinned {}",
+                pin.0
+            );
+            fetch_and_unpack(pin.0, pin.1)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// target/Kiri.app, signed with the virtualization entitlement. `lite`:
@@ -1059,8 +1245,12 @@ fn app(root: &Path, arch: Arch, lite: bool, profile: Profile) -> io::Result<Path
     fs::copy(root.join("NOTICE"), res.join("NOTICE"))?;
     fs::copy(root.join("guest/kernel/SOURCE_OFFER.md"), res.join("KERNEL_SOURCE_OFFER.md"))?;
     let out = arch.guest_out(root)?;
-    for f in [arch.kernel(), "initramfs.cpio"] {
+    for f in [arch.kernel(), "initramfs.cpio", "initramfs-box.cpio"] {
         fs::copy(out.join(f), res.join("guest").join(f))?;
+    }
+    let box_kernel = out.join(arch.box_kernel());
+    if box_kernel.is_file() {
+        fs::copy(&box_kernel, res.join("guest").join(arch.box_kernel()))?;
     }
     // The disk template is 64 GiB sparse. Packed as a sparse tarball it is a
     // few hundred KB, and zips, notarization and downloads never see the
@@ -1591,19 +1781,36 @@ mod tests {
     #[test]
     fn pinned_forge_urls_and_checksums_cover_all_targets() {
         let cases = [
-            ("darwin-arm64", cli_pins::FORGE_DARWIN_ARM64, "4adf4d9d83c18d215920472f382714bd8b70d7d98c65431609eb92343ce8f89d"),
-            ("darwin-x86_64", cli_pins::FORGE_DARWIN_X86_64, "a86c30b349ca3e3be6fed2bcbf4f95a0cc464cf5372b0772a74e4b9858a85925"),
-            ("linux-aarch64", cli_pins::FORGE_LINUX_AARCH64, "93c9314e678a431f8c911bfcdd9fd6ad143089292e3d2357b6136debb472bfa9"),
-            ("linux-x86_64", cli_pins::FORGE_LINUX_X86_64, "b8da0457c4dc5a3d794327e71e8974d0600aa0e225f66ed68c28dc590dbf7ae7"),
+            ("darwin-arm64", cli_pins::FORGE_DARWIN_ARM64, "aef0909a41c80cea831b45bddeb4a225d86a131e698d4c0d475d1ee10433f456"),
+            ("darwin-x86_64", cli_pins::FORGE_DARWIN_X86_64, "319ae72f92aea0b1c88bf73733fa80dcacc2a5ce2156525c1bf0e969cd28971d"),
+            ("linux-aarch64", cli_pins::FORGE_LINUX_AARCH64, "04c97aedc68c94183b2f645bde1f6a26cec7d0949ee116553a7cceac53d3acfe"),
+            ("linux-x86_64", cli_pins::FORGE_LINUX_X86_64, "fbfc17155766f38ad2f2769f1d87618e65c68352dad9b02bc264d495ed25ab87"),
         ];
         for (pair, (ver, sum), want_sum) in cases {
-            assert_eq!(ver, "0.1.1");
+            assert_eq!(ver, "0.1.6");
             assert_eq!(sum, want_sum);
             assert_eq!(
                 cli_pins::forge_url(ver, pair),
-                format!("https://download.runkiri.com/forge/0.1.1/kiri-forge-0.1.1-{pair}.tar.gz")
+                format!("https://download.runkiri.com/forge/0.1.6/kiri-forge-0.1.6-{pair}.tar.gz")
+            );
+            assert_eq!(
+                cli_pins::forge_latest_feed_url(pair),
+                format!("https://download.runkiri.com/latest-forge-{pair}.json")
             );
         }
+    }
+
+    #[test]
+    fn parse_forge_feed_and_sha256sums_matching() {
+        let feed = r#"{"version":"0.1.6","url":"https://download.runkiri.com/forge/0.1.6/kiri-forge-0.1.6-darwin-arm64.tar.gz","sha256":"AEF0909A41C80CEA831B45BDDEB4A225D86A131E698D4C0D475D1EE10433F456"}"#;
+        let (v, sha) = parse_forge_feed(feed).unwrap();
+        assert_eq!(v, "0.1.6");
+        assert_eq!(sha, "aef0909a41c80cea831b45bddeb4a225d86a131e698d4c0d475d1ee10433f456");
+        let sums = "aef0909a41c80cea831b45bddeb4a225d86a131e698d4c0d475d1ee10433f456  kiri-forge-0.1.6-darwin-arm64.tar.gz\r\n";
+        assert!(sha256sums_has_entry(sums, "kiri-forge-0.1.6-darwin-arm64.tar.gz", &sha));
+        assert!(!sha256sums_has_entry(sums, "kiri-forge-0.1.6-darwin-x86_64.tar.gz", &sha));
+        assert!(parse_forge_feed(r#"{"version":"../bad","sha256":"aef0909a41c80cea831b45bddeb4a225d86a131e698d4c0d475d1ee10433f456"}"#).is_err());
+        assert!(parse_forge_feed(r#"{"version":"0.1.6","sha256":"short"}"#).is_err());
     }
 
     #[test]
@@ -1651,6 +1858,8 @@ mod tests {
                 }
             }
             assert!(dests.contains(&"sbin/e2fsck"));
+            assert!(dests.contains(&"sbin/mke2fs"));
+            assert!(dests.contains(&"etc/mke2fs.conf"));
             assert!(dests.contains(&"sbin/resize2fs"));
         }
 
@@ -1709,5 +1918,16 @@ mod tests {
         let non_test_src = include_str!("main.rs").split("#[cfg(test)]").next().unwrap();
         assert!(non_test_src.contains("<key>LSMinimumSystemVersion</key><string>{MACOS_MIN_VERSION}</string>"));
         assert!(non_test_src.contains("build.env(\"MACOSX_DEPLOYMENT_TARGET\", MACOS_MIN_VERSION)"));
+    }
+
+    #[test]
+    fn dotted_version_comparison_prevents_downgrades() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_dotted_version("0.1.5", "0.1.6"), Ordering::Less);
+        assert_eq!(compare_dotted_version("0.1.6", "0.1.6"), Ordering::Equal);
+        assert_eq!(compare_dotted_version("0.1.10", "0.1.6"), Ordering::Greater);
+        assert_eq!(compare_dotted_version("0.2.0", "0.1.99"), Ordering::Greater);
+        assert_eq!(compare_dotted_version("0.1.6", "0.1.6.0"), Ordering::Equal);
+        assert_eq!(compare_dotted_version("0.1.6.1", "0.1.6"), Ordering::Greater);
     }
 }

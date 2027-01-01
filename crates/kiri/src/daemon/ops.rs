@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::api::{Next, copy_error, error, filters, guest_frame, reply};
+use super::api::{Next, copy_error, error, filters, guest_frame, parse_platform_query, reply};
 use super::caller::Caller;
 use super::engine::{Engine, Error, Status};
 use super::http::{self, Request};
@@ -41,7 +41,14 @@ pub fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixS
                     ("GET", "top") => reply(w, top(req, engine, id), 200),
                     ("POST", "pause") => reply(w, engine.pause(id, true).map(|()| Value::Null), 204),
                     ("POST", "unpause") => reply(w, engine.pause(id, false).map(|()| Value::Null), 204),
-                    ("POST", "rename") => reply(w, engine.rename(id, req.query("name").unwrap_or_default()).map(|()| Value::Null), 204),
+                    ("POST", "rename") => {
+                        let new_name = req.query("name").unwrap_or_default();
+                        if *caller != Caller::Host && new_name.trim_start_matches('/').starts_with("machine-") {
+                            reply(w, Err(Error::Forbidden("only host callers may rename containers to machine-*".into())), 204)
+                        } else {
+                            reply(w, engine.rename(id, new_name).map(|()| Value::Null), 204)
+                        }
+                    }
                     ("POST", "update") => reply(w, update(req, engine, id), 200),
                     ("GET", "changes") => reply(w, changes(engine, id), 200),
                     ("GET", "export") => export(engine, id, caller, w),
@@ -50,7 +57,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixS
             }
             if let Some(rest) = p.strip_prefix("/images/") {
                 if let (Some(name), "GET") = (rest.strip_suffix("/history"), m) {
-                    return Some(reply(w, history(engine, name), 200));
+                    return Some(reply(w, history(req, engine, name), 200));
                 }
                 return None;
             }
@@ -136,8 +143,13 @@ fn stats(req: &Request, engine: &Engine, key: &str, w: &mut UnixStream) -> io::R
     http::chunk(w, format!("{}\n", stats_json(&id, &name, &prev, None, ceiling)).as_bytes())?;
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        // A stopped container ends the stream; a gone client ends the write.
-        let Ok((_, _, now)) = engine.stats(&id) else { break };
+        // A transient guest timeout or backpressure skips one sample; a
+        // stopped container ends the stream; a gone client ends the write.
+        let now = match engine.stats(&id) {
+            Ok((_, _, now)) => now,
+            Err(Error::Io(e)) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => continue,
+            Err(_) => break,
+        };
         http::chunk(w, format!("{}\n", stats_json(&id, &name, &now, Some(&prev), ceiling)).as_bytes())?;
         prev = now;
     }
@@ -710,8 +722,11 @@ fn volume_sizes_with_ttl(engine: &Engine, ttl: Duration) -> Result<Value, Error>
 
 /// `docker history`: the config's history, newest first, with each
 /// layer-making step's size.
-fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
-    let (i, _blob_pins) = engine.image_pinned(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
+fn history(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
+    let platform = parse_platform_query(req)?;
+    let (i, _blob_pins) = engine
+        .image_pinned_for_platform(name, platform.as_ref())?
+        .ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
     let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).unwrap_or(Value::Null);
     let mut layers = i.layers.iter();
     let mut rows: Vec<Value> = cfg["history"]
@@ -807,10 +822,69 @@ fn disconnect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Er
     Ok(Value::Null)
 }
 
-/// Seconds since the epoch, from `--since`/`--until` (the CLI sends
-/// `1700000000.000000000`).
-fn epoch(v: Option<&str>) -> Option<f64> {
-    v.filter(|s| !s.is_empty()).and_then(|s| s.parse().ok())
+fn is_strict_unix_number(s: &str) -> bool {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let (int_part, frac_part) = body.split_once('.').map_or((body, None), |(a, b)| (a, Some(b)));
+    !int_part.is_empty()
+        && int_part.bytes().all(|b| b.is_ascii_digit())
+        && frac_part.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Seconds since the epoch, from `--since`/`--until`: accepts numeric Unix
+/// seconds (`1700000000.000000000`, including `0` or negative values), RFC 3339
+/// timestamps, and Go durations. Returns `Err(Error::BadRequest)` for malformed
+/// or non-finite inputs so an invalid `until` never leaves a stream open forever.
+fn epoch(v: Option<&str>) -> Result<Option<f64>, Error> {
+    let Some(s) = v.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if is_strict_unix_number(s)
+        && let Ok(n) = s.parse::<f64>()
+        && n.is_finite()
+    {
+        return Ok(Some(n));
+    }
+    time::docker_timestamp(s, std::time::SystemTime::now())
+        .filter(|n| n.is_finite())
+        .map(Some)
+        .ok_or_else(|| Error::BadRequest(format!("invalid timestamp: {s}")))
+}
+
+/// The same bound as whole seconds and nanoseconds, which an `f64` cannot tell
+/// apart. Digits past the ninth are dropped; negative fractions normalize into
+/// `(floor_secs, pos_nanos)` so tuple order matches real-number order.
+fn epoch_nanos(value: &str) -> Option<(i64, u32)> {
+    let neg = value.starts_with('-');
+    let unsigned = value.strip_prefix('-').or_else(|| value.strip_prefix('+')).unwrap_or(value);
+    let (secs_str, frac) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
+    if secs_str.is_empty()
+        || !secs_str.bytes().all(|b| b.is_ascii_digit())
+        || frac.is_empty()
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let secs: i64 = secs_str.parse().ok()?;
+    let digits = frac.bytes().chain(std::iter::repeat(b'0')).take(9);
+    let nanos = digits.fold(0u32, |n, b| n * 10 + u32::from(b - b'0'));
+    if neg {
+        if nanos == 0 {
+            secs.checked_neg().map(|s| (s, 0))
+        } else {
+            secs.checked_neg().and_then(|s| s.checked_sub(1)).map(|s| (s, 1_000_000_000 - nanos))
+        }
+    } else {
+        Some((secs, nanos))
+    }
+}
+
+/// True when a Docker event query bound is the `-1` "unset" sentinel
+/// (Docker API 1.47 / Moby 27.5.1 treats `-1` as no bound).
+fn is_unset_bound(raw: Option<&str>) -> bool {
+    raw.is_some_and(|r| {
+        let (secs, frac) = r.split_once('.').unwrap_or((r, "0"));
+        secs == "-1" && !frac.is_empty() && frac.bytes().all(|b| b == b'0')
+    })
 }
 
 /// Strips any tag or digest from an image reference and drops canonical Docker Hub
@@ -846,16 +920,17 @@ fn event_matches(f: &super::filters::Filters, ev: &Value) -> bool {
     let scope = ev["scope"].as_str().unwrap_or("local");
     let image_name = if typ == "image" { attrs["name"].as_str() } else { attrs["image"].as_str() };
     let image_familiar = f.values("image").and_then(|_| image_name.and_then(familiar_image_name));
+    let id_or_name = |v: &str| actor.starts_with(v) || name.starts_with(v);
     f.any("type", |v| v == typ)
         && f.any("event", |v| action == v || action.split(':').next() == Some(v))
-        && f.any("container", |v| typ == "container" && (actor.starts_with(v) || name == v))
+        && f.any("container", |v| typ == "container" && id_or_name(v))
         && f.any("image", |v| {
             actor == v || image_name.is_some_and(|n| n == v) || image_familiar.as_deref() == Some(v)
         })
-        && f.any("network", |v| typ == "network" && (actor.starts_with(v) || name == v))
-        && f.any("volume", |v| typ == "volume" && actor == v)
+        && f.any("network", |v| typ == "network" && id_or_name(v))
+        && f.any("volume", |v| typ == "volume" && id_or_name(v))
         && f.any("scope", |v| v == scope)
-        && f.any("daemon", |v| typ == "daemon" && (actor.starts_with(v) || name == v))
+        && f.any("daemon", |v| typ == "daemon" && id_or_name(v))
         && f.labels(attrs)
 }
 
@@ -906,8 +981,48 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
             return Ok(Next::KeepAlive);
         }
     };
-    let since = epoch(req.query("since"));
-    let until = epoch(req.query("until"));
+    let (raw_since, raw_until) = (req.query("since"), req.query("until"));
+    let since = match epoch(raw_since) {
+        Ok(v) => v,
+        Err(e) => {
+            error(w, e)?;
+            return Ok(Next::KeepAlive);
+        }
+    };
+    let until = match epoch(raw_until) {
+        Ok(v) => v,
+        Err(e) => {
+            error(w, e)?;
+            return Ok(Next::KeepAlive);
+        }
+    };
+    let (since, since_ns) = if is_unset_bound(raw_since) {
+        (None, None)
+    } else {
+        (since, raw_since.and_then(epoch_nanos))
+    };
+    let (until, until_ns) = if is_unset_bound(raw_until) {
+        (None, None)
+    } else {
+        (until, raw_until.and_then(epoch_nanos))
+    };
+    let reversed = match (since, until) {
+        (Some(a), Some(b)) => match (since_ns, until_ns) {
+            (Some(from), Some(to)) => from > to,
+            _ => a > b,
+        },
+        _ => false,
+    };
+    if reversed {
+        let (s, u) = (raw_since.unwrap_or_default(), raw_until.unwrap_or_default());
+        error(
+            w,
+            Error::BadRequest(format!(
+                "`since` time ({s}) cannot be after `until` time ({u})"
+            )),
+        )?;
+        return Ok(Next::KeepAlive);
+    }
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let (recent, rx) = engine.subscribe();
     http::begin_stream(w, 200, "application/json")?;
@@ -921,8 +1036,12 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
         }
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(ev) => {
-                if until.is_some_and(|u| event_time(&ev) > u) {
+                let t = event_time(&ev);
+                if until.is_some_and(|u| t > u) {
                     break;
+                }
+                if since.is_some_and(|s| t < s) {
+                    continue;
                 }
                 if event_matches(&f, &ev) {
                     send(w, &ev)?;
@@ -954,6 +1073,100 @@ mod events_tests {
         v.into_iter()
             .map(|e| e["Actor"]["ID"].as_str().unwrap())
             .collect()
+    }
+
+    /// `GET /events` answers 400 when `since` is after `until`, to the
+    /// nanosecond, as Docker does; every other pair of bounds still streams.
+    #[test]
+    fn events_time_range_that_ends_before_it_starts_is_a_bad_request() {
+        use super::{Request, events};
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let root = std::env::temp_dir().join(format!("kiri-events-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let ask = |query: &[(&str, &str)]| {
+            let (mut server, mut client) = UnixStream::pair().unwrap();
+            // Without `until` the stream is live: it ends once the client is gone.
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            events(
+                &Request::internal("GET", "/events", query, Vec::new()),
+                &engine,
+                &mut server,
+            )
+            .unwrap();
+            drop(server);
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        for (since, until) in [
+            ("1700000001", "1700000000"),
+            ("1700000000.000000001", "1700000000.000000000"),
+            ("1700000000.000000001", "1700000000"),
+            ("1700000000.5", "1700000000.499999999"),
+            // Digits past the nanosecond are dropped, never rounded up.
+            ("1700000001", "1700000000.999999999999999999"),
+            // Negative fractional timestamps preserve real-number ordering; -1.5 is not unset.
+            ("0.2", "-0.5"),
+            ("-2.1", "-2.9"),
+            ("-1.4", "-1.5"),
+            ("10", "-1.5"),
+        ] {
+            let answer = ask(&[("since", since), ("until", until)]);
+            assert!(
+                answer.starts_with("HTTP/1.1 400 "),
+                "{since} {until}: {answer}"
+            );
+            let message = format!("`since` time ({since}) cannot be after `until` time ({until})");
+            assert!(answer.contains(&message), "{answer}");
+        }
+        for query in [
+            &[("since", "1700000000"), ("until", "1700000000.000000000")][..],
+            &[("since", "1700000000"), ("until", "1700000001")],
+            &[
+                ("since", "1700000000.000000000"),
+                ("until", "1700000000.000000001"),
+            ],
+            &[("since", "1700000000.05"), ("until", "1700000000.5")],
+            &[
+                ("since", "1700000000.999999999999999999"),
+                ("until", "1700000000.999999999"),
+            ],
+            &[("since", "-0.5"), ("until", "0.2")],
+            &[("since", "-2.9"), ("until", "-2.1")],
+            &[("since", "-1.5"), ("until", "-1.4")],
+            &[("since", "1700000000")],
+            &[("until", "1700000000")],
+            &[("since", ""), ("until", "1700000000")],
+            // Docker reads -1 as a bound that was not given.
+            &[("since", "1700000000"), ("until", "-1")],
+            &[("since", "-1"), ("until", "1700000000")],
+            &[("until", "-1")],
+            &[("since", "-1")],
+        ] {
+            let answer = ask(query);
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{query:?}: {answer}");
+        }
+        // Verify `-1` behaves as unset during replay too (not `-1.0`):
+        // `since=1&until=-1` replays past events; `since=-1` streams live only.
+        engine.network_create("ev-net-1541", Default::default()).unwrap();
+        let replayed_open_until = ask(&[("since", "1"), ("until", "-1")]);
+        assert!(replayed_open_until.starts_with("HTTP/1.1 200 "), "{replayed_open_until}");
+        assert!(
+            replayed_open_until.contains("ev-net-1541"),
+            "until=-1 must not filter out replayed events: {replayed_open_until}"
+        );
+        let live_only_unset_since = ask(&[("since", "-1")]);
+        assert!(live_only_unset_since.starts_with("HTTP/1.1 200 "), "{live_only_unset_since}");
+        assert!(
+            !live_only_unset_since.contains("ev-net-1541"),
+            "since=-1 must not replay past history: {live_only_unset_since}"
+        );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// `docker events --until` alone replays the kept events up to it, as
@@ -1092,6 +1305,47 @@ mod events_tests {
         assert!(replayed(&recent, &parse(r#"{"daemon":["other"]}"#), Some(0.0), None).is_empty());
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Kiri matches container, network, volume and daemon filters against prefixes
+    /// of the actor's ID or name (as in Docker's fuzzy match), while keeping each
+    /// filter scoped to its own event type.
+    #[test]
+    fn events_name_filters_match_prefixes_like_docker() {
+        use super::event_matches;
+
+        let matches = |key: &str, value: &str, ev: &Value| {
+            let raw = json!({key: [value]}).to_string();
+            event_matches(&Filters::parse(Some(&raw)).unwrap(), ev)
+        };
+        let actors = ["container", "network", "volume", "daemon"].map(|typ| {
+            let ev = json!({
+                "Type": typ,
+                "Action": "create",
+                "Actor": {"ID": "0123abcd", "Attributes": {"name": "web-front", "image": "busybox:latest"}},
+                "scope": "local",
+            });
+            (typ, ev)
+        });
+        for (typ, ev) in &actors {
+            for value in ["web-front", "web-", "0123abcd", "0123", ""] {
+                assert!(matches(typ, value, ev), "{typ}={value}");
+            }
+            for value in ["front", "abcd", "web-front-2", "/web-front", "Web-"] {
+                assert!(!matches(typ, value, ev), "{typ}={value}");
+            }
+            for (other, _) in actors.iter().filter(|(other, _)| other != typ) {
+                assert!(!matches(other, "web-", ev), "{other} on {typ}");
+            }
+        }
+        // A volume's ID is its name, and its events carry no `name` attribute.
+        let volume = json!({"Type": "volume", "Action": "create", "Actor": {"ID": "pgdata", "Attributes": {"driver": "local"}}});
+        assert!(matches("volume", "pg", &volume));
+        assert!(matches("volume", "", &volume));
+        assert!(!matches("volume", "data", &volume));
+        assert!(!matches("volume", "Pg", &volume));
+        // `image` stays exact.
+        assert!(!matches("image", "busy", &actors[0].1));
     }
 }
 
@@ -1392,7 +1646,8 @@ mod disk_usage_tests {
         measured.insert("pg_data".into(), 807_700_000u64);
         let gen_before = engine.volume_sizes_snapshot(Duration::from_secs(30)).generation;
         engine.cache_volume_sizes(Some(gen_before), measured.clone());
-        assert!(root.join("volume-sizes.json").is_file(), "volume-sizes.json persisted");
+        assert!(root.join(super::super::statedb::FILE_NAME).is_file(), "state.db persisted");
+        assert!(!root.join("volume-sizes.json").exists(), "legacy volume-sizes.json is not written");
 
         engine.set_volume_sizes_cache_at(Instant::now() - Duration::from_secs(31), measured.clone());
         let after_ttl = super::volume_sizes_with_ttl(&engine, Duration::from_secs(30)).unwrap();
@@ -1412,8 +1667,7 @@ mod disk_usage_tests {
         );
 
         engine.volume_remove("new_vol", false).unwrap();
-        let saved_raw: HashMap<String, u64> =
-            serde_json::from_slice(&std::fs::read(root.join("volume-sizes.json")).unwrap()).unwrap();
+        let saved_raw = engine.db.read_volume_sizes_snapshot().unwrap();
         assert!(!saved_raw.contains_key("new_vol"));
         assert_eq!(saved_raw.get("pg_data"), Some(&807_700_000));
 
@@ -1623,5 +1877,171 @@ mod stats_tests {
                 "periods": 4, "throttled_periods": 2, "throttled_time": 1_000_000,
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::{Error, Request, history};
+    use serde_json::json;
+
+    #[test]
+    fn history_honours_platform_query() {
+        let root =
+            std::env::temp_dir().join(format!("kiri-history-platform-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+
+        let add_image = |name: &str, arch: &str, variant: Option<&str>, index_digest: Option<&str>, created_by: &str| {
+            let mut cfg = json!({
+                "architecture": arch,
+                "os": "linux",
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": []},
+                "history": [{"created": "2026-12-20T00:00:00Z", "created_by": created_by, "empty_layer": true}]
+            });
+            if let Some(variant) = variant {
+                cfg["variant"] = json!(variant);
+            }
+            let bytes = serde_json::to_vec(&cfg).unwrap();
+            let digest = engine.store.put_blob(&bytes).unwrap();
+            let mut img = kiri_image::archive::from_config(
+                name.into(),
+                &digest,
+                &cfg,
+                Vec::new(),
+            );
+            img.index_digest = index_digest.map(str::to_owned);
+            engine.store.put_image(img).unwrap();
+            digest
+        };
+
+        let shared_index = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let amd64_digest = add_image("demo/history:amd64", "amd64", None, Some(shared_index), "amd64 layer");
+        add_image("demo/history:armv7", "arm", Some("v7"), None, "armv7 layer");
+        add_image("demo/history:arm64", "arm64", Some("v8"), Some(shared_index), "arm64 layer");
+
+        let req = |query: &[(&str, &str)]| {
+            Request::internal("GET", "/images/demo/history/history", query, Vec::new())
+        };
+        let created_by = |name: &str, query: &[(&str, &str)]| {
+            history(&req(query), &engine, name).unwrap()[0]["CreatedBy"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        assert_eq!(created_by("demo/history:amd64", &[]), "amd64 layer");
+        assert_eq!(
+            created_by("demo/history:amd64", &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert_eq!(
+            created_by(
+                "demo/history:amd64",
+                &[("platform", r#"{"architecture":"amd64","os":"linux"}"#)]
+            ),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/arm64")]),
+                &engine,
+                "demo/history:amd64"
+            ),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/amd64")]),
+                &engine,
+                "demo/history:missing"
+            ),
+            Err(Error::NotFound(_))
+        ));
+
+        for query in [
+            vec![("platform", "/")],
+            vec![("platform", r#"{"architecture":"amd64""#)],
+            vec![("platform", "linux/amd64"), ("platform", "linux/arm64")],
+            vec![("platform", ""), ("platform", "linux/amd64")],
+            vec![("platform", r#"["linux/amd64","linux/arm64"]"#)],
+            vec![("platform", "[]")],
+        ] {
+            assert!(
+                matches!(
+                    history(&req(&query), &engine, "demo/history:amd64"),
+                    Err(Error::BadRequest(_))
+                ),
+                "{query:?}"
+            );
+        }
+
+        let short_id = &amd64_digest.strip_prefix("sha256:").unwrap()[..12];
+        assert_eq!(
+            created_by(short_id, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(&req(&[("platform", "linux/arm64")]), &engine, short_id),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(
+            created_by(&amd64_digest, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(&req(&[("platform", "linux/arm64")]), &engine, &amd64_digest),
+            Err(Error::NotFound(_))
+        ));
+        // When two local images share an OCI index digest, platform selection picks the matching one.
+        assert_eq!(
+            created_by(shared_index, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert_eq!(
+            created_by(shared_index, &[("platform", "linux/arm64")]),
+            "arm64 layer"
+        );
+
+        assert_eq!(
+            created_by("demo/history:armv7", &[("platform", "linux/arm")]),
+            "armv7 layer"
+        );
+        assert_eq!(
+            created_by("demo/history:armv7", &[("platform", "linux/arm/v7")]),
+            "armv7 layer"
+        );
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/arm/v6")]),
+                &engine,
+                "demo/history:armv7"
+            ),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(
+            created_by("demo/history:arm64", &[("platform", "linux/arm64/v8")]),
+            "arm64 layer"
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn events_epoch_accepts_rfc3339_numeric_and_durations() {
+        assert_eq!(super::epoch(Some("2026-01-02T03:04:05Z")).unwrap(), Some(1_767_323_045.0));
+        assert_eq!(super::epoch(Some("1700000000")).unwrap(), Some(1_700_000_000.0));
+        assert_eq!(super::epoch(Some("0")).unwrap(), Some(0.0));
+        assert_eq!(super::epoch(Some("-5")).unwrap(), Some(-5.0));
+        assert!(super::epoch(Some("5m")).unwrap().is_some());
+        assert_eq!(super::epoch(None).unwrap(), None);
+        assert_eq!(super::epoch(Some("")).unwrap(), None);
+        assert!(matches!(super::epoch(Some("not-a-timestamp")), Err(super::Error::BadRequest(_))));
+        assert!(matches!(super::epoch(Some("NaN")), Err(super::Error::BadRequest(_))));
+        assert!(matches!(super::epoch(Some("inf")), Err(super::Error::BadRequest(_))));
+        assert!(matches!(super::epoch(Some("1.+2")), Err(super::Error::BadRequest(_))));
+        assert!(matches!(super::epoch(Some("-1e309h")), Err(super::Error::BadRequest(_))));
     }
 }

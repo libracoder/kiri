@@ -28,6 +28,8 @@ pub const MAX_MANIFEST: u64 = 4 << 20;
 /// Children an index or layers a manifest may list. Docker's own limit for
 /// layers is 127; indexes with attestations run to a few dozen entries.
 pub const MAX_CHILDREN: usize = 1024;
+/// How deep an index may nest in others, in a pull or an archive.
+pub const MAX_INDEX_DEPTH: usize = 8;
 /// The largest blob a manifest may declare: anything bigger is refused
 /// before a byte is fetched (a disk-filling or overflowing size).
 pub const MAX_BLOB: u64 = 1 << 40;
@@ -213,6 +215,7 @@ pub fn image_from_manifest(store: &Store, name: String, digest: &str, index: Opt
             media_type: l.media_type.clone(),
             diff_id: diff_ids.and_then(|d| d.get(i)).and_then(|v| v.as_str()).map(str::to_owned),
             unpacked_bytes: None,
+            source: None,
         })
         .collect();
     let c = &cfg["config"];
@@ -225,7 +228,11 @@ pub fn image_from_manifest(store: &Store, name: String, digest: &str, index: Opt
         config_digest: config.digest,
         size: layers.iter().map(|l| l.size).sum(),
         layers,
-        platform: format!("{}/{}", cfg["os"].as_str().unwrap_or("linux"), cfg["architecture"].as_str().unwrap_or_default()),
+        platform: crate::registry::format_platform_spec(
+            cfg["os"].as_str().unwrap_or("linux"),
+            cfg["architecture"].as_str().unwrap_or_default(),
+            cfg["variant"].as_str(),
+        ),
         created: text(&cfg["created"]),
         pulled_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         config: RunConfig { env: strings(&c["Env"]), entrypoint: strings(&c["Entrypoint"]), cmd: strings(&c["Cmd"]), working_dir: text(&c["WorkingDir"]), user: text(&c["User"]) },

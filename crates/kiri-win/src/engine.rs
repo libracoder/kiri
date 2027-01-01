@@ -37,6 +37,14 @@ mod usage;
 // Signing in to registries, the Mac's own file: it needs only crate::client.
 #[path = "../../kiri/src/ui/logins.rs"]
 mod logins;
+// Machines in the window, shared with macOS and Linux.
+#[path = "../../kiri/src/ui/machines.rs"]
+mod machines;
+
+#[cfg(windows)]
+pub fn run_machine_ssh_proxy(host: &str, pipe: &str) -> std::io::Result<()> {
+    machines::run_windows_ssh_proxy(host, pipe)
+}
 // Signing in through the registry's own page (Pull from's Sign in), also the Mac's file.
 #[path = "../../kiri/src/ui/weblogin.rs"]
 mod weblogin;
@@ -66,7 +74,7 @@ pub(crate) enum Cmd {
     Run(String, Vec<String>),
     Container { action: String, id: String, name: String },
     RemoveVolume(String),
-    RemoveNetwork(String),
+    RemoveNetwork { id: String, name: String },
     About,
     Ports { id: String, ports: Value },
     Env { id: String, env: Vec<String> },
@@ -152,6 +160,7 @@ pub fn emit_coalesced(key: &'static str, json: String) {
 /// Linux's window closes. The page asks for what it needs again when it loads.
 pub fn page_gone() {
     crate::term::handle("closeall", "", &Value::Null, emit);
+    detail::cterm_close_all();
     crate::detail::stop_logs();
     crate::detail::stop_stats();
     crate::k8s::stop_logs();
@@ -366,6 +375,10 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
                     // Refused to start (a port taken): the container's page says why.
                     if let (Err(e), "start") = (&result, action.as_str()) {
                         emit(json!({"type": "startfailed", "id": id, "error": e.to_string()}).to_string());
+                    } else if let (Err(e), "remove") = (&result, action.as_str()) {
+                        emit(json!({"type": "removefailed", "id": id, "error": e.to_string()}).to_string());
+                    } else if result.is_ok() && matches!(action.as_str(), "start" | "restart" | "remove" | "rename") {
+                        machines::sync_ssh_config_if_enabled();
                     }
                     act(result);
                 });
@@ -373,8 +386,16 @@ fn engine(rx: &Receiver<Cmd>, tx: Sender<Cmd>) {
             Ok(Cmd::RemoveVolume(name)) => {
                 crate::win::spawn_logged("kiri-rm-vol", move || act(expect_ok(client::request("DELETE", &format!("/volumes/{}", path_escape(&name)), None))));
             }
-            Ok(Cmd::RemoveNetwork(id)) => {
-                crate::win::spawn_logged("kiri-rm-net", move || act(expect_ok(client::request("DELETE", &format!("/networks/{id}"), None))));
+            Ok(Cmd::RemoveNetwork { id, name }) => {
+                crate::win::spawn_logged("kiri-rm-net", move || {
+                    match expect_ok(client::request("DELETE", &format!("/networks/{id}"), None)) {
+                        Ok(()) => {
+                            emit(json!({"type": "networkremoved", "id": id, "name": name}).to_string());
+                            send(Cmd::Refresh);
+                        }
+                        Err(e) => act(Err(e)),
+                    }
+                });
             }
             Ok(Cmd::Ports { id, ports }) => {
                 crate::win::spawn_logged("kiri-set-ports", move || act(set_ports(&id, ports)));
@@ -612,15 +633,18 @@ fn handle_plugin_cmd(action: String, id: String, value: Value) {
             if path.is_empty() {
                 let dir_id = body["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_owned();
                 if !valid_plugin_id(&dir_id) {
-                    emit(notice("error", "invalid plugin id"));
+                    emit(json!({ "type": "plugin-install", "error": "invalid plugin id" }).to_string());
                     return;
                 }
                 body["id"] = json!(dir_id);
             }
+            // A refusal goes to the window as its own event: the add box shows it in place,
+            // and the window makes it a toast when no box is open.
+            let failed = |error: String| json!({ "type": "plugin-install", "error": error }).to_string();
             match client::request("POST", "/kiri/plugins/install", Some(&body)) {
                 Ok(r) if r.ok() => {}
-                Ok(r) => emit(notice("error", &r.error())),
-                Err(e) => emit(notice("error", &e.to_string())),
+                Ok(r) => emit(failed(r.error())),
+                Err(e) => emit(failed(e.to_string())),
             }
         }
         "open" => {
@@ -901,6 +925,7 @@ fn ensure_builder() {
     let run = |args: &[&str]| {
         let mut cmd = crate::win::tool(&docker);
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+        crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
         cmd.args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
     };
     if !run(&["context", "inspect", "kiri"]) || !run(&["buildx", "version"]) {
@@ -1353,7 +1378,7 @@ fn current_external_plugin_mask() -> u8 {
     let plugins = crate::dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
     let sys_dirs = crate::dockerctx::windows_system_plugin_dirs();
     let sys_refs: Vec<&std::path::Path> = sys_dirs.iter().map(std::path::PathBuf::as_path).collect();
-    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    let desktop = crate::dockerctx::docker_desktop_installed();
     crate::dockerctx::windows_external_plugin_mask(&sys_refs, plugins.as_deref(), local.as_deref(), desktop)
 }
 
@@ -1441,7 +1466,7 @@ pub fn heal_docker_config(pipe: &str) {
     let plugins = crate::dockerctx::find_windows_cli_plugins(exe.as_deref(), local.as_deref());
     let sys_dirs = crate::dockerctx::windows_system_plugin_dirs();
     let sys_refs: Vec<&std::path::Path> = sys_dirs.iter().map(std::path::PathBuf::as_path).collect();
-    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| std::path::Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    let desktop = crate::dockerctx::docker_desktop_installed();
     LAST_EXTERNAL_PLUGINS.store(
         crate::dockerctx::windows_external_plugin_mask(&sys_refs, plugins.as_deref(), local.as_deref(), desktop),
         Ordering::Release,
@@ -1487,6 +1512,7 @@ fn compose_cli() -> io::Result<std::process::Command> {
     let mut cmd = crate::win::tool(&crate::detail::docker_cli());
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     cmd.args(["--context", crate::flavor::CONTEXT.get()]).env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     Ok(cmd)
 }
 
@@ -1771,6 +1797,18 @@ fn star_unsaved(e: &std::io::Error) {
     crate::serve::log(&format!("star prompt: the answer was not saved: {e}"));
 }
 
+fn valid_layout_pref(name: &str, value: &Value) -> bool {
+    match name {
+        "listLayout" => matches!(value.as_str(), Some("table" | "split")),
+        "listLayoutSeen" => value.is_boolean(),
+        "sideK8s" | "sideMachines" | "sideUsb" => value.is_null() || value.is_boolean(),
+        "drawerWidth" | "splitLeftWidth" | "fontSize" | "monoSize" | "logSize" => {
+            value.is_null() || value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
+        }
+        _ => true,
+    }
+}
+
 fn set_pref(name: &str, value: Value) {
     if name == "watchBindMounts" {
         let on = value.as_bool().unwrap_or(false);
@@ -1783,7 +1821,10 @@ fn set_pref(name: &str, value: Value) {
         emit(json!({"type": "prefs", "prefs": prefs()}).to_string());
         return;
     }
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "forgeOutClosed" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "monoSize" | "logSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "sideK8s" | "sideMachines" | "sideUsb" | "starAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "listLayout" | "listLayoutSeen" | "drawerWidth" | "splitLeftWidth") {
+        return;
+    }
+    if !valid_layout_pref(name, &value) {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -2040,9 +2081,6 @@ mod tests {
         super::set_pref("forgeSnoozeUntil", serde_json::json!(1700000000000u64));
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
         assert_eq!(super::prefs()["forgeSnoozeUntil"], 1700000000000u64);
-        // The sidebar's "Kiri Forge is out" card stays closed once its × is pressed.
-        super::set_pref("forgeOutClosed", serde_json::json!(true));
-        assert_eq!(super::prefs()["forgeOutClosed"], true);
         super::save_last_seen(1_800_000_000_000);
         assert_eq!(super::prefs()["lastSeen"], 1_800_000_000_000u64);
         assert_eq!(super::prefs()["forgeSkip"], "0.1.1");
@@ -2160,6 +2198,12 @@ fn ready_background() {
     });
 }
 
+/// The link number a page command names. `sharing` numbers links from 1, so
+/// a missing, zero, or unparseable id is refused instead of turning into link 0.
+fn link_id(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok().filter(|n| *n > 0)
+}
+
 /// Handles one message from the page, on the window's thread: quick things
 /// here, the rest on the engine thread or a thread of their own.
 pub fn on_message(msg: &str) {
@@ -2204,7 +2248,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             send(Cmd::Env { id: c.id, env });
         }
         "rmvol" => send(Cmd::RemoveVolume(c.name)),
-        "rmnet" => send(Cmd::RemoveNetwork(c.id)),
+        "rmnet" => send(Cmd::RemoveNetwork { id: c.id, name: c.name }),
         "about" => send(Cmd::About),
         // Settings → Builds and the first-run question; with a value, switches.
         "buildwith" => {
@@ -2263,9 +2307,14 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         // Share: public links for a port or container, and the Share account.
         "shares" => sharing::list(),
         "share" => sharing::open_cmd(c.name, &c.value),
+        "machineshare" => sharing::open_machine_cmd(c.name, &c.value),
         // A Kubernetes service or pod: value {ip, port, label, name?, auth?}.
         "k8sshare" => sharing::open_k8s_cmd(c.name, &c.value),
-        "sharelock" => sharing::set_auth(c.id.parse().unwrap_or(0), c.value.as_str().map(str::to_owned)),
+        "sharelock" => {
+            if let Some(id) = link_id(&c.id) {
+                sharing::set_auth(id, c.value.as_str().map(str::to_owned));
+            }
+        }
         "shareusage" => sharing::usage(),
         // The account's live tunnels from every computer, and closing one this window didn't open.
         "sharetunnels" => sharing::tunnels(),
@@ -2275,8 +2324,16 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         }
         "sharestop" => sharing::stop_tunnel(c.name),
         "sharebrowse" => sharing::browse_tunnel(&c.name),
-        "unshare" => sharing::close(c.id.parse().unwrap_or(0)),
-        "shareopen" => sharing::browse(c.id.parse().unwrap_or(0)),
+        "unshare" => {
+            if let Some(id) = link_id(&c.id) {
+                sharing::close(id);
+            }
+        }
+        "shareopen" => {
+            if let Some(id) = link_id(&c.id) {
+                sharing::browse(id);
+            }
+        }
         "sharelogin" => sharing::sign_in(),
         "sharecancel" => sharing::cancel_sign_in(),
         "sharelogout" => sharing::sign_out(),
@@ -2321,7 +2378,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
             }
         }
         "restartvm" => crate::wslconfig::restart(),
-        "inspect" => detail::inspect(c.id),
+        "inspect" => detail::inspect(c.id, c.value.as_u64()),
         "logs" => detail::logs(c.id),
         "logsstop" => detail::stop_logs(),
         // Registries signed in to, signing in (checked by the engine first) and out.
@@ -2341,7 +2398,7 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "lastlogs" => detail::last_logs(c.id),
         "stats" => detail::stats(c.id),
         "statsstop" => detail::stop_stats(),
-        "exec" => detail::exec(c.id, c.path),
+        "cterm" => detail::cterm_handle(&c.name, &c.id, &c.value),
         "files" => detail::files(c.name, c.path),
         "preview" => detail::preview(c.name, c.path),
         "download" => detail::download(c.name, c.path),
@@ -2414,6 +2471,20 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
         "setrouterports" => {
             let body = c.value;
             crate::win::spawn_logged("kiri-rtr-set", move || router_ports(Some(body)));
+        }
+        // Settings -> GPU: passthrough state, live self-test, inference probe.
+        "gpu" => {
+            crate::win::spawn_logged("kiri-gpu-get", || gpu_status(None));
+        }
+        "setgpu" => {
+            let body = c.value;
+            crate::win::spawn_logged("kiri-gpu-set", move || gpu_status(Some(body)));
+        }
+        "gputest" => {
+            crate::win::spawn_logged("kiri-gpu-test", gpu_test);
+        }
+        "gpudetect" => {
+            crate::win::spawn_logged("kiri-gpu-detect", gpu_detect);
         }
         // The USB view: usbipd-win's devices, and which are in WSL.
         "usb" => {
@@ -2535,6 +2606,36 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
                 emit(v.to_string());
             });
         }
+        _ if machines::is_machine_cmd(&c.cmd) => machines::handle(&c.cmd, &c.value, emit, || send(Cmd::Refresh)),
+        "machinepickfolder" => crate::app::pick_folder("Choose a folder", |path| machines::picked_folder(path, emit)),
+        "machinepickfile" => crate::app::pick_file(
+            "Choose an image file",
+            &[("Image archives".to_owned(), "*.tar;*.tar.gz;*.tgz;*.tar.zst".to_owned())],
+            |path| machines::picked_file(path, emit),
+        ),
+        "machinepickscript" => crate::app::pick_file(
+            "Choose a setup script",
+            &[("Shell scripts".to_owned(), "*.sh".to_owned()), ("All files".to_owned(), "*.*".to_owned())],
+            |path| machines::picked_script(path, emit),
+        ),
+        "machinepickconfig" => crate::app::pick_file(
+            "Import machine config",
+            &[("YAML config".to_owned(), "*.yaml;*.yml".to_owned()), ("All files".to_owned(), "*.*".to_owned())],
+            |path| machines::picked_config(path, emit),
+        ),
+        "machinepicksave" => {
+            let def = machines::sanitize_export_filename(c.value["defaultName"].as_str().unwrap_or("machine.tar.gz"));
+            crate::app::pick_save_file(
+                "Export machine archive",
+                &def,
+                &[
+                    ("Gzip archive (*.tar.gz)".to_owned(), "*.tar.gz;*.tgz".to_owned()),
+                    ("Tar archive (*.tar)".to_owned(), "*.tar".to_owned()),
+                ],
+                |path| machines::picked_save(path, emit),
+            );
+        }
+        "machineterminal" => detail::machine_terminal(&c.name, &env().pipe),
         "storagepick" => {
             crate::app::pick_folder(&tr("Choose a storage folder"), |path| {
                 if let Some(p) = path {
@@ -2853,6 +2954,52 @@ fn router_ports(set: Option<Value>) {
     emit(v.to_string());
 }
 
+/// Settings -> GPU: reads (or updates, then reads) GPU passthrough state.
+fn gpu_status(set: Option<Value>) {
+    let saved = if let Some(body) = set {
+        match expect_ok(client::request("POST", "/kiri/gpu", Some(&body))) {
+            Ok(()) => {
+                emit(notice("ok", &tr("GPU settings saved")));
+                Some(true)
+            }
+            Err(e) => {
+                emit(notice("error", &trf("Could not save: {error}", &[("error", &e)])));
+                Some(false)
+            }
+        }
+    } else {
+        None
+    };
+    let mut v = client::get("/kiri/gpu").unwrap_or_else(|e| json!({"error": e.to_string()}));
+    v["type"] = json!("gpu");
+    if let Some(ok) = saved {
+        v["saved"] = json!(ok);
+    }
+    emit(v.to_string());
+}
+
+/// Settings > GPU: runs the engine's live GPU self-test.
+fn gpu_test() {
+    let mut v = match client::request("POST", "/kiri/gpu/test", Some(&json!({}))) {
+        Ok(r) if r.ok() => r.json(),
+        Ok(r) => json!({"ok": false, "error": r.error()}),
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
+    };
+    v["type"] = json!("gputest");
+    emit(v.to_string());
+}
+
+/// Settings -> GPU: probes local loopback ports for inference servers.
+fn gpu_detect() {
+    let mut v = match client::request("POST", "/kiri/gpu/detect", Some(&json!({}))) {
+        Ok(r) if r.ok() => r.json(),
+        Ok(r) => json!({"error": r.error()}),
+        Err(e) => json!({"error": e.to_string()}),
+    };
+    v["type"] = json!("gpudetect");
+    emit(v.to_string());
+}
+
 /// Settings → Builds: whether `kiri build` uses Forge, Kiri's own build engine (the
 /// engine's setting, as `kiri builder use` sets it); with a value, switches
 /// it first.
@@ -2887,7 +3034,7 @@ fn forge_check() {
 /// Checks for a standalone `kiri-forge` update in the background without waking
 /// a stopped engine or emitting transient errors on startup.
 pub fn forge_check_bg(manual: bool) {
-    if !manual && (prefs()["updateAuto"] == false || crate::serve::is_stopped()) {
+    if !manual && (prefs()["updateAuto"] == false || crate::update::no_update_check_env() || crate::serve::is_stopped()) {
         return;
     }
     if let Ok(mut v) = client::get_background("/kiri/builder/check") {
@@ -3239,6 +3386,17 @@ mod plugin_open_tests {
         for bad in ["", "intranet", "localhost", "app.localhost", "box.local", "svc.internal", "router.lan", "x.home.arpa", "127.0.0.1", "*.example.com", "-a.example.com"] {
             assert!(!public_plugin_host(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn windows_share_commands_need_a_real_link_number() {
+        use super::link_id;
+        assert_eq!(link_id("1"), Some(1));
+        assert_eq!(link_id(" 42 "), Some(42));
+        assert_eq!(link_id("0"), None, "sharing numbers links from 1");
+        assert_eq!(link_id(""), None);
+        assert_eq!(link_id("one"), None);
+        assert_eq!(link_id("-1"), None);
     }
 
     #[test]

@@ -13,6 +13,9 @@ use std::path::PathBuf;
 pub struct ShareDir {
     pub name: String,
     pub dir: PathBuf,
+    /// When true, the hypervisor/virtiofs layer rejects all mutations
+    /// (`EROFS`) for any file or directory under this share.
+    pub read_only: bool,
 }
 
 /// The host directories shared with the guest, under one virtiofs tag.
@@ -27,10 +30,51 @@ pub struct Share {
     pub dirs: Vec<ShareDir>,
 }
 
+/// DNS resolver callback signature: `(wire_query, allow_host_loopback, skip_loopback_53)`.
+pub type DnsResolverFn = dyn Fn(&[u8], bool, bool) -> Option<Vec<u8>> + Send + Sync;
+
+/// Host DNS resolver callback used by userspace NAT for gateway port 53
+/// queries (UDP and TCP) so split-horizon VPNs, `/etc/resolver`, and DoH/DoT
+/// work identically to the daemon's DNS relay.
+#[derive(Clone)]
+pub struct DnsResolver(pub std::sync::Arc<DnsResolverFn>);
+
+impl std::fmt::Debug for DnsResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DnsResolver(..)")
+    }
+}
+
+/// Resolves the macOS VMM backend (`"hvf"` or `"vz"`) from an effective
+/// preference (`"auto"`, `"hvf"`, `"vz"`, or unset), host HVF capability, and
+/// whether nested virtualization (`/dev/kvm`) is enabled.
+///
+/// Under `"auto"` (or unset), Kiri selects native Hypervisor.framework on
+/// supported Macs unless nested virtualization is enabled, in which case it
+/// automatically selects Virtualization.framework so `/dev/kvm` stays available.
+pub fn resolve_vmm_backend(vmm: Option<&str>, hvf_supported: bool, nested_enabled: bool) -> &'static str {
+    match vmm.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("vz") => "vz",
+        Some("hvf") => if hvf_supported { "hvf" } else { "vz" },
+        _ => if hvf_supported && !nested_enabled { "hvf" } else { "vz" },
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod apple;
 #[cfg(target_os = "macos")]
 pub use apple::*;
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))]
+pub mod hvf;
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos", target_arch = "aarch64")))]
+pub mod kvm;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod qos;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod usernet;
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

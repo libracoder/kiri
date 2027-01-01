@@ -427,7 +427,9 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
     }
     let cdi_names: Vec<String> = c.cdi_devices.iter().map(|d| d.name.clone()).collect();
     let cdi_requested = super::cdi::collect_requested(&cdi_names, &c.annotations);
-    let cdi_edits = super::cdi::resolve(&cdi_requested).map_err(invalid)?;
+    let has_gpu_cdi = cdi_requested.iter().any(|n| crate::daemon::gpu::is_gpu_cdi_name(n));
+    let (host_cdi, virtual_gpu) = crate::daemon::gpu::split_virtual_cdi_for_host(&cdi_requested).map_err(invalid)?;
+    let cdi_edits = super::cdi::resolve(&host_cdi).map_err(invalid)?;
     let linux = c.linux.clone().unwrap_or_default();
     let sc = linux.security_context.as_ref();
     let privileged = sc.is_some_and(|s| s.privileged);
@@ -596,6 +598,12 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         if m.host_path.is_empty() {
             return Err(invalid(format!("mount {}: a host path is required", m.container_path)));
         }
+        if crate::daemon::gpu::is_reserved_gpu_sock_path(&m.host_path, false) {
+            return Err(invalid(format!(
+                "mount {}: host path {:?} is reserved for Kiri GPU passthrough; request a GPU via CDI/DRA instead",
+                m.container_path, m.host_path
+            )));
+        }
         let prop_opt = match m.propagation {
             x if x == pb::MountPropagation::PropagationPrivate as i32 => "rprivate",
             x if x == pb::MountPropagation::PropagationHostToContainer as i32 => {
@@ -675,16 +683,17 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
             && !p.contains(['\t', '\n', '\r', '\0'])
             && !std::path::Path::new(p).components().any(|c| matches!(c, std::path::Component::ParentDir))
     };
+    let extra_kubelet = crate::node::kubelet_root();
     for d in &c.devices {
         let container_path = if d.container_path.is_empty() { d.host_path.as_str() } else { d.container_path.as_str() };
         if !clean_under(container_path, "/dev/") {
             return Err(invalid(format!("device container path {container_path:?}: must be a clean path under /dev")));
         }
-        let valid_host = clean_under(&d.host_path, "/dev/") || clean_under(&d.host_path, "/var/lib/kubelet/");
-        if !valid_host {
+        if !crate::node::allowed_device_host_path(&d.host_path, extra_kubelet) {
             return Err(invalid(format!(
-                "device {:?}: host path must be a clean path under /dev or /var/lib/kubelet",
-                d.host_path
+                "device {:?}: host path must be a clean path under /dev or a kubelet root (set kubelet_root in {} for a custom --root-dir)",
+                d.host_path,
+                crate::node::CRI_TOML,
             )));
         }
         let perms = check_device_permissions(&d.permissions)?;
@@ -769,6 +778,16 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
                 env_list[pos] = kv_str.clone();
             } else {
                 env_list.push(kv_str.clone());
+            }
+        }
+    }
+    if let Some(ref vgpu) = virtual_gpu {
+        for kv_str in &vgpu.env {
+            if let Some((k, _)) = kv_str.split_once('=') {
+                let prefix = format!("{k}=");
+                if !env_list.iter().any(|e| e.starts_with(&prefix)) {
+                    env_list.push(kv_str.clone());
+                }
             }
         }
     }
@@ -861,6 +880,8 @@ pub fn make(id: &str, pod: &PodRec, c: &pb::ContainerConfig, image: &kiri_image:
         device_specs,
         supplemental_groups_strict,
         selinux_opts,
+        gpu_device_requests: virtual_gpu.map(|v| v.device_requests),
+        has_gpu_cdi,
         ..Default::default()
     };
     Ok(Made { oci, rec })
@@ -1135,7 +1156,17 @@ pub fn create(ctx: &Ctx, r: pb::CreateContainerRequest, peer: Option<Peer>) -> R
     made.rec.args = made.oci["process"]["args"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
     // Lowered now, so a refused config fails here and not at start; so is
     // a seccomp profile Kiri cannot compile for the container's capabilities.
-    let _lowered = lower_for_create(&made.oci, &id, &found.image.name)?;
+    let lowered = lower_for_create(&made.oci, &id, &found.image.name)?;
+    let cdi_names_all: Vec<String> = config.cdi_devices.iter().map(|d| d.name.clone()).collect();
+    let cdi_requested_all = super::cdi::collect_requested(&cdi_names_all, &config.annotations);
+    crate::daemon::gpu::check_gpu_enabled_for_cdi(&cdi_requested_all).map_err(invalid)?;
+    if let Some(ref reqs) = made.rec.gpu_device_requests {
+        crate::daemon::gpu::resolve_request_for_host(
+            &json!({"DeviceRequests": reqs}),
+            lowered.spec.privileged,
+        )
+        .map_err(invalid)?;
+    }
     host_dirs(&made.rec.mounts, peer.as_ref());
 
     // The snapshot: the image's chain, and a writable one on it. Under a
@@ -1548,6 +1579,13 @@ fn resolve_cri_log_target(pod_log_dir: &str, log_path: &str, peer: Option<&Peer>
 
 #[allow(clippy::result_large_err)]
 fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Result<(), Status> {
+    if (c.has_gpu_cdi || c.gpu_device_requests.is_some())
+        && !crate::daemon::gpu_bridge::load_config().enabled
+    {
+        return Err(Status::failed_precondition(
+            "GPU support is disabled in Kiri; run `kiri gpu enable` to enable it",
+        ));
+    }
     let opener = peer.clone().map(|peer| Opener { peer, engine: ctx.engine.clone() });
     if !c.log_path.is_empty() && opener.is_none() {
         return Err(Status::permission_denied("a log path from an unknown client"));
@@ -1589,12 +1627,14 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
     };
     let supplemental_groups_strict = c.supplemental_groups_strict;
     let selinux_opts = c.selinux_opts.clone();
+    let gpu_device_requests = c.gpu_device_requests.clone();
     let userns_map = pod
         .userns_pod
         .then(|| super::pods::userns_map_json(&pod.userns_uids, &pod.userns_gids));
     let cg_parent = super::pods::effective_cgroup_parent(&pod.cgroup_parent)?;
     let cg_parent_saved = cg_parent.clone();
     let id = c.id.clone();
+    let cri_image_id = c.image_id.clone();
     #[cfg(target_os = "linux")]
     let (link_id, keeper_pod_id) = if crate::node::node_mode() {
         let lid = ctx
@@ -1617,6 +1657,9 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
         stdin: c.stdin,
         adjust: Box::new(move |spec: &mut engine::Spec| {
             apply_start_spec(spec, &oci, &user, &pod_id, ipc_join, pid_join, stop_signal);
+            if spec.image_id.is_empty() && !cri_image_id.is_empty() {
+                spec.image_id = cri_image_id;
+            }
             spec.pod_id = keeper_pod_id;
             if !spec.host_opts.is_object() {
                 spec.host_opts = json!({});
@@ -1643,6 +1686,9 @@ fn start_inner(ctx: &Ctx, c: &CtrRec, pod: &PodRec, peer: Option<Peer>) -> Resul
                         .map(|(host, container, perms)| json!({"PathOnHost": host, "PathInContainer": container, "CgroupPermissions": perms}))
                         .collect::<Vec<_>>()
                 );
+            }
+            if let Some(reqs) = gpu_device_requests {
+                spec.host_opts["DeviceRequests"] = reqs;
             }
             // The image's VOLUMEs go BEFORE explicit CRI mounts and image
             // volumes (matching containerd and CRI-O) so explicit kubelet
@@ -2867,7 +2913,8 @@ mod tests {
             (1000, 2000, vec![2000])
         );
 
-        // Renamed devices and CSI raw block volumes under /var/lib/kubelet/.
+        // Renamed devices and CSI raw block volumes under standard Linux kubelet roots
+        // (kubeadm/EKS, k0s, k3s, RKE2, MicroK8s).
         let mut cfg_dev = base_cfg();
         cfg_dev.devices = vec![
             pb::Device {
@@ -2880,22 +2927,66 @@ mod tests {
                 container_path: "/dev/xvda".into(),
                 permissions: "rw".into(),
             },
+            pb::Device {
+                host_path: "/var/lib/k0s/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-2/pod-2".into(),
+                container_path: "/dev/xvdb".into(),
+                permissions: "rw".into(),
+            },
+            pb::Device {
+                host_path: "/var/lib/rancher/k3s/agent/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-3/pod-3".into(),
+                container_path: "/dev/xvdc".into(),
+                permissions: "rw".into(),
+            },
+            pb::Device {
+                host_path: "/var/lib/rancher/rke2/agent/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-4/pod-4".into(),
+                container_path: "/dev/xvdd".into(),
+                permissions: "rw".into(),
+            },
+            pb::Device {
+                host_path: "/var/snap/microk8s/common/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-5/pod-5".into(),
+                container_path: "/dev/xvde".into(),
+                permissions: "rw".into(),
+            },
         ];
         let made_dev = make("c_dev", &pod, &cfg_dev, &image, &no_lh).unwrap();
-        assert_eq!(made_dev.rec.device_specs.len(), 2);
+        assert_eq!(made_dev.rec.device_specs.len(), 6);
         assert_eq!(made_dev.rec.device_specs[0], ("/dev/null".into(), "/dev/my-null".into(), "r".into()));
         assert_eq!(
             made_dev.rec.device_specs[1],
             ("/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-1/pod-1".into(), "/dev/xvda".into(), "rw".into())
         );
-        // Arbitrary host paths outside /dev and /var/lib/kubelet are still rejected.
-        let mut cfg_dev_bad = base_cfg();
-        cfg_dev_bad.devices = vec![pb::Device {
-            host_path: "/etc/shadow".into(),
-            container_path: "/dev/x".into(),
-            permissions: "r".into(),
-        }];
-        assert!(make("c_dev_bad", &pod, &cfg_dev_bad, &image, &no_lh).is_err());
+        assert_eq!(
+            made_dev.rec.device_specs[2],
+            ("/var/lib/k0s/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-2/pod-2".into(), "/dev/xvdb".into(), "rw".into())
+        );
+        assert_eq!(
+            made_dev.rec.device_specs[3],
+            ("/var/lib/rancher/k3s/agent/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-3/pod-3".into(), "/dev/xvdc".into(), "rw".into())
+        );
+        assert_eq!(
+            made_dev.rec.device_specs[4],
+            ("/var/lib/rancher/rke2/agent/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-4/pod-4".into(), "/dev/xvdd".into(), "rw".into())
+        );
+        assert_eq!(
+            made_dev.rec.device_specs[5],
+            ("/var/snap/microk8s/common/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-5/pod-5".into(), "/dev/xvde".into(), "rw".into())
+        );
+        // Arbitrary host paths and traversal under kubelet roots are still rejected.
+        for bad_hp in [
+            "/etc/shadow",
+            "/var/lib/k0s/kubelet/",
+            "/var/lib/k0s/kubelet/../dev/sda",
+            "/var/lib/rancher/k3s/agent/kubelet/../dev/sda",
+            "/var/lib/rancher/rke2/agent/kubelet/",
+        ] {
+            let mut cfg_dev_bad = base_cfg();
+            cfg_dev_bad.devices = vec![pb::Device {
+                host_path: bad_hp.into(),
+                container_path: "/dev/x".into(),
+                permissions: "r".into(),
+            }];
+            assert!(make("c_dev_bad", &pod, &cfg_dev_bad, &image, &no_lh).is_err(), "{bad_hp} must be rejected");
+        }
 
         // cpuset_cpus, cpuset_mems, and hugepage_limits flow through unified resources.
         let mut cfg_hp = base_cfg();
@@ -3070,5 +3161,39 @@ mod tests {
             .filter_map(|v| v.as_i64())
             .collect();
         assert!(gids.contains(&44), "{gids:?}");
+
+        // CRI rejects bind mounts targeting the reserved GPU bridge directory,
+        // including non-normalized paths like `//run/kiri-gpu` or `/run/x/../kiri-gpu`.
+        for bad in ["/run/kiri-gpu/gpu.sock", "//run/kiri-gpu/gpu.sock", "/run/./kiri-gpu", "/run/x/../kiri-gpu/gpu.sock"] {
+            let mut cfg_gpu_smuggle = base_cfg();
+            cfg_gpu_smuggle.mounts.push(pb::Mount {
+                container_path: "/steal".into(),
+                host_path: bad.into(),
+                ..Default::default()
+            });
+            assert!(make("c_gpu_smuggle", &pod, &cfg_gpu_smuggle, &image, &no_lh).is_err(), "{bad}");
+        }
+
+        // Built-in Kiri virtual GPU CDI maps to CtrRec.gpu_device_requests cleanly.
+        let mut cfg_vgpu = base_cfg();
+        let want_cdi = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "gpu.runkiri.com/apple=metal"
+        } else {
+            "gpu.runkiri.com/gpu=all"
+        };
+        cfg_vgpu.cdi_devices = vec![pb::CdiDevice { name: want_cdi.into() }];
+        if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            let made_vgpu = make("c_vgpu", &pod, &cfg_vgpu, &image, &no_lh).unwrap();
+            assert!(made_vgpu.rec.gpu_device_requests.is_some());
+            if want_cdi == "gpu.runkiri.com/apple=metal" {
+                let vgpu_env: Vec<&str> = made_vgpu.oci["process"]["env"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect();
+                assert!(vgpu_env.contains(&"KIRI_GPU_MODE=metal"), "{vgpu_env:?}");
+            }
+        }
     }
 }

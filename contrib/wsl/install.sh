@@ -31,6 +31,9 @@ fi
 if [ ! -e "$root/usr/local/bin/kfg" ] && [ ! -L "$root/usr/local/bin/kfg" ]; then
   ln -s kiri-forge "$root/usr/local/bin/kfg"
 fi
+if [ ! -e "$root/usr/local/bin/kbx" ] && [ ! -L "$root/usr/local/bin/kbx" ]; then
+  ln -s kiri "$root/usr/local/bin/kbx"
+fi
 
 has_group() {
   if [ -n "$root" ]; then

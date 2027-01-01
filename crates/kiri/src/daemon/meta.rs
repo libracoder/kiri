@@ -339,8 +339,7 @@ impl Meta {
         let Some(dir) = &self.dir else { return };
         let pairs: Vec<(&String, &String)> = idx.0.iter().collect();
         if let Ok(json) = serde_json::to_vec(&pairs) {
-            let tmp = dir.join("diffids-verified.json.tmp");
-            if let Err(e) = write_durable(&tmp, &dir.join("diffids-verified.json"), &json) {
+            if let Err(e) = write_durable(&dir.join("diffids-verified.json"), &json) {
                 crate::diag::warn!("saving the diffID index failed", error = e);
             }
         }
@@ -358,8 +357,7 @@ impl Meta {
         let Some(dir) = &self.dir else { return };
         let pairs: Vec<(&String, &String)> = idx.0.iter().collect();
         if let Ok(json) = serde_json::to_vec(&pairs) {
-            let tmp = dir.join("diffids-verified.json.tmp");
-            let _ = write_durable(&tmp, &dir.join("diffids-verified.json"), &json);
+            let _ = write_durable(&dir.join("diffids-verified.json"), &json);
         }
     }
 
@@ -454,7 +452,7 @@ impl Meta {
         }
         for (name, j) in files {
             if let Some(j) = j {
-                write_durable(&dir.join(format!("{name}.tmp")), &dir.join(name), &j)?;
+                write_durable(&dir.join(name), &j)?;
             }
         }
         Ok(())
@@ -467,8 +465,7 @@ impl Meta {
     fn save(&self, all: &BTreeMap<String, Labels>) -> Result<(), Error> {
         let Some(dir) = &self.dir else { return Ok(()) };
         let json = serde_json::to_vec_pretty(all).map_err(|e| Error::Io(e.to_string()))?;
-        let tmp = dir.join("namespaces.json.tmp");
-        write_durable(&tmp, &dir.join("namespaces.json"), &json)?;
+        write_durable(&dir.join("namespaces.json"), &json)?;
         Ok(())
     }
 
@@ -572,13 +569,8 @@ impl Meta {
 /// `bytes` at `to`, whole or not at all, and on the disk before this
 /// returns: the temp file is synced (F_FULLFSYNC on macOS, which std's
 /// sync_all uses), renamed over `to`, and the directory synced.
-fn write_durable(tmp: &std::path::Path, to: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let mut f = std::fs::File::create(tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(tmp, to)?;
+fn write_durable(to: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    kiri_image::jsonfile::replace(to, bytes, kiri_image::jsonfile::Durable::Now)?;
     #[cfg(unix)]
     if let Some(d) = to.parent() {
         std::fs::File::open(d)?.sync_all()?;
@@ -881,5 +873,36 @@ mod tests {
         // It stays damaged (no collection deletes) while the bad copy is there.
         assert!(Meta::open(&dir).unwrap().damaged());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn meta_saves_sync_and_ignore_temp_and_dest_symlinks() {
+        let dir = std::env::temp_dir().join(format!("kiri-meta-atomic-{}-{}", std::process::id(), super::super::engine::random_hex(6)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = Meta::open(&dir).unwrap();
+        let meta_dir = dir.join("containerd/meta");
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let ns_file = meta_dir.join("namespaces.json");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&victim, meta_dir.join("namespaces.json.tmp")).unwrap();
+            std::os::unix::fs::symlink(&victim, &ns_file).unwrap();
+        }
+
+        let before = kiri_image::jsonfile::syncs_here();
+        m.create_namespace("work", labels(&[("env", "test")])).unwrap();
+        assert!(kiri_image::jsonfile::syncs_here() > before, "namespaces.json save must sync via jsonfile::replace");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert!(std::fs::symlink_metadata(&ns_file).unwrap().file_type().is_file());
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&ns_file).unwrap()).unwrap();
+        assert_eq!(saved["work"]["env"], "test");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&ns_file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

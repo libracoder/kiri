@@ -31,7 +31,7 @@
 #   new addresses, network calls and hidden code (scripts/ci/page-scan.py);
 #   anything flagged fails until a maintainer adds the label `page-read`.
 #
-# End-to-end Linux suite:
+# End-to-end Linux suites and guest kernel build:
 # - e2e-linux: the Linux engine built and started as a Linux host runs it,
 #   then tests/e2e.sh in strict mode (what the runner lacks fails, it is
 #   not skipped) and tests/stress.sh, both through the docker CLI. It runs
@@ -39,10 +39,15 @@
 #   and on any pull request that carries the label `run-tests`. Only people
 #   with rights on the repository can add a label. The label also starts the
 #   quick jobs whatever the files are.
-#
-# A kernel change can't be tested on a runner (it runs the runner's kernel,
-# and a Mac runner can't start Kiri's VM), and the window's page has its own
-# workflow. The full suite on macOS and Windows runs on Kiri's own machines.
+# - linux-host: runs tests/linux-host.sh against the static Linux engine in a
+#   privileged container (covering daemon/agent crash recovery, parallel load
+#   and host-engine checks). Runs automatically on same-repo PRs that touch
+#   crates/kiri/src/daemon/**, crates/kiri-init/** or the suites, and on any
+#   PR with `run-tests`.
+# - kernel-build: when guest/kernel/** changes, verifies every kernel patch
+#   applies with `--fuzz=0` and builds both arm64 Image and x86_64 bzImage.
+#   Runtime tests of the guest kernel still run on Kiri's own Mac machines,
+#   and the window's page has its own workflow.
 #
 # Safe for pull requests from forks: it runs on GitHub's machines with a
 # read-only token and no secrets, and uses pull_request (never
@@ -79,6 +84,8 @@ jobs:
       scripts: ${{ steps.scope.outputs.scripts }}
       page: ${{ steps.scope.outputs.page }}
       suite: ${{ steps.scope.outputs.suite }}
+      linux_host: ${{ steps.scope.outputs.linux_host }}
+      kernel: ${{ steps.scope.outputs.kernel }}
     steps:
       # The change as it would merge: its first parent is main, so the
       # difference between the two is what the pull request changes.
@@ -100,7 +107,15 @@ jobs:
           fi
           git show HEAD^1:scripts/ci/check-pr-gates.py > "$RUNNER_TEMP/check-pr-gates.py" 2>/dev/null \
             || cp scripts/ci/check-pr-gates.py "$RUNNER_TEMP/check-pr-gates.py"
-          python3 -I "$RUNNER_TEMP/check-regressions.py" --repo "$PWD"
+          if grep -q -- '--changed' "$RUNNER_TEMP/check-regressions.py"; then
+            set -- --repo "$PWD" --changed HEAD^1 HEAD
+            if grep -q -- '--require-prefix' "$RUNNER_TEMP/check-regressions.py"; then
+              set -- "$@" --require-prefix 'crates/kiri/src/ui/compose.rs::'
+            fi
+            python3 -I "$RUNNER_TEMP/check-regressions.py" "$@"
+          else
+            python3 -I "$RUNNER_TEMP/check-regressions.py" --repo "$PWD"
+          fi
           set -- --repo "$PWD" --base HEAD^1 --head HEAD
           if [ "$NO_REGRESSION" = true ]; then
             set -- "$@" --skip-issue-check
@@ -119,19 +134,39 @@ jobs:
           git show HEAD^1:scripts/ci/tests-scope.py > "$RUNNER_TEMP/scope.py" 2>/dev/null || cp scripts/ci/tests-scope.py "$RUNNER_TEMP/scope.py"
           git show HEAD^1:scripts/ci/page-scan.py > "$RUNNER_TEMP/page-scan.py" 2>/dev/null || cp scripts/ci/page-scan.py "$RUNNER_TEMP/page-scan.py"
           python3 -I "$RUNNER_TEMP/scope.py" HEAD^1 HEAD | tee "$RUNNER_TEMP/scope.txt"
+          KERNEL=false
+          if grep -qx 'kernel=true' "$RUNNER_TEMP/scope.txt"; then
+            KERNEL=true
+          fi
           if [ "$FORCED" = true ]; then
             echo "the run-tests label is on: every job runs" | tee -a "$GITHUB_STEP_SUMMARY"
-            printf 'linux=true\nwindows=true\nmac=true\nscripts=true\nsuite=true\n' > "$RUNNER_TEMP/scope.txt"
-          elif grep -qx 'suites_changed=true' "$RUNNER_TEMP/scope.txt"; then
-            if [ "$SAME_REPO" = true ]; then
-              echo "this pull request changes the suites: e2e-linux runs automatically" | tee -a "$GITHUB_STEP_SUMMARY"
-              echo "suite=true" >> "$RUNNER_TEMP/scope.txt"
+            printf 'linux=true\nwindows=true\nmac=true\nscripts=true\nsuite=true\nlinux_host=true\nkernel=%s\n' "$KERNEL" > "$RUNNER_TEMP/scope.txt"
+          else
+            if grep -qx 'suites_changed=true' "$RUNNER_TEMP/scope.txt"; then
+              if [ "$SAME_REPO" = true ]; then
+                echo "this pull request changes the suites: e2e-linux runs automatically" | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "suite=true" >> "$RUNNER_TEMP/scope.txt"
+              else
+                echo "this pull request from a fork changes the suites; add the label run-tests to run them" | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "suite=false" >> "$RUNNER_TEMP/scope.txt"
+              fi
             else
-              echo "this pull request from a fork changes the suites; add the label run-tests to run them" | tee -a "$GITHUB_STEP_SUMMARY"
               echo "suite=false" >> "$RUNNER_TEMP/scope.txt"
             fi
-          else
-            echo "suite=false" >> "$RUNNER_TEMP/scope.txt"
+            if grep -qxE '(linux_host_changed|suites_changed)=true' "$RUNNER_TEMP/scope.txt"; then
+              if [ "$SAME_REPO" = true ]; then
+                echo "this pull request changes the Linux engine, agent or suites: linux-host runs automatically" | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "linux_host=true" >> "$RUNNER_TEMP/scope.txt"
+              else
+                echo "this pull request from a fork changes the Linux engine, agent or suites; add the label run-tests to run linux-host" | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "linux_host=false" >> "$RUNNER_TEMP/scope.txt"
+              fi
+            else
+              echo "linux_host=false" >> "$RUNNER_TEMP/scope.txt"
+            fi
+            if ! grep -q '^kernel=' "$RUNNER_TEMP/scope.txt"; then
+              echo "kernel=$KERNEL" >> "$RUNNER_TEMP/scope.txt"
+            fi
           fi
           # The page scan goes by the files whatever the labels are.
           python3 -I "$RUNNER_TEMP/page-scan.py" --changed HEAD^1 HEAD | tee -a "$RUNNER_TEMP/scope.txt"
@@ -164,13 +199,45 @@ jobs:
           # (mknod, mounts and namespaces need root, as in the guest).
           host=$(rustc -vV | sed -n 's/^host: //p')
           cargo test -p kiri-init --locked --config "target.$host.runner = 'sudo'"
-      - name: Linux window build check
+      # The window's Compose regressions run the docker CLI and Compose offline.
+      # Install the exact Linux versions Kiri bundles (verified against their
+      # SHA-256s in crates/kiri/src/cli_pins.rs), matching windows-build and
+      # mac-build, rather than relying on the runner image's older Compose v2.
+      - name: The docker CLI and Compose Kiri ships
+        shell: bash
+        run: |
+          pin() { sed -n "s/^pub const $1: (&str, &str) = (\"\([^\"]*\)\", \"\([0-9a-f]\{64\}\)\");$/\1 \2/p" crates/kiri/src/cli_pins.rs; }
+          read -r dv dsum <<< "$(pin LINUX_DOCKER_CLI)"
+          read -r cv csum <<< "$(pin LINUX_COMPOSE)"
+          [ -n "$dsum" ] && [ -n "$csum" ] || { echo "could not read the pins from cli_pins.rs"; exit 1; }
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' -o docker.tgz "https://download.docker.com/linux/static/stable/x86_64/docker-$dv.tgz"
+          curl -fsSL --proto '=https' -o compose "https://github.com/docker/compose/releases/download/$cv/docker-compose-linux-x86_64"
+          echo "$dsum  docker.tgz" | sha256sum -c
+          echo "$csum  compose" | sha256sum -c
+          mkdir -p bin "$HOME/.docker/cli-plugins"
+          tar -xzf docker.tgz -C bin --strip-components 1 docker/docker
+          install -m 755 compose "$HOME/.docker/cli-plugins/docker-compose"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          bin/docker --version && bin/docker compose version
+      - name: Linux window build and Compose regressions
+        shell: bash
         run: |
           if ! pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends pkg-config libwebkit2gtk-4.1-dev
           fi
-          cargo check --locked -p kiri --features window --tests
+          # The regular workspace tests omit the Linux window. Run its
+          # registered Compose checks offline, including the Unix pipe cases.
+          # A removed, ignored or renamed test must not silently run zero times.
+          python3 tests/lib/check-regressions.py --repo "$PWD" --list-prefix 'crates/kiri/src/ui/compose.rs::' > "$RUNNER_TEMP/compose-checks.txt"
+          mapfile -t checks < <(sed 's|^crates/kiri/src/ui/compose\.rs::|ui::compose::tests::|' "$RUNNER_TEMP/compose-checks.txt")
+          (( ${#checks[@]} > 0 )) || { echo "No Compose regressions registered"; exit 1; }
+          log="$RUNNER_TEMP/compose-tests.log"
+          cargo test --locked -p kiri --features window --tests -- --exact "${checks[@]}" --format pretty --color never | tee "$log"
+          for check in "${checks[@]}"; do
+            grep -Fxq "test $check ... ok" "$log" || { echo "Missing passing test $check"; exit 1; }
+          done
 
   windows-build:
     needs: scope
@@ -219,8 +286,10 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $binDir
           & (Join-Path $binDir 'docker.exe') --version
           & (Join-Path $binDir 'docker.exe') compose version
-      - name: Build and unit tests on Windows
+      - name: Build and unit tests on Windows (kiri-win and kiri)
         run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-win -p kiri
+      - name: Unit tests on Windows (kiri-image)
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-image --lib
 
   mac-build:
     needs: scope
@@ -249,8 +318,7 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       # The window's Compose tests call the docker CLI and Compose, which a
-      # macOS runner doesn't have (Linux runners do, but the window isn't
-      # built there). The same versions Kiri.app bundles, each checked
+      # macOS runner doesn't have. The same versions Kiri.app bundles, each checked
       # against its SHA-256 in crates/kiri/src/cli_pins.rs.
       - name: The docker CLI and Compose Kiri ships
         run: |
@@ -286,8 +354,8 @@ jobs:
           persist-credentials: false
       - name: Shell and Python files the pull request changes
         run: |
-          # shellcheck is required, not optional: with it missing this job
-          # would pass without checking a single shell file. The runner image
+          # Without ShellCheck this job would pass without checking a
+          # single shell file. The runner image
           # has Ubuntu 24.04's (0.9.0), so failing here means the image
           # changed and the check must be re-established, not skipped.
           command -v shellcheck >/dev/null || { echo "::error::shellcheck is missing, so no shell file would be checked"; exit 1; }
@@ -322,7 +390,7 @@ jobs:
           done < "$RUNNER_TEMP/changed.txt"
           exit $fail
       - name: The regressions table names checks that exist
-        run: python3 tests/lib/check-regressions.py
+        run: python3 tests/lib/check-regressions.py --require-prefix 'crates/kiri/src/ui/compose.rs::'
       - name: Pull request gates
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
@@ -410,3 +478,77 @@ jobs:
       - name: The engine's log
         if: failure()
         run: sudo journalctl -u kiri --no-pager | tail -n 300
+
+  linux-host:
+    needs: scope
+    if: needs.scope.outputs.linux_host == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      KIRI_TEST_REGISTRY: ${{ vars.KIRI_TEST_REGISTRY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the Linux engine
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          RUST_IMG=""
+          for reg in "${KIRI_TEST_REGISTRY:-public.ecr.aws/docker/library}" public.ecr.aws/docker/library mirror.gcr.io/library; do
+            if docker pull -q "$reg/rust:1-alpine" >/dev/null 2>&1; then
+              RUST_IMG="$reg/rust:1-alpine"
+              break
+            fi
+          done
+          [ -n "$RUST_IMG" ] || { echo "could not pull rust:1-alpine from any mirror" >&2; exit 1; }
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/bin:/out" \
+            -v kiri-target:/t -v kiri-cargo:/usr/local/cargo/registry \
+            -w /src -e CARGO_TARGET_DIR=/t -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=cc \
+            "$RUST_IMG" sh -c \
+            'apk add -q musl-dev && cargo build --profile fast --locked -p kiri -p kiri-init && cp /t/fast/kiri /t/fast/kiri-init /out/'
+          ls -l "$RUNNER_TEMP/bin"
+      - name: tests/linux-host.sh
+        run: BIN="$RUNNER_TEMP/bin" bash tests/linux-host.sh
+      - name: The engine's log
+        if: failure()
+        run: docker logs kiri-linux-host 2>&1 | tail -n 300 || true
+
+  kernel-build:
+    needs: scope
+    if: needs.scope.outputs.kernel == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    env:
+      KIRI_TEST_REGISTRY: ${{ vars.KIRI_TEST_REGISTRY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build guest kernel (${{ matrix.arch }})
+        run: |
+          mkdir -p "$RUNNER_TEMP/kbuild" "$RUNNER_TEMP/out"
+          DEBIAN_IMG=""
+          for reg in "${KIRI_TEST_REGISTRY:-public.ecr.aws/docker/library}" public.ecr.aws/docker/library mirror.gcr.io/library; do
+            if docker pull -q "$reg/debian:bookworm-slim" >/dev/null 2>&1; then
+              DEBIAN_IMG="$reg/debian:bookworm-slim"
+              break
+            fi
+          done
+          [ -n "$DEBIAN_IMG" ] || { echo "could not pull debian:bookworm-slim from any mirror" >&2; exit 1; }
+          docker run --rm \
+            -v "$PWD/guest/kernel:/src:ro" \
+            -v "$RUNNER_TEMP/kbuild:/build" \
+            -v "$RUNNER_TEMP/out:/out" \
+            -e "KARCH=${{ matrix.arch }}" \
+            "$DEBIAN_IMG" sh /src/build.sh
+          if [ "${{ matrix.arch }}" = x86_64 ]; then
+            test -s "$RUNNER_TEMP/out/bzImage"
+            test -s "$RUNNER_TEMP/out/bzImage-box"
+          else
+            test -s "$RUNNER_TEMP/out/Image"
+            test -s "$RUNNER_TEMP/out/Image-box"
+          fi

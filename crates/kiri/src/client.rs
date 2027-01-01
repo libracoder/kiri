@@ -15,7 +15,9 @@ use std::path::Component;
 use std::path::PathBuf;
 #[cfg(any(unix, test))]
 use std::path::Path;
-use std::time::Duration;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -31,8 +33,20 @@ pub fn pipe() -> String {
         .unwrap_or_else(|| DEFAULT_PIPE.to_owned())
 }
 
+#[cfg(all(unix, test))]
+static TEST_SOCKET: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(all(unix, test))]
+pub(crate) fn set_test_socket(sock: Option<PathBuf>) {
+    *TEST_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = sock;
+}
+
 #[cfg(unix)]
 pub fn socket() -> io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(p) = TEST_SOCKET.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(p);
+    }
     let kiri_socket = std::env::var_os("KIRI_SOCKET");
     let home = std::env::var_os("HOME");
     #[cfg(target_os = "linux")]
@@ -297,6 +311,43 @@ fn head(r: &mut impl BufRead) -> io::Result<(u16, Option<usize>, bool)> {
     Ok((status, len, chunked))
 }
 
+/// Reads a chunked HTTP body up to `max` bytes without allocating the declared
+/// chunk length or an unbounded chunk-size header line up front.
+fn read_chunked_capped(r: &mut impl BufRead, max: usize) -> Vec<u8> {
+    const MAX_CHUNK_LINE: u64 = 128;
+    let mut out = Vec::new();
+    let mut line = String::new();
+    while out.len() < max {
+        line.clear();
+        let Ok(n_read) = r.take(MAX_CHUNK_LINE).read_line(&mut line) else { break };
+        if n_read == 0 || !line.ends_with('\n') {
+            break;
+        }
+        let Ok(mut n) = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16) else { break };
+        if n == 0 {
+            break;
+        }
+        let take = n.min(max - out.len());
+        let before = out.len();
+        if r.take(take as u64).read_to_end(&mut out).is_err() {
+            break;
+        }
+        let got = out.len() - before;
+        n = n.saturating_sub(got);
+        if out.len() >= max {
+            break;
+        }
+        // Discard any unread remainder of this chunk plus its trailing CRLF.
+        if n > 0 && io::copy(&mut r.take(n as u64), &mut io::sink()).is_err() {
+            break;
+        }
+        let mut crlf = [0u8; 2];
+        if r.read_exact(&mut crlf).is_err() {
+            break;
+        }
+    }
+    out
+}
 /// Reads one chunk of a chunked body; `None` at the end.
 fn chunk(r: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     let mut line = String::new();
@@ -318,14 +369,32 @@ pub fn request(method: &str, path: &str, body: Option<&Value>) -> io::Result<Res
     send(method, path, body, "")
 }
 
+/// [`request`], waiting up to `timeout` for the answer rather than two
+/// minutes: for a call the engine only answers once a download is in.
+pub fn request_within(method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> io::Result<Response> {
+    #[cfg(unix)]
+    return send_on(connect_to(&socket()?, Some(timeout))?, method, path, body, "");
+    // A pipe read has no limit of its own.
+    #[cfg(windows)]
+    {
+        let _ = timeout;
+        send(method, path, body, "")
+    }
+}
+
 /// A GET the window makes on its own (status, lists): it doesn't count as
 /// use, so it never keeps an idle VM awake.
 pub fn get_background(path: &str) -> io::Result<Value> {
-    let r = send("GET", path, None, "X-Kiri-Background: 1\r\n")?;
+    let r = request_background("GET", path, None)?;
     if !r.ok() {
         return Err(io::Error::other(r.error()));
     }
     Ok(r.json())
+}
+
+/// A request the window makes on its own: doesn't count as use or keep an idle VM awake.
+pub fn request_background(method: &str, path: &str, body: Option<&Value>) -> io::Result<Response> {
+    send(method, path, body, "X-Kiri-Background: 1\r\n")
 }
 
 #[cfg(unix)]
@@ -340,7 +409,23 @@ pub(crate) fn request_to(sock: &Path, method: &str, path: &str, body: Option<&Va
 
 #[cfg(unix)]
 fn send_to(sock: &Path, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
-    let mut s = connect_to(sock, Some(Duration::from_secs(120)))?;
+    send_on(connect_to(sock, Some(Duration::from_secs(120)))?, method, path, body, extra)
+}
+
+fn line_safe(s: &str, what: &str) -> io::Result<()> {
+    if s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {what} in daemon request"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn send_on(mut s: UnixStream, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
+    line_safe(method, "method")?;
+    line_safe(path, "path")?;
     let payload = body.map(Value::to_string).unwrap_or_default();
     // The window's action this is part of, for the engine's log lines.
     let op = op_header();
@@ -359,6 +444,8 @@ fn send(method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Resu
 
 #[cfg(windows)]
 fn send_to_pipe(name: &str, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
+    line_safe(method, "method")?;
+    line_safe(path, "path")?;
     let mut s = WinPipe::open(name)?;
     let payload = body.map(Value::to_string).unwrap_or_default();
     let op = op_header();
@@ -391,6 +478,273 @@ fn answer(s: impl Read) -> io::Result<Response> {
         r.read_to_end(&mut body)?;
     }
     Ok(Response { status, body })
+}
+
+/// A GET whose response body is streamed directly into `on_body` without
+/// buffering the entire payload in memory (used by `kiri machine export`).
+/// Rejects truncated chunked or Content-Length bodies with `UnexpectedEof`.
+#[cfg(unix)]
+pub fn get_stream(path: &str, on_body: impl FnOnce(&mut dyn Read) -> io::Result<()>) -> io::Result<()> {
+    line_safe(path, "path")?;
+    let mut s = connect(None)?;
+    let op = op_header();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{op}\r\n").as_bytes())?;
+    read_stream_response(s, on_body)
+}
+
+#[cfg(windows)]
+pub fn get_stream(path: &str, on_body: impl FnOnce(&mut dyn Read) -> io::Result<()>) -> io::Result<()> {
+    line_safe(path, "path")?;
+    let mut s = WinPipe::open(&pipe())?;
+    let op = op_header();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: kiri\r\nConnection: close\r\n{op}\r\n").as_bytes())?;
+    s.flush()?;
+    read_stream_response(s, on_body)
+}
+
+fn read_stream_response(s: impl Read, on_body: impl FnOnce(&mut dyn Read) -> io::Result<()>) -> io::Result<()> {
+    let mut r = BufReader::with_capacity(64 << 10, s);
+    let (status, len, chunked) = head(&mut r)?;
+    if !(200..300).contains(&status) {
+        let mut body = Vec::new();
+        if status != 204 && status != 304 {
+            if chunked {
+                body = read_chunked_capped(&mut r, 64 << 10);
+            } else if let Some(n) = len {
+                let take = n.min(64 << 10);
+                let _ = r.take(take as u64).read_to_end(&mut body);
+            } else {
+                let _ = r.take(64 << 10).read_to_end(&mut body);
+            }
+        }
+        return Err(io::Error::other(Response { status, body }.error()));
+    }
+    if chunked {
+        let mut cr = ChunkedReader::new(&mut r);
+        on_body(&mut cr)?;
+        // Drain any remaining bytes up to the terminating 0-chunk so a premature
+        // EOF from the daemon is never silently accepted.
+        if !cr.done {
+            io::copy(&mut cr, &mut io::sink())?;
+        }
+        Ok(())
+    } else if let Some(n) = len {
+        let mut er = ExactReader { inner: &mut r, remaining: n as u64 };
+        on_body(&mut er)?;
+        if er.remaining > 0 {
+            io::copy(&mut er, &mut io::sink())?;
+        }
+        Ok(())
+    } else {
+        on_body(&mut r)
+    }
+}
+
+struct ExactReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for ExactReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let max = buf.len().min(self.remaining as usize);
+        let n = self.inner.read(&mut buf[..max])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated response body"));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// Validates RFC 9112 `chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`
+/// starting right after the first `;`.
+fn valid_chunk_ext(b: &[u8]) -> bool {
+    let mut i = 0;
+    loop {
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < b.len() && is_tchar(b[i]) {
+            i += 1;
+        }
+        if i == name_start {
+            return false;
+        }
+        let mut ws = i;
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'=' {
+            i += 1;
+            while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i >= b.len() {
+                return false;
+            }
+            if b[i] == b'"' {
+                i += 1;
+                let mut closed = false;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 1;
+                        if i >= b.len() || !(b[i] == b'\t' || (0x20..=0x7e).contains(&b[i]) || b[i] >= 0x80) {
+                            return false;
+                        }
+                        i += 1;
+                    } else if b[i] == b'"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else if b[i] == b'\t' || b[i] == b' ' || (0x21..=0x7e).contains(&b[i]) || b[i] >= 0x80 {
+                        i += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            } else {
+                let val_start = i;
+                while i < b.len() && is_tchar(b[i]) {
+                    i += 1;
+                }
+                if i == val_start {
+                    return false;
+                }
+            }
+            ws = i;
+            while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                i += 1;
+            }
+        }
+        if i == b.len() {
+            // Trailing BWS without a following `;` is invalid per RFC 9112.
+            return i == ws;
+        }
+        if b[i] != b';' {
+            return false;
+        }
+        i += 1;
+    }
+}
+
+struct ChunkedReader<R> {
+    inner: R,
+    remaining: usize,
+    done: bool,
+}
+
+impl<R: BufRead> ChunkedReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, remaining: 0, done: false }
+    }
+
+    fn read_crlf(&mut self) -> io::Result<()> {
+        let mut crlf = [0u8; 2];
+        self.inner.read_exact(&mut crlf)?;
+        if crlf != *b"\r\n" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk terminator"));
+        }
+        Ok(())
+    }
+}
+
+impl<R: BufRead> Read for ChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        const MAX_CHUNK_LINE: u64 = 128;
+        const MAX_TRAILER_LINES: usize = 64;
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining == 0 {
+            let mut line = Vec::new();
+            let n_read = (&mut self.inner).take(MAX_CHUNK_LINE).read_until(b'\n', &mut line)?;
+            if n_read == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunked stream"));
+            }
+            if !line.ends_with(b"\r\n") {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk header terminator"));
+            }
+            let raw_head = &line[..line.len() - 2];
+            let (hex_bytes, ext_bytes) = match raw_head.iter().position(|&b| b == b';') {
+                Some(semi) => {
+                    let mut h = &raw_head[..semi];
+                    while let Some(&last) = h.last() {
+                        if matches!(last, b' ' | b'\t') {
+                            h = &h[..h.len() - 1];
+                        } else {
+                            break;
+                        }
+                    }
+                    (h, Some(&raw_head[semi + 1..]))
+                }
+                None => (raw_head, None),
+            };
+            if hex_bytes.is_empty() || !hex_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"));
+            }
+            if let Some(ext) = ext_bytes
+                && !valid_chunk_ext(ext)
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed chunk extension"));
+            }
+            let hex = std::str::from_utf8(hex_bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+            let size = usize::from_str_radix(hex, 16)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+            if size == 0 {
+                // Consume optional trailer lines through the required final CRLF.
+                for _ in 0..=MAX_TRAILER_LINES {
+                    let mut trailer = String::new();
+                    let t = (&mut self.inner).take(1024).read_line(&mut trailer)?;
+                    if t == 0 {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunked trailer"));
+                    }
+                    if !trailer.ends_with("\r\n") {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunked trailer line"));
+                    }
+                    if trailer == "\r\n" {
+                        self.done = true;
+                        return Ok(0);
+                    }
+                    let header_line = &trailer[..trailer.len() - 2];
+                    let Some((field_name, _)) = header_line.split_once(':') else {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed chunked trailer header"));
+                    };
+                    if field_name.is_empty()
+                        || !field_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                    {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid chunked trailer field name"));
+                    }
+                }
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "too many chunked trailer lines"));
+            }
+            self.remaining = size;
+        }
+        let take = buf.len().min(self.remaining);
+        let n = self.inner.read(&mut buf[..take])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk payload"));
+        }
+        self.remaining -= n;
+        if self.remaining == 0 {
+            self.read_crlf()?;
+        }
+        Ok(n)
+    }
 }
 
 /// A POST whose body `write` streams, chunked, so its length need not be
@@ -549,7 +903,14 @@ pub(crate) fn probe_socket(sock: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn get_background_at(sock: &Path, path: &str) -> io::Result<Value> {
-    let r = send_to(sock, "GET", path, None, "X-Kiri-Background: 1\r\n")?;
+    get_background_at_timeout(sock, path, Duration::from_secs(120))
+}
+
+#[cfg(unix)]
+pub(crate) fn get_background_at_timeout(sock: &Path, path: &str, timeout: Duration) -> io::Result<Value> {
+    let s = connect_to(sock, Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
+    let r = send_on(s, "GET", path, None, "X-Kiri-Background: 1\r\n")?;
     if !r.ok() {
         return Err(io::Error::other(r.error()));
     }
@@ -745,25 +1106,38 @@ pub fn exec(container: &str, cmd: &[&str]) -> io::Result<(i64, String)> {
 /// container before the command finishes.
 #[cfg(unix)]
 pub fn exec_stream(container: &str, cmd: &[&str], on_chunk: impl FnMut(&[u8])) -> io::Result<(i64, String)> {
-    exec_stream_at(&socket()?, container, cmd, on_chunk)
+    exec_stream_at(&socket()?, container, cmd, None, None, &[], on_chunk)
 }
 
 #[cfg(unix)]
-fn exec_stream_at(sock: &Path, container: &str, cmd: &[&str], mut on_chunk: impl FnMut(&[u8])) -> io::Result<(i64, String)> {
-    let created = send_to(
-        sock,
-        "POST",
-        &format!("/containers/{container}/exec"),
-        Some(&serde_json::json!({"Cmd": cmd, "AttachStdout": true, "AttachStderr": true, "Tty": true})),
-        "",
-    )?;
+fn exec_stream_at(
+    sock: &Path,
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    workdir: Option<&str>,
+    env: &[String],
+    mut on_chunk: impl FnMut(&[u8]),
+) -> io::Result<(i64, String)> {
+    valid_api_id(container)?;
+    let mut spec = serde_json::json!({"Cmd": cmd, "AttachStdout": true, "AttachStderr": true, "Tty": true});
+    if let Some(u) = user.filter(|s| !s.is_empty()) {
+        spec["User"] = serde_json::json!(u);
+    }
+    if let Some(w) = workdir.filter(|s| !s.is_empty()) {
+        spec["WorkingDir"] = serde_json::json!(w);
+    }
+    if !env.is_empty() {
+        spec["Env"] = serde_json::json!(env);
+    }
+    let created = send_to(sock, "POST", &format!("/containers/{container}/exec"), Some(&spec), "")?;
     if !created.ok() {
         return Err(io::Error::other(created.error()));
     }
     let id = created.json()["Id"].as_str().unwrap_or_default().to_owned();
     let mut out = Vec::new();
     {
-        let mut s = connect_to(sock, Some(Duration::from_secs(120)))?;
+        let mut s = connect_to(sock, Some(Duration::from_secs(600)))?;
         let body = r#"{"Detach":false,"Tty":true}"#;
         let req = format!(
             "POST /exec/{id}/start HTTP/1.1\r\nHost: kiri\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -771,9 +1145,18 @@ fn exec_stream_at(sock: &Path, container: &str, cmd: &[&str], mut on_chunk: impl
         );
         s.write_all(req.as_bytes())?;
         let mut r = BufReader::new(s);
-        let (status, _, _) = head(&mut r)?;
+        let (status, len, chunked) = head(&mut r)?;
         if status != 101 && status != 200 {
-            return Err(io::Error::other(format!("exec: HTTP {status}")));
+            // The body has the reason; the status alone told nobody anything.
+            const MAX_ERR_BODY: usize = 64 << 10;
+            let body = if chunked {
+                read_chunked_capped(&mut r, MAX_ERR_BODY)
+            } else {
+                let mut body = Vec::new();
+                let _ = (&mut r).take(len.unwrap_or(0).min(MAX_ERR_BODY) as u64).read_to_end(&mut body);
+                body
+            };
+            return Err(io::Error::other(format!("exec: {}", Response { status, body }.error())));
         }
         loop {
             let buf = r.fill_buf()?;
@@ -792,6 +1175,311 @@ fn exec_stream_at(sock: &Path, container: &str, cmd: &[&str], mut on_chunk: impl
     }
     let code = inspected.json()["ExitCode"].as_i64().unwrap_or(-1);
     Ok((code, String::from_utf8_lossy(&out).replace("\r\n", "\n")))
+}
+
+/// Validates a container or exec identifier before putting it into an HTTP request line.
+#[cfg(unix)]
+pub(crate) fn valid_api_id(s: &str) -> io::Result<()> {
+    if s.is_empty()
+        || s.len() > 256
+        || s.contains("..")
+        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid container or exec id"));
+    }
+    Ok(())
+}
+
+/// An attached interactive exec session on its own upgraded Unix stream (no idle read timeout).
+#[cfg(unix)]
+pub struct InteractiveExec {
+    id: String,
+    initial: Vec<u8>,
+    reader: UnixStream,
+    writer: UnixStream,
+}
+
+#[cfg(unix)]
+impl InteractiveExec {
+    /// Splits the session into `(exec_id, initial_buffered_bytes, read_stream, write_stream)`.
+    pub fn split(self) -> (String, Vec<u8>, UnixStream, UnixStream) {
+        (self.id, self.initial, self.reader, self.writer)
+    }
+}
+
+/// Stream wrapper enforcing one shared handshake deadline across writes and
+/// reads, tightening to 2 seconds once `cancelled` becomes true so a hung
+/// daemon aborts promptly while a healthy daemon still finishes upgrading.
+#[cfg(unix)]
+struct DeadlineStream<'a> {
+    inner: UnixStream,
+    deadline: Instant,
+    cancelled: &'a AtomicBool,
+    cancel_deadline: Option<Instant>,
+}
+
+#[cfg(unix)]
+impl<'a> DeadlineStream<'a> {
+    fn new(inner: UnixStream, timeout: Duration, cancelled: &'a AtomicBool) -> Self {
+        Self { inner, deadline: Instant::now() + timeout, cancelled, cancel_deadline: None }
+    }
+
+    fn effective_deadline(&mut self) -> Instant {
+        if self.cancelled.load(Ordering::SeqCst) && self.cancel_deadline.is_none() {
+            self.cancel_deadline = Some(Instant::now() + Duration::from_secs(2));
+        }
+        self.cancel_deadline.map_or(self.deadline, |c| self.deadline.min(c))
+    }
+
+    fn slice(&mut self) -> io::Result<Duration> {
+        let rem = self.effective_deadline().saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "exec handshake timed out"));
+        }
+        Ok(rem.min(Duration::from_millis(100)))
+    }
+
+    fn into_inner(self) -> UnixStream {
+        self.inner
+    }
+}
+
+#[cfg(unix)]
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let slice = self.slice()?;
+            let _ = self.inner.set_read_timeout(Some(slice));
+            match self.inner.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if Instant::now() >= self.effective_deadline() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "exec handshake timed out"));
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            let slice = self.slice()?;
+            let _ = self.inner.set_write_timeout(Some(slice));
+            match self.inner.write(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if Instant::now() >= self.effective_deadline() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "exec handshake timed out"));
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Starts an interactive PTY exec session (`AttachStdin: true`, `Tty: true`)
+/// in a running container with initial `ConsoleSize: [rows, cols]`.
+/// `on_connect` receives `(exec_id, stream_handle)` before the HTTP upgrade
+/// handshake begins so callers can record them before starting `/exec/{id}/start`;
+/// returning `false` aborts before sending `/exec/{id}/start`.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub fn exec_interactive(
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    workdir: Option<&str>,
+    env: &[String],
+    cols: u16,
+    rows: u16,
+    cancelled: &AtomicBool,
+    on_connect: impl FnOnce(&str, UnixStream) -> bool,
+) -> io::Result<InteractiveExec> {
+    exec_interactive_at(&socket()?, container, cmd, user, workdir, env, cols, rows, cancelled, on_connect)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn exec_interactive_at(
+    sock: &Path,
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    workdir: Option<&str>,
+    env: &[String],
+    cols: u16,
+    rows: u16,
+    cancelled: &AtomicBool,
+    on_connect: impl FnOnce(&str, UnixStream) -> bool,
+) -> io::Result<InteractiveExec> {
+    exec_interactive_at_with_timeout(sock, container, cmd, user, workdir, env, cols, rows, Duration::from_secs(15), cancelled, on_connect)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn exec_interactive_at_with_timeout(
+    sock: &Path,
+    container: &str,
+    cmd: &[&str],
+    user: Option<&str>,
+    workdir: Option<&str>,
+    env: &[String],
+    cols: u16,
+    rows: u16,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+    on_connect: impl FnOnce(&str, UnixStream) -> bool,
+) -> io::Result<InteractiveExec> {
+    valid_api_id(container)?;
+    let cols = cols.clamp(2, 1000);
+    let rows = rows.clamp(1, 1000);
+    let mut spec = serde_json::json!({
+        "Cmd": cmd,
+        "AttachStdin": true,
+        "AttachStdout": true,
+        "AttachStderr": true,
+        "Tty": true,
+        "ConsoleSize": [rows, cols],
+    });
+    if let Some(u) = user.filter(|s| !s.is_empty()) {
+        spec["User"] = serde_json::json!(u);
+    }
+    if let Some(w) = workdir.filter(|s| !s.is_empty()) {
+        spec["WorkingDir"] = serde_json::json!(w);
+    }
+    if !env.is_empty() {
+        spec["Env"] = serde_json::json!(env);
+    }
+    let created = send_to(sock, "POST", &format!("/containers/{container}/exec"), Some(&spec), "")?;
+    if !created.ok() {
+        return Err(io::Error::other(created.error()));
+    }
+    let id = created.json()["Id"].as_str().unwrap_or_default().to_owned();
+    valid_api_id(&id)?;
+    let s = connect_to(sock, Some(timeout))?;
+    let cancel_handle = s.try_clone()?;
+    if !on_connect(&id, cancel_handle) {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "session closed"));
+    }
+    let mut ds = DeadlineStream::new(s, timeout, cancelled);
+    let body = format!(r#"{{"Detach":false,"Tty":true,"ConsoleSize":[{rows},{cols}]}}"#);
+    let req = format!(
+        "POST /exec/{id}/start HTTP/1.1\r\nHost: kiri\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    ds.write_all(req.as_bytes())?;
+    let mut r = BufReader::new(ds);
+    let (status, len, chunked) = head(&mut r)?;
+    if status != 101 && status != 200 {
+        const MAX_ERR_BODY: usize = 64 << 10;
+        let body = if chunked {
+            read_chunked_capped(&mut r, MAX_ERR_BODY)
+        } else {
+            let mut body = Vec::new();
+            let _ = (&mut r).take(len.unwrap_or(0).min(MAX_ERR_BODY) as u64).read_to_end(&mut body);
+            body
+        };
+        return Err(io::Error::other(format!("exec: {}", Response { status, body }.error())));
+    }
+    let initial = r.buffer().to_vec();
+    let reader = r.into_inner().into_inner();
+    let _ = reader.set_read_timeout(None);
+    let _ = reader.set_write_timeout(None);
+    let writer = reader.try_clone()?;
+    Ok(InteractiveExec { id, initial, reader, writer })
+}
+
+/// Resizes an interactive exec session's PTY (`POST /exec/{id}/resize`).
+#[cfg(unix)]
+pub fn exec_resize(exec_id: &str, cols: u16, rows: u16) -> io::Result<()> {
+    exec_resize_at(&socket()?, exec_id, cols, rows)
+}
+
+#[cfg(unix)]
+fn exec_resize_at(sock: &Path, exec_id: &str, cols: u16, rows: u16) -> io::Result<()> {
+    valid_api_id(exec_id)?;
+    let cols = cols.clamp(2, 1000);
+    let rows = rows.clamp(1, 1000);
+    let r = send_to(sock, "POST", &format!("/exec/{exec_id}/resize?h={rows}&w={cols}"), None, "")?;
+    if r.ok() { Ok(()) } else { Err(io::Error::other(r.error())) }
+}
+
+/// Returns whether an exec session is still reported as running.
+#[cfg(unix)]
+pub fn exec_running(exec_id: &str) -> bool {
+    socket().ok().is_some_and(|sock| exec_running_at(&sock, exec_id))
+}
+
+#[cfg(unix)]
+fn exec_running_at(sock: &Path, exec_id: &str) -> bool {
+    if valid_api_id(exec_id).is_err() {
+        return false;
+    }
+    send_to(sock, "GET", &format!("/exec/{exec_id}/json"), None, "")
+        .ok()
+        .filter(|r| r.ok())
+        .is_some_and(|r| r.json()["Running"].as_bool() == Some(true))
+}
+
+/// Sends `signal` (`HUP` or `KILL`) to a container-namespace shell process group.
+#[cfg(unix)]
+pub fn exec_signal_pid(container: &str, pid: u32, signal: &str, user: Option<&str>) {
+    if pid <= 1 || !matches!(signal, "HUP" | "KILL") || valid_api_id(container).is_err() {
+        return;
+    }
+    let Ok(sock) = socket() else { return };
+    let pid_s = pid.to_string();
+    let script = format!("kill -{signal} -\"$1\" \"$1\" 2>/dev/null || kill -{signal} \"$1\" 2>/dev/null || true");
+    let _ = exec_stream_at(&sock, container, &["sh", "-c", &script, "--", &pid_s], user, None, &[], |_| {});
+}
+
+/// Fallback reaper when a session closes before its PID marker arrives: signals
+/// any container process whose `/proc/<pid>/environ` carries `KIRI_CTERM_SID=<token>`.
+#[cfg(unix)]
+pub fn exec_signal_token(container: &str, token: &str, signal: &str, user: Option<&str>) {
+    if token.is_empty()
+        || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !matches!(signal, "HUP" | "KILL")
+        || valid_api_id(container).is_err()
+    {
+        return;
+    }
+    let Ok(sock) = socket() else { return };
+    let script = format!(
+        "nl='\n'; for f in /proc/[0-9]*/environ; do p=${{f#/proc/}}; p=${{p%/environ}}; [ \"$p\" = \"$$\" ] || [ \"$p\" -le 1 ] 2>/dev/null && continue; case \"${{nl}}$(tr '\\0' '\\n' < \"$f\" 2>/dev/null)${{nl}}\" in *\"${{nl}}KIRI_CTERM_SID=$1${{nl}}\"*) kill -{signal} -\"$p\" \"$p\" 2>/dev/null || kill -{signal} \"$p\" 2>/dev/null || true ;; esac; done"
+    );
+    let _ = exec_stream_at(&sock, container, &["sh", "-c", &script, "--", token], user, None, &[], |_| {});
+}
+
+/// Reads an exited exec session's exit code (`GET /exec/{id}/json`), if available.
+#[cfg(unix)]
+pub fn exec_exit_code(exec_id: &str) -> Option<i32> {
+    let sock = socket().ok()?;
+    exec_exit_code_at(&sock, exec_id)
+}
+
+#[cfg(unix)]
+fn exec_exit_code_at(sock: &Path, exec_id: &str) -> Option<i32> {
+    valid_api_id(exec_id).ok()?;
+    let r = send_to(sock, "GET", &format!("/exec/{exec_id}/json"), None, "").ok()?;
+    if !r.ok() {
+        return None;
+    }
+    let v = r.json();
+    if v["Running"].as_bool() == Some(true) {
+        return None;
+    }
+    v["ExitCode"].as_i64().and_then(|c| i32::try_from(c).ok())
 }
 
 /// A docker CLI: on PATH, else the one bundled in Kiri.app or `libexec/kiri/bin` (or Kiri's bin folder on Windows).
@@ -1105,7 +1793,7 @@ mod tests {
         });
 
         let mut chunks = Vec::new();
-        let (code, full) = super::exec_stream_at(&sock, "c1", &["sh", "-c", "ls"], |chunk| {
+        let (code, full) = super::exec_stream_at(&sock, "c1", &["sh", "-c", "ls"], None, None, &[], |chunk| {
             chunks.push(String::from_utf8_lossy(chunk).into_owned());
             if chunks.len() == 1 {
                 first_seen_tx.send(()).unwrap();
@@ -1135,5 +1823,239 @@ mod tests {
         assert_eq!(resp(404, br#"{"message":"No such container: web"}"#).error(), "No such container: web");
         assert_eq!(resp(400, b"plain failure").error(), "plain failure");
         assert_eq!(resp(401, br#"{"error":"unauthorized"}"#).error(), r#"{"error":"unauthorized"}"#);
+
+        // Oversized chunk headers and huge chunk-size lines must stay bounded.
+        let mut huge = std::io::BufReader::new(&b"ffffffff\r\nhello world"[..]);
+        assert_eq!(super::read_chunked_capped(&mut huge, 5), b"hello");
+        // A valid nonzero chunk with an oversized extension (>128 bytes) must
+        // stop at the 128-byte header limit instead of reading the whole line.
+        let mut long_hdr = b"5;".to_vec();
+        long_hdr.extend(std::iter::repeat_n(b'x', 200));
+        long_hdr.extend_from_slice(b"\r\nhello\r\n0\r\n\r\n");
+        let mut cursor = std::io::Cursor::new(long_hdr);
+        assert!(super::read_chunked_capped(&mut cursor, 64).is_empty());
+        assert!(cursor.position() <= 128, "chunk-size line read exceeded 128 bytes: {}", cursor.position());
+        let mut multi = std::io::BufReader::new(&b"3\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n"[..]);
+        assert_eq!(super::read_chunked_capped(&mut multi, 5), b"abcde");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_interactive_streams_bidirectional_io_resizes_and_validates_ids() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("kiri-client-iterm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("docker.sock");
+
+        let no_cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(super::exec_interactive_at(&sock, "../evil", &["sh"], None, None, &[], 80, 24, &no_cancel, |_, _| true).is_err());
+        assert!(super::exec_interactive_at(&sock, "a b", &["sh"], None, None, &[], 80, 24, &no_cancel, |_, _| true).is_err());
+        assert!(super::exec_interactive_at(&sock, "", &["sh"], None, None, &[], 80, 24, &no_cancel, |_, _| true).is_err());
+        assert!(super::exec_stream_at(&sock, "../evil", &["sh"], None, None, &[], |_| {}).is_err());
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let read_http = |s: &mut std::os::unix::net::UnixStream| {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                loop {
+                    let n = s.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let cl = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: ").or_else(|| l.strip_prefix("content-length: ")))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= hdr_end + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                buf
+            };
+
+            // 1. POST /containers/c1/exec
+            let (mut c1, _) = listener.accept().unwrap();
+            let req1 = String::from_utf8(read_http(&mut c1)).unwrap();
+            assert!(req1.starts_with("POST /containers/c1/exec HTTP/1.1\r\n"), "{req1}");
+            assert!(req1.contains("\"AttachStdin\":true"), "{req1}");
+            assert!(req1.contains("\"Tty\":true"), "{req1}");
+            assert!(req1.contains("\"ConsoleSize\":[24,80]"), "{req1}");
+            c1.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 11\r\n\r\n{\"Id\":\"e1\"}").unwrap();
+
+            // 2. POST /exec/e1/start (upgrade + immediate banner + echo stdin)
+            let (mut c2, _) = listener.accept().unwrap();
+            let req2 = String::from_utf8(read_http(&mut c2)).unwrap();
+            assert!(req2.starts_with("POST /exec/e1/start HTTP/1.1\r\n"), "{req2}");
+            assert!(req2.contains("\"ConsoleSize\":[24,80]"), "{req2}");
+            c2.write_all(b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n$ ").unwrap();
+            c2.flush().unwrap();
+            let mut in_buf = [0u8; 64];
+            let n = c2.read(&mut in_buf).unwrap();
+            assert_eq!(&in_buf[..n], b"pwd\r");
+            c2.write_all(b"/app\r\n").unwrap();
+            c2.flush().unwrap();
+
+            // 3. POST /exec/e1/resize?h=40&w=120
+            let (mut c3, _) = listener.accept().unwrap();
+            let req3 = String::from_utf8(read_http(&mut c3)).unwrap();
+            assert!(req3.starts_with("POST /exec/e1/resize?h=40&w=120 HTTP/1.1\r\n"), "{req3}");
+            c3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+            drop(c2);
+
+            // 4. GET /exec/e1/json
+            let (mut c4, _) = listener.accept().unwrap();
+            let req4 = String::from_utf8(read_http(&mut c4)).unwrap();
+            assert!(req4.starts_with("GET /exec/e1/json HTTP/1.1\r\n"), "{req4}");
+            c4.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n{\"Running\":false,\"ExitCode\":7}").unwrap();
+        });
+
+        let sess = super::exec_interactive_at(&sock, "c1", &["sh"], None, None, &["TERM=xterm-256color".into()], 80, 24, &no_cancel, |_, _| true).unwrap();
+        let (exec_id, initial, mut reader, mut writer) = sess.split();
+        assert_eq!(exec_id, "e1");
+        let mut got = initial;
+        writer.write_all(b"pwd\r").unwrap();
+        writer.flush().unwrap();
+        let mut tmp = [0u8; 64];
+        while !got.ends_with(b"/app\r\n") {
+            let n = reader.read(&mut tmp).unwrap();
+            assert!(n > 0, "unexpected EOF before echoed reply: {:?}", String::from_utf8_lossy(&got));
+            got.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(got, b"$ /app\r\n");
+        super::exec_resize_at(&sock, &exec_id, 120, 40).unwrap();
+        drop(reader);
+        drop(writer);
+        assert_eq!(super::exec_exit_code_at(&sock, &exec_id), Some(7));
+        server.join().unwrap();
+
+        // Shared handshake deadline rejects a slow multi-stage upgrade that
+        // keeps trickling headers past the total budget.
+        let sock2 = dir.join("slow.sock");
+        let listener2 = UnixListener::bind(&sock2).unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut c1, _) = listener2.accept().unwrap();
+            let mut b = [0u8; 512];
+            let _ = c1.read(&mut b);
+            c1.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 11\r\n\r\n{\"Id\":\"e2\"}").unwrap();
+            let (mut c2, _) = listener2.accept().unwrap();
+            let _ = c2.read(&mut b);
+            let _ = c2.write_all(b"HTTP/1.1 101 UPGRADED\r\n");
+            let _ = c2.flush();
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            let _ = c2.write_all(b"Connection: Upgrade\r\n");
+            let _ = c2.flush();
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            let _ = c2.write_all(b"Upgrade: tcp\r\n\r\n");
+            let _ = c2.flush();
+        });
+        let started = std::time::Instant::now();
+        let err = super::exec_interactive_at_with_timeout(
+            &sock2,
+            "c1",
+            &["sh"],
+            None,
+            None,
+            &[],
+            80,
+            24,
+            std::time::Duration::from_millis(250),
+            &no_cancel,
+            |_, _| true,
+        )
+        .err()
+        .expect("expected shared handshake deadline timeout");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "expected TimedOut, got {err:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "handshake exceeded deadline: {:?}", started.elapsed());
+        server2.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_response_decodes_chunked_and_rejects_truncation() {
+        let ok_resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut got = Vec::new();
+        super::read_stream_response(&ok_resp[..], |r| {
+            r.read_to_end(&mut got)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, b"hello world");
+
+        let trunc = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel";
+        let err = super::read_stream_response(&trunc[..], |r| {
+            let mut b = Vec::new();
+            r.read_to_end(&mut b)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let missing_zero = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+        let err = super::read_stream_response(&missing_zero[..], |r| {
+            let mut b = Vec::new();
+            r.read_to_end(&mut b)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let exact_trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello";
+        let err = super::read_stream_response(&exact_trunc[..], |r| {
+            let mut b = Vec::new();
+            r.read_to_end(&mut b)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let err_resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 27\r\n\r\n{\"message\":\"no such thing\"}";
+        let err = super::read_stream_response(&err_resp[..], |_| panic!("must not call body on error")).unwrap_err();
+        assert_eq!(err.to_string(), "no such thing");
+
+        // Strict RFC 9112 chunked parsing: reject +hex, bare LF, malformed chunk ext,
+        // trailer without colon, truncated 0-chunk, and truncated trailer.
+        for bad in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;\r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;=bad\r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=x \r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a \r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nBadTrailerNoColon\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Check: 1"[..],
+        ] {
+            let res = super::read_stream_response(bad, |r| {
+                let mut b = Vec::new();
+                r.read_to_end(&mut b)?;
+                Ok(())
+            });
+            assert!(res.is_err(), "must reject malformed/truncated chunked response");
+        }
+        for ok_ext in [
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"x;;y\";flag\r\nhello\r\n0\r\nX-Ok: 1\r\n\r\n".as_bytes(),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"café\"\r\nhello\r\n0\r\n\r\n".as_bytes(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"caf\xe9\"\r\nhello\r\n0\r\n\r\n",
+        ] {
+            let mut got2 = Vec::new();
+            super::read_stream_response(ok_ext, |r| {
+                r.read_to_end(&mut got2)?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(got2, b"hello");
+        }
     }
 }

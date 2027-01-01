@@ -76,6 +76,9 @@ pub fn command(args: &[String]) -> io::Result<std::process::Command> {
         c
     };
     cmd.env("DOCKER_HOST", format!("unix://{}", socket.display())).env_remove("DOCKER_CONTEXT");
+    #[cfg(target_os = "macos")]
+    crate::setup::ensure_cred_helper_installed();
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     // With DOCKER_HOST and no context, buildx would pick the endpoint's own
     // docker-driver builder, which needs BuildKit inside the engine: name
     // Kiri's, if buildx knows it (the window sets it up) and the person
@@ -92,6 +95,22 @@ pub fn command(args: &[String]) -> io::Result<std::process::Command> {
     Ok(cmd)
 }
 
+/// Runs the Docker CLI against Kiri's socket and captures stdout (non-Windows).
+#[cfg(not(windows))]
+pub fn output(args: &[&str]) -> io::Result<String> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let out = command(&owned)?.output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(io::Error::other(if stderr.is_empty() {
+            format!("docker {} failed", args.first().copied().unwrap_or_default())
+        } else {
+            stderr
+        }));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// On Windows: Kiri's docker.exe, beside this kiri.exe in
 /// %LOCALAPPDATA%\Kiri\bin (else one on PATH), with the `kiri` context
 /// setup made, which reaches the engine in WSL through kiri-win's pipe.
@@ -99,6 +118,30 @@ pub fn command(args: &[String]) -> io::Result<std::process::Command> {
 #[cfg(windows)]
 pub fn run(args: &[String]) -> io::Result<()> {
     run_with_stdin(args, None)
+}
+
+#[cfg(windows)]
+pub fn output(args: &[&str]) -> io::Result<String> {
+    crate::setup_win::heal_quietly();
+    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("docker.exe"))).filter(|d| d.is_file());
+    let mut cmd = std::process::Command::new(beside.unwrap_or_else(|| "docker.exe".into()));
+    cmd.args(["--context", crate::flavor::CONTEXT.get()])
+        .args(args)
+        .env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT");
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
+    let out = cmd
+        .output()
+        .map_err(|e| io::Error::other(format!("could not run docker.exe ({e}); open Kiri once to set it up")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(io::Error::other(if stderr.is_empty() {
+            format!("docker {} failed", args.first().copied().unwrap_or_default())
+        } else {
+            stderr
+        }));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(windows)]
@@ -111,6 +154,7 @@ pub fn run_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> io::Result
         .args(args)
         .env_remove("DOCKER_HOST")
         .env_remove("DOCKER_CONTEXT");
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     if stdin_bytes.is_some() {
         cmd.stdin(std::process::Stdio::piped());
     }
@@ -131,7 +175,8 @@ pub fn run_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> io::Result
 /// the CLI stops at BuildKit's options ("unknown flag") and clones a Git
 /// context here, by its own rules and through this machine's names. With
 /// the plugin but without Kiri's builder, buildx picks the engine's own
-/// docker-driver builder, which Kiri does not serve: every build fails.
+/// docker-driver builder: Kiri serves that too (`POST /grpc`, `POST /session`,
+/// in the same BuildKit), but `kiri` expects its named builder to exist.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StandaloneInvoke {
@@ -426,7 +471,8 @@ fn find_compose(docker: &std::path::Path, dirs: &[std::path::PathBuf], path_var:
     }
     let from_path: Vec<std::path::PathBuf> = path_var.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
     for dir in dirs.iter().chain(&from_path) {
-        let cand = dir.join("docker-compose");
+        // The window runs actions from a different directory than this probe.
+        let Ok(cand) = std::path::absolute(dir.join("docker-compose")) else { continue };
         if !is_executable_file(&cand) {
             continue;
         }
@@ -608,6 +654,20 @@ mod tests {
         // The plugin is also found on PATH.
         let via = find_compose(&docker, &[], Some(dir.as_os_str()), "unix:///x.sock");
         assert_eq!(via, ComposeVia::Plugin(dir.join("docker-compose")));
+    }
+
+    #[test]
+    fn relative_compose_plugin_survives_a_change_of_working_directory() {
+        let docker = fake_docker("compose-relative", "exit 1");
+        let dir = std::path::PathBuf::from(format!("kiri-compose-relative-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        fake_plugin(&dir, "exit 0");
+        let via = find_compose(&docker, &[], Some(dir.as_os_str()), "unix:///x.sock");
+        let mut cmd = compose_command(&docker, "unix:///x.sock", via).unwrap();
+        let outcome = cmd.current_dir(docker.parent().unwrap()).args(ACTION).status();
+        std::fs::remove_file(dir.join("docker-compose")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(outcome.unwrap().success());
     }
 
     #[test]

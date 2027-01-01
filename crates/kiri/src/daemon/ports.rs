@@ -37,6 +37,10 @@ const UDP_RELAY_PORT: u32 = 1029;
 /// sometimes drops; agents before it have only `RELAY_PORT`.
 const RELAY_FRAMED_PORT: u32 = 1030;
 static NO_FRAMED_RELAY: AtomicBool = AtomicBool::new(false);
+static FRAMED_RELAY_SEEN: AtomicBool = AtomicBool::new(false);
+/// The VM also refuses a dial when a burst fills its queue: the waits before
+/// trying again. Nothing has been sent by then, so nothing is sent twice.
+const REFUSED_WAITS: [Duration; 5] = [Duration::from_millis(5), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(40), Duration::from_millis(80)];
 /// A UDP client quiet this long has its session closed, as conntrack does.
 const UDP_IDLE: Duration = Duration::from_secs(60);
 /// Port-53 DNS queries churn many short-lived client ports, so reap faster
@@ -52,7 +56,9 @@ const TCP_STALL: Duration = Duration::from_secs(300);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const KEEPALIVE_PROBES: libc::c_int = 9;
-const MAX_TCP_SESSIONS: usize = 1024;
+/// Each takes two threads, and a Mac may allow a process no more than 2048
+/// (`kern.num_taskthreads`): the rest are left for the engine's API.
+const MAX_TCP_SESSIONS: usize = if cfg!(target_os = "macos") { 896 } else { 1024 };
 static TCP_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 /// Connections from other machines (a port published on 0.0.0.0 is open
 /// to the LAN): each may hold this many at once, and all of them together
@@ -80,6 +86,8 @@ const NAT_RETRY: Duration = Duration::from_secs(30);
 struct NatFallbackState {
     down_until: Mutex<Option<Instant>>,
     timeouts: AtomicUsize,
+    /// True while the NAT network is currently unreachable (cleared on recovery).
+    down: AtomicBool,
     /// Set once this run has warned that the NAT network is unreachable.
     warned: AtomicBool,
 }
@@ -89,6 +97,7 @@ impl NatFallbackState {
         Self {
             down_until: Mutex::new(None),
             timeouts: AtomicUsize::new(0),
+            down: AtomicBool::new(false),
             warned: AtomicBool::new(false),
         }
     }
@@ -111,17 +120,113 @@ static NAT_STATE: NatFallbackState = NatFallbackState::new();
 /// defence-in-depth so `ports` never binds, NAT-publishes, or vsock-relays an
 /// `--internal` network endpoint.
 static INTERNAL_SUBNETS: Mutex<Vec<([u8; 4], u8)>> = Mutex::new(Vec::new());
+/// IPv6 subnets of `--internal` networks, synced from `Engine` alongside
+/// `INTERNAL_SUBNETS` so Linux/WSL published-port listeners reject peers from
+/// `--internal` networks on both IPv4 and IPv6.
+#[cfg(target_os = "linux")]
+static INTERNAL_SUBNETS6: Mutex<Vec<([u8; 16], u8)>> = Mutex::new(Vec::new());
+
+/// Bridge interface names of `--internal` networks, synced from `Engine` so
+/// IPv6 link-local peers (`fe80::...%<bridge>`) arriving on an `--internal`
+/// bridge are rejected by their kernel-assigned `scope_id`.
+#[cfg(target_os = "linux")]
+static INTERNAL_BRIDGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn set_internal_subnets(subnets: Vec<([u8; 4], u8)>) {
     *INTERNAL_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()) = subnets;
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_internal_subnets6(subnets: Vec<([u8; 16], u8)>) {
+    *INTERNAL_SUBNETS6.lock().unwrap_or_else(|e| e.into_inner()) = subnets;
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_internal_bridges(bridges: Vec<String>) {
+    *INTERNAL_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()) = bridges;
 }
 
 fn current_internal_subnets() -> Vec<([u8; 4], u8)> {
     INTERNAL_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+#[cfg(target_os = "linux")]
+fn current_internal_subnets6() -> Vec<([u8; 16], u8)> {
+    INTERNAL_SUBNETS6.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(target_os = "linux")]
+fn current_internal_bridges() -> Vec<String> {
+    INTERNAL_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(target_os = "linux")]
+fn ifindex_name(idx: u32) -> Option<String> {
+    if idx == 0 {
+        return None;
+    }
+    let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `buf` is IF_NAMESIZE bytes long as required by `if_indextoname`.
+    let ptr = unsafe { libc::if_indextoname(idx, buf.as_mut_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `if_indextoname` NUL-terminates `buf` on non-null return.
+    unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().ok().map(str::to_owned)
+}
+
 fn is_internal_ip_in(ip: [u8; 4], subnets: &[([u8; 4], u8)]) -> bool {
     ip != [0; 4] && subnets.iter().any(|&(net, prefix)| cidr_contains(net, prefix, ip))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_internal_peer_in(
+    peer: SocketAddr,
+    v4: &[([u8; 4], u8)],
+    v6: &[([u8; 16], u8)],
+    bridges: &[String],
+    resolve_ifname: impl FnOnce(u32) -> Option<String>,
+) -> bool {
+    if let SocketAddr::V6(sa) = peer
+        && sa.ip().is_unicast_link_local()
+        && !bridges.is_empty()
+    {
+        return match resolve_ifname(sa.scope_id()) {
+            Some(name) => bridges.iter().any(|b| b == &name),
+            // Fail closed if the kernel scope_id cannot be resolved while an
+            // --internal bridge exists.
+            None => true,
+        };
+    }
+    match peer.ip().to_canonical() {
+        IpAddr::V4(ip) => is_internal_ip_in(ip.octets(), v4),
+        IpAddr::V6(ip) => {
+            let octets = ip.octets();
+            octets != [0; 16] && v6.iter().any(|&(net, prefix)| cidr6_contains(net, prefix, octets))
+        }
+    }
+}
+
+/// Encodes actually-bound non-loopback host sockets into `GuardPorts` lines
+/// (`"4|6\ttcp|udp\t<bind_ip>\t<port>"`) for the Linux host agent.
+#[cfg(any(target_os = "linux", test))]
+fn build_internal_guard_specs(bound_sockets: &[(String, String, u16)]) -> String {
+    let mut lines = Vec::new();
+    for (proto, bind_ip, port) in bound_sockets {
+        if *port == 0 || (proto != "tcp" && proto != "udp") {
+            continue;
+        }
+        let Ok(ip) = bind_ip.parse::<IpAddr>() else { continue };
+        if ip.is_loopback() {
+            continue;
+        }
+        let fam = if ip.is_ipv6() { "6" } else { "4" };
+        let line = format!("{fam}\t{proto}\t{ip}\t{port}");
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
 }
 
 fn check_open_endpoint(ip: [u8; 4], target_internal: bool, internal_subnets: &[([u8; 4], u8)]) -> io::Result<()> {
@@ -150,17 +255,57 @@ pub fn shared_nat_active() -> bool {
     match SHARED_NAT_STATE.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => super::engine::shared_nat(),
+        _ => super::engine::effective_nat_modes(
+            super::engine::shared_nat(),
+            super::engine::userspace_nat(),
+            kiri_vmm::hvf_active(),
+        )
+        .0,
     }
+}
+
+/// Running VM's userspace NAT state on macOS, encoded as `SHARED_NAT_STATE`.
+/// With it the VM has `eth0` but no InternetSharing: no `vmnet` bridge the Mac
+/// can dial the guest on, so published ports stay relayed over vsock (#1467).
+static USERSPACE_NAT_STATE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_userspace_nat_active(active: Option<bool>) {
+    let val = match active {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    USERSPACE_NAT_STATE.store(val, Ordering::Relaxed);
+}
+
+pub fn userspace_nat_active() -> bool {
+    match USERSPACE_NAT_STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => super::engine::effective_nat_modes(
+            super::engine::shared_nat(),
+            super::engine::userspace_nat(),
+            kiri_vmm::hvf_active(),
+        )
+        .1,
+    }
+}
+
+/// Whether the VM has a network card of its own (`eth0`), behind shared NAT
+/// or Kiri's userspace NAT, rather than host egress over vsock.
+pub fn vm_has_uplink() -> bool {
+    shared_nat_active() || userspace_nat_active()
 }
 
 static HOST_PORT_53_BINDS: AtomicUsize = AtomicUsize::new(0);
 
-struct HostPort53Guard;
+pub(crate) struct HostPort53Guard;
 
 impl HostPort53Guard {
-    fn acquire() -> Self {
+    pub(crate) fn acquire() -> Self {
         HOST_PORT_53_BINDS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        kiri_vmm::usernet::enter_skip_loopback_dns();
         Self
     }
 }
@@ -168,6 +313,8 @@ impl HostPort53Guard {
 impl Drop for HostPort53Guard {
     fn drop(&mut self) {
         HOST_PORT_53_BINDS.fetch_sub(1, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        kiri_vmm::usernet::leave_skip_loopback_dns();
     }
 }
 
@@ -240,7 +387,7 @@ fn take_budget(state: Option<(f64, Instant)>, now: Instant) -> ((f64, Instant), 
 }
 
 /// One relayed connection; `peer` is set for one from another machine.
-struct TcpPermit {
+pub(crate) struct TcpPermit {
     peer: Option<IpAddr>,
 }
 
@@ -259,18 +406,30 @@ impl Drop for TcpPermit {
     }
 }
 
+pub(crate) fn acquire_tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
+    tcp_permit(peer)
+}
+
 fn tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
     let peer = peer.to_canonical();
     let mut remote = (!peer.is_loopback()).then(|| REMOTE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()));
-    if let Some(peers) = &remote {
-        if peers.get(&peer).copied().unwrap_or(0) >= MAX_PEER_SESSIONS || peers.values().sum::<usize>() >= MAX_REMOTE_SESSIONS {
-            return None;
+    let over = remote.as_ref().and_then(|peers| {
+        let from_peer = peers.get(&peer).copied().unwrap_or(0);
+        if from_peer >= MAX_PEER_SESSIONS {
+            return Some((MAX_PEER_SESSIONS, "from one machine", from_peer));
         }
+        let from_remote = peers.values().sum::<usize>();
+        (from_remote >= MAX_REMOTE_SESSIONS).then_some((MAX_REMOTE_SESSIONS, "from other machines", from_remote))
+    });
+    if let Some((max, from, open)) = over {
+        drop(remote);
+        return refused(peer, max, from, open);
     }
     let mut current = TCP_SESSIONS.load(Ordering::Relaxed);
     loop {
         if current >= MAX_TCP_SESSIONS {
-            return None;
+            drop(remote);
+            return refused(peer, MAX_TCP_SESSIONS, "in all", current);
         }
         match TCP_SESSIONS.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed) {
             Ok(_) => break,
@@ -281,6 +440,89 @@ fn tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
         *peers.entry(peer).or_default() += 1;
     }
     Some(TcpPermit { peer: remote.map(|_| peer) })
+}
+
+/// A warning that could repeat on every connection is written at most
+/// this often, with the count of those not written since.
+const WARN_EVERY: Duration = Duration::from_secs(10);
+
+struct Throttled(Mutex<(Option<Instant>, usize)>);
+
+impl Throttled {
+    const fn new() -> Self {
+        Self(Mutex::new((None, 0)))
+    }
+
+    /// `Some(skipped)` when this one is written, `None` when it is counted.
+    fn due(&self, now: Instant) -> Option<usize> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (last, skipped) = &mut *state;
+        if last.is_some_and(|t| now.saturating_duration_since(t) < WARN_EVERY) {
+            *skipped += 1;
+            return None;
+        }
+        *last = Some(now);
+        Some(std::mem::take(skipped))
+    }
+}
+
+static NO_PERMIT: Throttled = Throttled::new();
+static RELAY_FAILED: Throttled = Throttled::new();
+static NO_THREAD: Throttled = Throttled::new();
+
+/// Runs one connection on its own thread. Out of threads, `f` is dropped,
+/// which closes that connection and frees its permit; this says why.
+fn spawn_relay(name: &str, f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f)
+        && let Some(skipped) = NO_THREAD.due(Instant::now())
+    {
+        crate::diag::warn!("a connection was closed: no thread could be started for it", relay = name, error = e, also_closed = skipped);
+    }
+}
+
+/// A connection turned away at a session limit is closed at once; this
+/// says why, since the client sees only a reset. `open` is the count the
+/// limit `max` applies to. Called with no lock held.
+fn refused(peer: IpAddr, max: usize, from: &'static str, open: usize) -> Option<TcpPermit> {
+    if let Some(skipped) = NO_PERMIT.due(Instant::now()) {
+        crate::diag::warn!("a connection was closed: too many relayed connections are open", limit = format!("{max} {from}"), open = open, peer = peer, also_closed = skipped);
+    }
+    None
+}
+
+/// Errors that say nothing about Kiri: nothing listens on the container's
+/// port (a Linux host dials it itself; on a Mac a refused vsock dial is the
+/// VM's relay, see `vm_relay_refused`), the endpoint is not open to the
+/// Mac, or the container's end went away.
+fn expected_relay_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
+}
+
+/// A refused vsock dial means the VM's relay is not listening, not the
+/// container's port (the relay reports that by closing the stream): Kiri's
+/// own failure, so it must not read as `ConnectionRefused`.
+fn vm_relay_refused(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::ConnectionRefused {
+        io::Error::other(format!("the VM's port relay is not listening: {e}"))
+    } else {
+        e
+    }
+}
+
+fn relay_failed(port: u16, e: &io::Error) {
+    if expected_relay_error(e) {
+        crate::diag::debug!("published port connection ended", port = port, error = e);
+    } else if let Some(skipped) = RELAY_FAILED.due(Instant::now()) {
+        crate::diag::warn!("a published port's connection failed", port = port, error = e, also_failed = skipped);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,11 +645,9 @@ fn persist_windows_host_ips(state_dir: Option<&std::path::Path>, addresses: &BTr
     };
     let list: Vec<String> = addresses.iter().map(ToString::to_string).collect();
     if let Ok(bytes) = serde_json::to_vec(&list) {
-        let tmp = dir.join("win-host-ips.json.tmp");
+        let _ = std::fs::create_dir_all(dir);
         let path = dir.join("win-host-ips.json");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = kiri_image::jsonfile::replace(&path, &bytes, kiri_image::jsonfile::Durable::Now);
     }
 }
 
@@ -848,8 +1088,11 @@ pub struct Forwards {
     loopback: Option<(Arc<VmLink>, String)>,
     /// Tracks an active host port-53 binding while these forwards stay up (#760).
     host_port_53: Option<HostPort53Guard>,
-    /// What was actually bound: (binding, host address, host port).
+    /// Reported bindings: (binding, user-requested host address, host port).
     pub bound: Vec<(Binding, String, u16)>,
+    /// Actual listening socket endpoints: (proto, bind IP, host port), including
+    /// macOS loopback fallback wildcards and WSL eth0/auxiliary sockets.
+    pub(super) bound_sockets: Vec<(String, String, u16)>,
     /// Guest target IPv4 address these forwards point to (`[0; 4]` in test dummies without an IP).
     pub(super) target_ip: [u8; 4],
     #[cfg(test)]
@@ -895,6 +1138,7 @@ impl Forwards {
             loopback: None,
             host_port_53: None,
             bound,
+            bound_sockets: Vec::new(),
             target_ip,
             on_drop: Some(Box::new(on_drop)),
         }
@@ -1102,10 +1346,11 @@ fn host_addr(ip: &str, port: u16) -> io::Result<SocketAddr> {
 }
 
 /// What one binding listens on: its own address, or with no address the
-/// network's default (`host_binding_ipv4`), or with neither (or a default of
-/// 0.0.0.0) both 0.0.0.0 and `::` (the IPv6 one only when the host has
-/// IPv6), as Docker binds them and lists them in `docker port`. A default
-/// of `::` binds IPv6 alone; any other address binds only itself.
+/// network's `host_binding_ipv4` (or the engine's `daemon.json` `"ip"`), or
+/// with neither (or a default of 0.0.0.0) both 0.0.0.0 and `::` (the IPv6 one
+/// only when the host has IPv6), as Docker binds them and lists them in
+/// `docker port`. A default of `::` binds IPv6 alone; any other address binds
+/// only itself.
 fn listen_addrs(b: &Binding, default: Option<IpAddr>) -> Vec<(String, bool)> {
     match (b.host_ip.as_str(), default) {
         ("", Some(ip)) if ip != IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) => vec![(ip.to_string(), true)],
@@ -1180,6 +1425,39 @@ fn is_non_default_ipv4_loopback(ip: &str) -> bool {
     ip.parse::<std::net::Ipv4Addr>().is_ok_and(|v4| v4.is_loopback() && v4 != std::net::Ipv4Addr::LOCALHOST)
 }
 
+/// Whether a listener on `bound_ip` and a bind attempt on `ip` can clash.
+/// Both addresses are parsed to `IpAddr` so non-canonical IPv6 forms
+/// (`::1` vs `0:0:0:0:0:0:0:1`, `::` vs `0:0::0`) compare accurately.
+/// A wildcard (`0.0.0.0` or `::`) covers concrete addresses of its own family
+/// only (`IPV6_V6ONLY` keeps IPv4 and IPv6 wildcards separate).
+pub fn bound_ip_overlaps(bound_ip: &str, ip: &str) -> bool {
+    fn parse(s: &str) -> Option<IpAddr> {
+        s.trim_start_matches('[').trim_end_matches(']').parse().ok()
+    }
+    match (parse(bound_ip), parse(ip)) {
+        (Some(a), Some(b)) => a == b || ((a.is_unspecified() || b.is_unspecified()) && a.is_ipv4() == b.is_ipv4()),
+        _ => bound_ip == ip,
+    }
+}
+
+impl Forwards {
+    /// Whether any listener held by these forwards overlaps `(port, proto, ip)`.
+    /// Checks actual listening sockets first (covering macOS low-port wildcard
+    /// fallback and WSL `eth0`/auxiliary sockets) and falls back to `bound`
+    /// (for test fixtures that construct `Forwards` directly).
+    pub(super) fn holds_port(&self, port: u16, proto: &str, ip: &str) -> bool {
+        if !self.bound_sockets.is_empty() {
+            self.bound_sockets
+                .iter()
+                .any(|(p, bind_ip, bound_port)| *bound_port == port && p == proto && bound_ip_overlaps(bind_ip, ip))
+        } else {
+            self.bound
+                .iter()
+                .any(|(b, bound_ip, bound_port)| *bound_port == port && b.proto == proto && bound_ip_overlaps(bound_ip, ip))
+        }
+    }
+}
+
 fn format_bind_error(
     e: io::Error,
     shown_ip: &str,
@@ -1192,7 +1470,12 @@ fn format_bind_error(
     if e.kind() == io::ErrorKind::AddrInUse {
         let by = holder_name.map(|name| format!(" (in use by {name})")).unwrap_or_default();
         let mut msg = format!("Bind for {shown_ip}:{host_port} failed: port is already allocated{by}");
-        if is_macos && host_port == 53 && (shared_nat_active || holder_name.is_some_and(|n| n.eq_ignore_ascii_case("mDNSResponder"))) {
+        let held_by_container = holder_name.is_some_and(|n| n.starts_with("container "));
+        if is_macos
+            && host_port == 53
+            && !held_by_container
+            && (shared_nat_active || holder_name.is_some_and(|n| n.eq_ignore_ascii_case("mDNSResponder")))
+        {
             msg.push_str("; macOS shared NAT uses port 53 (mDNSResponder): run `kiri vm set --shared-nat off` and restart Kiri, or bind a high port with `/etc/resolver/<domain>` (`port <N>`)");
         }
         return io::Error::new(e.kind(), msg);
@@ -1226,27 +1509,74 @@ fn peer_allowed(peer: IpAddr, loopback_only: bool) -> bool {
     !loopback_only || peer.to_canonical().is_loopback()
 }
 
+/// Checks both the macOS low-port loopback restriction and (on Linux/WSL) that
+/// a peer on an `--internal` network (by IPv4/IPv6 subnet or IPv6 link-local
+/// `scope_id`) cannot reach published external container ports through its own
+/// bridge gateway.
+#[cfg(any(target_os = "linux", test))]
+fn peer_allowed_for_listener_with(
+    peer: SocketAddr,
+    loopback_only: bool,
+    reject_internal: bool,
+    internal_v4: &[([u8; 4], u8)],
+    internal_v6: &[([u8; 16], u8)],
+    internal_bridges: &[String],
+    resolve_ifname: impl FnOnce(u32) -> Option<String>,
+) -> bool {
+    peer_allowed(peer.ip(), loopback_only)
+        && !(reject_internal && is_internal_peer_in(peer, internal_v4, internal_v6, internal_bridges, resolve_ifname))
+}
+
+fn peer_allowed_for_listener(peer: SocketAddr, loopback_only: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        peer_allowed_for_listener_with(
+            peer,
+            loopback_only,
+            true,
+            &current_internal_subnets(),
+            &current_internal_subnets6(),
+            &current_internal_bridges(),
+            ifindex_name,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        peer_allowed(peer.ip(), loopback_only)
+    }
+}
+
+fn bind_with_macos_low_loopback_checked(
+    addr: SocketAddr,
+    port: u16,
+    is_udp: bool,
+    step_aside: impl FnMut(u16) -> bool,
+) -> Result<(OwnedFd, bool), (io::Error, bool)> {
+    let bind = |a: SocketAddr, u: bool| {
+        let bind_lo0 = addr.ip().is_loopback() && a.ip().is_unspecified();
+        bind_socket_on_if(a, u, bind_lo0)
+    };
+    bind_with_macos_low_loopback_detail(addr, port, is_udp, cfg!(target_os = "macos"), bind, step_aside)
+}
+
+#[cfg(test)]
 fn bind_with_macos_low_loopback(
     addr: SocketAddr,
     port: u16,
     is_udp: bool,
     step_aside: impl FnMut(u16) -> bool,
 ) -> io::Result<(OwnedFd, bool)> {
-    let bind = |a: SocketAddr, u: bool| {
-        let bind_lo0 = addr.ip().is_loopback() && a.ip().is_unspecified();
-        bind_socket_on_if(a, u, bind_lo0)
-    };
-    bind_with_macos_low_loopback_with(addr, port, is_udp, cfg!(target_os = "macos"), bind, step_aside)
+    bind_with_macos_low_loopback_checked(addr, port, is_udp, step_aside).map_err(|(e, _)| e)
 }
 
-fn bind_with_macos_low_loopback_with<T>(
+fn bind_with_macos_low_loopback_detail<T>(
     addr: SocketAddr,
     port: u16,
     is_udp: bool,
     is_macos: bool,
     mut bind: impl FnMut(SocketAddr, bool) -> io::Result<T>,
     mut step_aside: impl FnMut(u16) -> bool,
-) -> io::Result<(T, bool)> {
+) -> Result<(T, bool), (io::Error, bool)> {
     let mut try_bind = |a: SocketAddr| {
         bind(a, is_udp).or_else(|e| {
             if e.kind() == io::ErrorKind::AddrInUse && !is_udp && port != 0 && step_aside(port) {
@@ -1270,10 +1600,22 @@ fn bind_with_macos_low_loopback_with<T>(
                 && addr.ip().is_loopback()
                 && (1..1024).contains(&port) =>
         {
-            try_bind(wildcard_of(addr)).map(|s| (s, true))
+            try_bind(wildcard_of(addr)).map(|s| (s, true)).map_err(|e| (e, true))
         }
-        Err(e) => Err(e),
+        Err(e) => Err((e, false)),
     }
+}
+
+#[cfg(test)]
+fn bind_with_macos_low_loopback_with<T>(
+    addr: SocketAddr,
+    port: u16,
+    is_udp: bool,
+    is_macos: bool,
+    bind: impl FnMut(SocketAddr, bool) -> io::Result<T>,
+    step_aside: impl FnMut(u16) -> bool,
+) -> io::Result<(T, bool)> {
+    bind_with_macos_low_loopback_detail(addr, port, is_udp, is_macos, bind, step_aside).map_err(|(e, _)| e)
 }
 
 /// Result of attempting Linux-host kernel DNAT publication for a container's
@@ -1355,13 +1697,153 @@ fn publish_linux_host<T, U>(
     }
 }
 
-/// Binds every port first (so a clash fails the start cleanly), then starts
-/// one accept thread per listener. `default_ip` is the address a binding
-/// with none of its own listens on (the network's `host_binding_ipv4`).
-pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4], default_ip: Option<IpAddr>) -> io::Result<Forwards> {
-    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets())
+fn should_retry_optional_bind(required: bool, err: &io::Error, attempt: usize, max_attempts: usize) -> bool {
+    !required && err.kind() == io::ErrorKind::AddrInUse && attempt < max_attempts
 }
 
+/// Runs the random-wildcard dual-stack bind loop over `addrs`, retrying up to
+/// `max_attempts` times when an optional secondary bind (typically IPv6 `::`)
+/// returns `AddrInUse`, dropping every socket opened in the failed attempt.
+fn bind_addrs_with_retry<S, E, F>(
+    addrs: &[(String, bool)],
+    initial_port: u16,
+    max_attempts: usize,
+    mut bind_one: F,
+) -> Result<Vec<(String, u16, S)>, E>
+where
+    F: FnMut(&str, u16, bool) -> Result<Option<(u16, S)>, (io::Error, E)>,
+{
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let mut bound: Vec<(String, u16, S)> = Vec::with_capacity(addrs.len());
+        let mut port = initial_port;
+        let mut retry = false;
+        for (ip, required) in addrs {
+            match bind_one(ip, port, *required) {
+                Ok(Some((actual_port, sock))) => {
+                    port = actual_port;
+                    bound.push((ip.clone(), port, sock));
+                }
+                Ok(None) => continue,
+                Err((_, err)) if *required => return Err(err),
+                Err((io_err, _)) if should_retry_optional_bind(*required, &io_err, attempt, max_attempts) => {
+                    bound.clear();
+                    retry = true;
+                    break;
+                }
+                Err((io_err, _)) => {
+                    crate::diag::debug!("published port has no IPv6 listener", port = port, error = io_err);
+                    continue;
+                }
+            }
+        }
+        if !retry {
+            return Ok(bound);
+        }
+    }
+}
+
+/// Binds every port first (so a clash fails the start cleanly), then starts
+/// one accept thread per listener. `default_ip` is the address a binding
+/// with none of its own listens on (the network's `host_binding_ipv4` or the
+/// engine's `daemon.json` `"ip"`).
+pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4], default_ip: Option<IpAddr>) -> io::Result<Forwards> {
+    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), &|_port, _proto, _ip| None)
+}
+
+/// `start`, with the engine's answer to which of its containers holds a port
+/// Returns true if any local process already listens on `port` on IPv4 wildcard
+/// (`0.0.0.0`), IPv4 loopback (`127.0.0.1`), IPv6 wildcard (`::`), or IPv6
+/// loopback (`::1`), using trial `bind()` calls with `SO_REUSEADDR` (and
+/// without `SO_REUSEPORT`).
+///
+/// Using `SO_REUSEADDR` lets a port in `TIME_WAIT` be reused normally when a
+/// guest server restarts, while still returning `EADDRINUSE` against any live
+/// listener on `0.0.0.0`, `127.0.0.1`, `[::]`, or `[::1]` (with or without
+/// `SO_REUSEADDR` or `SO_REUSEPORT`), preventing macOS `localhost` hijacking.
+pub fn loopback_v4_port_conflicts(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let probes = [
+        SocketAddr::from(([0, 0, 0, 0], port)),
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from(([0u16; 8], port)),
+        SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], port)),
+    ];
+    for addr in probes {
+        let family = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+        #[cfg(target_os = "linux")]
+        let ty = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let ty = libc::SOCK_STREAM;
+        // SAFETY: plain socket creation; immediately owned and closed on drop.
+        let fd = unsafe { libc::socket(family, ty, 0) };
+        if fd < 0 {
+            continue;
+        }
+        // SAFETY: `fd` is fresh and owned exclusively by this scope.
+        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        let _ = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        let one: libc::c_int = 1;
+        // Set SO_REUSEADDR (never SO_REUSEPORT) so TIME_WAIT sockets do not
+        // cause spurious shifts while live listeners still return EADDRINUSE.
+        let _ = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if addr.is_ipv6() {
+            let _ = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+        }
+        let (storage, len) = sockaddr_of(addr);
+        if unsafe { libc::bind(sock.as_raw_fd(), (&storage as *const libc::sockaddr_storage).cast(), len) } != 0 {
+            let err = io::Error::last_os_error();
+            if matches!(err.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Starts forwards without asking Kiri's domain router to step aside on port
+/// conflicts (used for automatic machine port forwarding so discovered services
+/// shift to the next free port instead of displacing local domain routing).
+pub fn start_no_preempt(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4], default_ip: Option<IpAddr>) -> io::Result<Forwards> {
+    start_checked_with_preempt(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), &|_, _, _| None, false)
+}
+
+/// Starts forwards, resolving the container holding any port that is in use.
+/// `ports.rs` does not know about containers: the caller passes a resolver, and
+/// `holder()` stays the fallback for a program outside Kiri. The resolver sees
+/// `(host port, protocol, bind address)`.
+pub fn start_with_holder(
+    vm: Arc<VmLink>,
+    id: &str,
+    bindings: &[Binding],
+    target_ip: [u8; 4],
+    default_ip: Option<IpAddr>,
+    resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
+) -> io::Result<Forwards> {
+    start_checked(vm, id, bindings, target_ip, default_ip, false, &current_internal_subnets(), resolve_holder)
+}
+
+// Test entry: the endpoint check's inputs and the holder resolver stay explicit.
+#[allow(clippy::too_many_arguments)]
 fn start_checked(
     vm: Arc<VmLink>,
     id: &str,
@@ -1370,6 +1852,22 @@ fn start_checked(
     default_ip: Option<IpAddr>,
     target_internal: bool,
     internal_subnets: &[([u8; 4], u8)],
+    resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
+) -> io::Result<Forwards> {
+    start_checked_with_preempt(vm, id, bindings, target_ip, default_ip, target_internal, internal_subnets, resolve_holder, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_checked_with_preempt(
+    vm: Arc<VmLink>,
+    id: &str,
+    bindings: &[Binding],
+    target_ip: [u8; 4],
+    default_ip: Option<IpAddr>,
+    target_internal: bool,
+    internal_subnets: &[([u8; 4], u8)],
+    resolve_holder: &dyn Fn(u16, &str, &str) -> Option<String>,
+    preempt_domains: bool,
 ) -> io::Result<Forwards> {
     check_open_endpoint(target_ip, target_internal, internal_subnets)?;
     let in_wsl = super::binds::wsl().is_some();
@@ -1386,20 +1884,39 @@ fn start_checked(
     let mut udp: Vec<(Binding, Option<String>, String, u16, bool, UdpSocket)> = Vec::new();
     for b in bindings {
         // A port picked by the kernel (0) is picked once: the `::` listener
-        // takes the one 0.0.0.0 got.
-        let mut port = b.host_port;
-        for (ip, required) in listen_addrs(b, default_ip) {
-            let addr = host_addr(&ip, port)?;
-            let taken = |e: io::Error| {
-                let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.clone() };
-                // Docker's words, then who has the port when it is not Kiri.
-                let by = (e.kind() == io::ErrorKind::AddrInUse).then(|| holder(b.host_port, b.proto == "udp")).flatten();
-                format_bind_error(e, &shown, &ip, b.host_port, by.as_deref(), cfg!(target_os = "macos"), shared_nat_active())
+        // takes the one 0.0.0.0 got. When binding a random wildcard port
+        // (`b.host_port == 0`), if `::` is already held by another process
+        // (`AddrInUse`), retry with a fresh ephemeral port so clients connecting
+        // to `localhost:<port>` over IPv6 (`::1`) never hit an unrelated server.
+        let addrs = listen_addrs(b, default_ip);
+        let max_attempts = if b.host_port == 0 && addrs.len() > 1 { 16 } else { 1 };
+        enum BoundSock {
+            Tcp(TcpListener),
+            Udp(UdpSocket),
+        }
+        let bound_for_binding = bind_addrs_with_retry(&addrs, b.host_port, max_attempts, |ip, port, required| {
+            let addr = host_addr(ip, port).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let taken = |e: io::Error, lookup_ip: &str| {
+                if !required {
+                    let dup = io::Error::new(e.kind(), e.to_string());
+                    return (e, dup);
+                }
+                let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.to_owned() };
+                // Docker's words, then who has the port: one of our own
+                // containers first (matched against the socket address that
+                // actually failed to bind), else the program outside Kiri.
+                let by = (e.kind() == io::ErrorKind::AddrInUse)
+                    .then(|| resolve_holder(b.host_port, &b.proto, lookup_ip).or_else(|| holder(b.host_port, b.proto == "udp")))
+                    .flatten();
+                let formatted = format_bind_error(io::Error::new(e.kind(), e.to_string()), &shown, ip, b.host_port, by.as_deref(), cfg!(target_os = "macos"), shared_nat_active());
+                (e, formatted)
             };
             let is_udp = b.proto == "udp";
-            let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback(addr, port, is_udp, super::domains::step_aside) {
+            let step_aside = |p: u16| preempt_domains && super::domains::step_aside(p);
+            let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback_checked(addr, port, is_udp, step_aside) {
                 Ok((s, true)) => (Ok(s), wildcard_of(addr).ip().to_string(), true),
-                Ok((s, false)) => (Ok(s), ip.clone(), false),
+                Ok((s, false)) => (Ok(s), ip.to_owned(), false),
+                Err((e, true)) => (Err(e), wildcard_of(addr).ip().to_string(), true),
                 // In WSL 2, a Windows host interface IP (`-p <WinLANIP>:port:cport`)
                 // is not assigned inside the Linux VM (`EADDRNOTAVAIL` / os error 99).
                 // When the IP belongs to a Windows host interface and WSL has a
@@ -1407,76 +1924,86 @@ fn start_checked(
                 // (never 0.0.0.0, which would make wslrelay.exe expose 127.0.0.1:port
                 // on Windows) while `kiri-win` binds `<WinLANIP>:port` on Windows and
                 // forwards to `<wsl_eth0>:<port>`.
-                Err(e)
+                Err((e, false))
                     if in_wsl
                         && (e.kind() == io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(libc::EADDRNOTAVAIL))
-                        && is_windows_host_ip(&ip) =>
+                        && is_windows_host_ip(ip) =>
                 {
                     if let Some(fallback_ip) = wsl_eth0 {
                         let fallback_addr = SocketAddr::new(IpAddr::V4(fallback_ip), port);
                         (
-                            bind_with_macos_low_loopback(fallback_addr, port, is_udp, super::domains::step_aside).map(|(s, _)| s),
+                            bind_with_macos_low_loopback_checked(fallback_addr, port, is_udp, step_aside)
+                                .map(|(s, _)| s)
+                                .map_err(|(e, _)| e),
                             fallback_ip.to_string(),
                             false,
                         )
                     } else {
-                        (Err(e), ip.clone(), false)
+                        (Err(e), ip.to_owned(), false)
                     }
                 }
-                Err(e) => (Err(e), ip.clone(), false),
+                Err((e, false)) => (Err(e), ip.to_owned(), false),
             };
-            let sock = match bound {
-                Ok(s) => s,
-                Err(e) if required => return Err(taken(e)),
-                // No IPv6 on this host, or `::` of this port held by something
-                // else: IPv4 alone, as Docker does without IPv6.
-                Err(e) => {
-                    crate::diag::debug!("published port has no IPv6 listener", port = port, error = e);
-                    continue;
-                }
-            };
+            let sock = bound.map_err(|e| taken(e, &bind_ip))?;
             if is_udp {
                 let s = UdpSocket::from(sock);
-                s.set_nonblocking(true)?;
-                port = s.local_addr()?.port();
-                udp.push((b.clone(), Some(ip), bind_ip.clone(), port, loopback_only, s));
-                // WSL 2's localhostForwarding never forwards UDP, so `kiri-win`
-                // forwards Windows UDP ports (including 127.0.0.1:port/udp) to
-                // `<wsl_eth0>:<port>/udp`. Ensure `<wsl_eth0>:<port>/udp` is
-                // also bound/DNATed inside WSL when the primary bind was loopback
-                // or IPv6-only.
-                if let Some(eth0) = wsl_eth0 {
-                    let eth0_str = eth0.to_string();
-                    if bind_ip != "0.0.0.0"
-                        && bind_ip != eth0_str
-                        && !udp.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
-                        && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), true)
-                    {
-                        let aux = UdpSocket::from(aux_fd);
-                        let _ = aux.set_nonblocking(true);
-                        udp.push((b.clone(), None, eth0_str, port, false, aux));
+                s.set_nonblocking(true).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+                let actual_port = s.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+                Ok(Some((actual_port, (bind_ip, loopback_only, BoundSock::Udp(s)))))
+            } else {
+                let l = TcpListener::from(sock);
+                l.set_nonblocking(true).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+                let actual_port = l.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+                Ok(Some((actual_port, (bind_ip, loopback_only, BoundSock::Tcp(l)))))
+            }
+        })?;
+        for (ip, port, (bind_ip, loopback_only, sock)) in bound_for_binding {
+            match sock {
+                BoundSock::Udp(s) => {
+                    udp.push((b.clone(), Some(ip), bind_ip.clone(), port, loopback_only, s));
+                    // WSL 2's localhostForwarding never forwards UDP, so `kiri-win`
+                    // forwards Windows UDP ports (including 127.0.0.1:port/udp) to
+                    // `<wsl_eth0>:<port>/udp`. Ensure `<wsl_eth0>:<port>/udp` is
+                    // also bound/DNATed inside WSL when the primary bind was loopback
+                    // or IPv6-only.
+                    if let Some(eth0) = wsl_eth0 {
+                        let eth0_str = eth0.to_string();
+                        if bind_ip != "0.0.0.0"
+                            && bind_ip != eth0_str
+                            && !udp.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
+                            && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), true)
+                        {
+                            let aux = UdpSocket::from(aux_fd);
+                            let _ = aux.set_nonblocking(true);
+                            udp.push((b.clone(), None, eth0_str, port, false, aux));
+                        }
                     }
                 }
-                continue;
-            }
-            let l = TcpListener::from(sock);
-            l.set_nonblocking(true)?;
-            port = l.local_addr()?.port();
-            listeners.push((b.clone(), Some(ip.clone()), bind_ip.clone(), port, loopback_only, l));
-            if let Some(eth0) = wsl_eth0 {
-                let eth0_str = eth0.to_string();
-                if ip == "::"
-                    && !listeners.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
-                    && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), false)
-                {
-                    let aux = TcpListener::from(aux_fd);
-                    let _ = aux.set_nonblocking(true);
-                    listeners.push((b.clone(), None, eth0_str, port, false, aux));
+                BoundSock::Tcp(l) => {
+                    listeners.push((b.clone(), Some(ip.clone()), bind_ip, port, loopback_only, l));
+                    if let Some(eth0) = wsl_eth0 {
+                        let eth0_str = eth0.to_string();
+                        if ip == "::"
+                            && !listeners.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
+                            && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), false)
+                        {
+                            let aux = TcpListener::from(aux_fd);
+                            let _ = aux.set_nonblocking(true);
+                            listeners.push((b.clone(), None, eth0_str, port, false, aux));
+                        }
+                    }
                 }
             }
         }
     }
     let publish_id = publish_key(id);
+    let mut bound_sockets: Vec<(String, String, u16)> = Vec::with_capacity(listeners.len() + udp.len());
+    for (b, _, bind_ip, port, ..) in &listeners {
+        bound_sockets.push((b.proto.clone(), bind_ip.clone(), *port));
+    }
+    for (b, _, bind_ip, port, ..) in &udp {
+        bound_sockets.push((b.proto.clone(), bind_ip.clone(), *port));
+    }
     let mut fw = Forwards {
         wake: Vec::new(),
         threads: Vec::new(),
@@ -1485,6 +2012,7 @@ fn start_checked(
         loopback: None,
         host_port_53: None,
         bound: Vec::new(),
+        bound_sockets,
         target_ip,
         #[cfg(test)]
         on_drop: None,
@@ -1515,6 +2043,17 @@ fn start_checked(
         }
         udp = res.relay_udp;
         listeners = res.relay_tcp;
+        #[cfg(target_os = "linux")]
+        {
+            let guard_specs = build_internal_guard_specs(&fw.bound_sockets);
+            if !guard_specs.is_empty() {
+                if let Err(e) = vm.guard_ports(&publish_id, &guard_specs) {
+                    crate::diag::debug!("internal port input guard not installed", id = &id[..id.len().min(12)], error = e);
+                } else if fw.kernel.is_none() {
+                    fw.loopback = Some((vm.clone(), publish_id.clone()));
+                }
+            }
+        }
     }
     for (b, rep_ip, _bind_ip, port, loopback_only, sock) in udp {
         let (wake_r, wake_w) = pipe()?;
@@ -1542,19 +2081,20 @@ fn start_checked(
         }
     }
     // In the VM: a `--network host` container shares the VM's network, not
-    // the Mac's, so the VM's 127.0.0.1 has none of these ports. Each TCP
-    // port the Mac has on its loopback is published there too: the agent
-    // sends the VM's own connections to it through the host relay, to this
-    // listener. As on Docker, where a published port is bound in the host's
-    // namespace. A target on loopback is itself a host-network container.
+    // the Mac's, so the VM's 127.0.0.1 has none of these ports, and bridged
+    // containers dialing a bridge gateway (`<gateway>:<host_port>`, #1352)
+    // need DNAT in the VM kernel. Publish wildcard bindings with `0.0.0.0`
+    // (loopback redirect + bridge-gateway DNAT) and explicit `127.0.0.1`
+    // bindings with `127.0.0.1` (loopback redirect only, matching Docker).
+    // A target on loopback is itself a host-network container.
     if cfg!(target_os = "macos") && target_ip != [127, 0, 0, 1] {
-        let ports = loopback_ports(listeners.iter().filter_map(|(b, rep_ip, _, port, _, _)| rep_ip.as_deref().map(|ip| (b.container_port, ip, *port))));
+        let ports = vm_published_ports(listeners.iter().filter_map(|(b, rep_ip, _, port, _, _)| rep_ip.as_deref().map(|ip| (b.container_port, ip, *port))));
         let mut published = false;
-        for (to_port, host_port) in ports {
-            let p = kiri_proto::Publish { id: &publish_id, udp: false, host_ip: [127, 0, 0, 1], host_port, to_ip: target_ip, to_port };
+        for (host_ip, to_port, host_port) in ports {
+            let p = kiri_proto::Publish { id: &publish_id, udp: false, host_ip, host_port, to_ip: target_ip, to_port };
             match vm.publish(p) {
                 Ok(()) => published = true,
-                Err(e) => crate::diag::warn!("published port not reachable from host-network containers", port = host_port, error = e),
+                Err(e) => crate::diag::warn!("published port not reachable from containers via VM loopback or bridge gateway", port = host_port, error = e),
             }
         }
         if published {
@@ -1579,17 +2119,37 @@ fn start_checked(
     Ok(fw)
 }
 
-/// The TCP ports (container port, port bound on the Mac) that are on the
-/// Mac's loopback: bound on 127.0.0.1 or on every IPv4 address, once each.
-/// A port on one other address, or on IPv6 only, is not.
-fn loopback_ports<'a>(bound: impl Iterator<Item = (u16, &'a str, u16)>) -> Vec<(u16, u16)> {
-    let mut out: Vec<(u16, u16)> = Vec::new();
+/// The TCP ports `(host_ip, container_port, host_port)` published into the
+/// macOS VM: wildcard bindings (`""`, `"0.0.0.0"`) use `[0, 0, 0, 0]` so both
+/// `--network host` loopback (`127.0.0.1` / `::1`) and bridged containers
+/// dialing a bridge gateway (`<gateway>:<host_port>`, #1352) reach the
+/// container; explicit `"127.0.0.1"` bindings use `[127, 0, 0, 1]` so only
+/// loopback reaches them, matching Docker Engine.
+fn vm_published_ports<'a>(bound: impl Iterator<Item = (u16, &'a str, u16)>) -> Vec<([u8; 4], u16, u16)> {
+    let mut out: Vec<([u8; 4], u16, u16)> = Vec::new();
     for (container_port, ip, port) in bound {
-        if matches!(ip, "" | "0.0.0.0" | "127.0.0.1") && !out.iter().any(|(_, p)| *p == port) {
-            out.push((container_port, port));
+        let host_ip = match ip {
+            "" | "0.0.0.0" => [0, 0, 0, 0],
+            "127.0.0.1" => [127, 0, 0, 1],
+            _ => continue,
+        };
+        if let Some(existing) = out.iter_mut().find(|(_, _, p)| *p == port) {
+            if host_ip == [0, 0, 0, 0] {
+                existing.0 = [0, 0, 0, 0];
+            }
+        } else {
+            out.push((host_ip, container_port, port));
         }
     }
     out
+}
+
+/// The TCP ports (container port, port bound on the Mac) that are on the
+/// Mac's loopback: bound on 127.0.0.1 or on every IPv4 address, once each.
+/// A port on one other address, or on IPv6 only, is not.
+#[cfg(test)]
+fn loopback_ports<'a>(bound: impl Iterator<Item = (u16, &'a str, u16)>) -> Vec<(u16, u16)> {
+    vm_published_ports(bound).into_iter().map(|(_, c, p)| (c, p)).collect()
 }
 
 /// Asks the agent to forward a guest port to each container port, from the
@@ -1682,7 +2242,10 @@ fn udp_loop_with(
             break; // the container stopped
         }
         while let Ok((len, peer)) = sock.recv_from(&mut buf) {
-            if !peer_allowed(peer.ip(), loopback_only) {
+            if !peer_allowed_for_listener(peer, loopback_only) {
+                if let Some(s) = sessions.remove(&peer) {
+                    s.close();
+                }
                 continue;
             }
             if !sessions.contains_key(&peer) {
@@ -1781,7 +2344,7 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
             return; // the container stopped
         }
         while let Ok((client, from)) = listener.accept() {
-            if !peer_allowed(from.ip(), loopback_only)
+            if !peer_allowed_for_listener(from, loopback_only)
                 || (loopback_only && !client.local_addr().is_ok_and(|a| peer_allowed(a.ip(), true)))
             {
                 continue;
@@ -1790,10 +2353,12 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
                 continue;
             };
             let vm = vm.clone();
-            let _ = std::thread::Builder::new().name("kiri-conn".into()).spawn(move || {
+            spawn_relay("kiri-conn", move || {
                 // Held until the connection is done.
                 let _permit = permit;
-                let _ = relay(client, &vm, ip, port, nat);
+                if let Err(e) = relay(client, &vm, ip, port, nat) {
+                    relay_failed(port, &e);
+                }
             });
         }
     }
@@ -1811,24 +2376,45 @@ pub fn open_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<kiri_vmm::V
     Ok(guest)
 }
 
-/// `open_relay` on the agent's framed port, where it has one; true if so.
-fn open_framed_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<(kiri_vmm::VsockStream, bool)> {
-    check_open_endpoint(ip, false, &current_internal_subnets())?;
-    if !NO_FRAMED_RELAY.load(Ordering::Relaxed) {
-        match vm.connect(RELAY_FRAMED_PORT) {
+/// Dials the agent's framed port. `None` for an older agent, which has none:
+/// one that refuses every try and never took one. An agent that has taken one
+/// is only busy, and is never left for the port that can lose a reply's end.
+fn dial_framed<T>(seen: &AtomicBool, none: &AtomicBool, mut connect: impl FnMut() -> io::Result<T>) -> io::Result<Option<T>> {
+    // `seen` wins: in a first burst, one dial can give up just before another is taken.
+    if none.load(Ordering::Relaxed) && !seen.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let mut waits = REFUSED_WAITS.iter();
+    loop {
+        match connect() {
             Ok(guest) => {
-                let mut header = [0u8; 6];
-                header[..4].copy_from_slice(&ip);
-                header[4..].copy_from_slice(&port.to_be_bytes());
-                std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
-                return Ok((guest, true));
+                seen.store(true, Ordering::Relaxed);
+                return Ok(Some(guest));
             }
-            // An older agent: nothing listens there.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => NO_FRAMED_RELAY.store(true, Ordering::Relaxed),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => match waits.next() {
+                Some(wait) => std::thread::sleep(*wait),
+                None if seen.load(Ordering::Relaxed) => return Err(e),
+                None => {
+                    none.store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
+            },
             Err(e) => return Err(e),
         }
     }
-    Ok((open_relay(vm, ip, port)?, false))
+}
+
+/// `open_relay` on the agent's framed port, where it has one; true if so.
+fn open_framed_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<(kiri_vmm::VsockStream, bool)> {
+    check_open_endpoint(ip, false, &current_internal_subnets())?;
+    let Some(guest) = dial_framed(&FRAMED_RELAY_SEEN, &NO_FRAMED_RELAY, || vm.connect(RELAY_FRAMED_PORT))? else {
+        return Ok((open_relay(vm, ip, port)?, false));
+    };
+    let mut header = [0u8; 6];
+    header[..4].copy_from_slice(&ip);
+    header[4..].copy_from_slice(&port.to_be_bytes());
+    std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
+    Ok((guest, true))
 }
 
 #[derive(Debug)]
@@ -1856,6 +2442,7 @@ fn dial_relay_target_with<N, V>(
         match connect_nat(addr) {
             Ok(guest) => {
                 nat_state.timeouts.store(0, Ordering::Relaxed);
+                nat_state.down.store(false, Ordering::Relaxed);
                 return Ok(RelayTarget::Nat(guest));
             }
             // Refused is the container (not listening yet), and vsock gets
@@ -1866,8 +2453,13 @@ fn dial_relay_target_with<N, V>(
                 if !timed_out || nat_state.timeouts.fetch_add(1, Ordering::Relaxed) >= 1 {
                     nat_state.timeouts.store(0, Ordering::Relaxed);
                     *nat_state.down_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + NAT_RETRY);
-                    let already_warned = nat_state.warned.swap(true, Ordering::Relaxed);
-                    on_nat_unreachable(already_warned, addr, &e);
+                    // Only log on the transition from reachable to unreachable:
+                    // concurrent in-flight connections and repeated 30 s retries
+                    // while still down do not repeat the line (#1428).
+                    if !nat_state.down.swap(true, Ordering::Relaxed) {
+                        let already_warned = nat_state.warned.swap(true, Ordering::Relaxed);
+                        on_nat_unreachable(already_warned, addr, &e);
+                    }
                 }
             }
             Err(_) => {}
@@ -1879,8 +2471,12 @@ fn dial_relay_target_with<N, V>(
 fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<SocketAddr>) -> io::Result<()> {
     let internal_subnets = current_internal_subnets();
     check_open_endpoint(ip, false, &internal_subnets)?;
-    client.set_nonblocking(false)?;
-    relayed_tcp(&client)?;
+    // A client gone already fails here: a Mac's setsockopt(2) returns EINVAL
+    // once the peer has reset. Nothing to relay, and nothing wrong with Kiri.
+    if let Err(e) = client.set_nonblocking(false).and_then(|()| relayed_tcp(&client)) {
+        crate::diag::debug!("published port client left before its connection was relayed", port = port, error = e);
+        return Ok(());
+    }
     // A Linux host reaches the container's address itself.
     if cfg!(target_os = "linux") {
         return relay_direct(client, ip, port);
@@ -1895,7 +2491,7 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
         Instant::now(),
         nat_budget,
         |addr| TcpStream::connect_timeout(&addr, NAT_CONNECT),
-        |target_ip| open_framed_relay(vm, target_ip, port),
+        |target_ip| open_framed_relay(vm, target_ip, port).map_err(vm_relay_refused),
         |already_warned, addr, e| {
             // Once a run as a warning, with what usually causes it;
             // each retry after that only notes it.
@@ -1926,6 +2522,46 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
     let _ = client_write.shutdown(pass_on(down));
     let _ = up.join();
     // `guest` drops here: the vsock connection is released on the VM's queue.
+    drop(guest);
+    Ok(())
+}
+
+/// Relays one host TCP connection for `kiri raw run -p HOST:GUEST` to
+/// `ip:port` inside the raw guest. On Linux the host reaches the bridge IP
+/// directly via `splice(2)`; on macOS it dials the guest agent's framed vsock
+/// relay (`RELAY_FRAMED_PORT`, falling back to `RELAY_PORT` if needed).
+pub(crate) fn relay_raw_tcp(client: TcpStream, connector: &kiri_vmm::Connector, ip: [u8; 4], port: u16) -> io::Result<()> {
+    if let Err(e) = client.set_nonblocking(false).and_then(|()| relayed_tcp(&client)) {
+        crate::diag::debug!("raw published port client left before relay", port = port, error = e);
+        return Ok(());
+    }
+    if cfg!(target_os = "linux") {
+        return relay_direct(client, ip, port);
+    }
+    let (guest, framed) = match dial_framed(&FRAMED_RELAY_SEEN, &NO_FRAMED_RELAY, || connector.connect(RELAY_FRAMED_PORT))? {
+        Some(g) => (g, true),
+        None => (connector.connect(RELAY_PORT)?, false),
+    };
+    let mut header = [0u8; 6];
+    header[..4].copy_from_slice(&ip);
+    header[4..].copy_from_slice(&port.to_be_bytes());
+    std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
+    vsock_stall(guest.fd.as_raw_fd())?;
+    let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
+    let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
+    let mut client_read = client.try_clone()?;
+    let mut client_write = client;
+    let up = std::thread::Builder::new().name("kiri-raw-up".into()).spawn(move || {
+        let how = match pass_on(copy(&mut client_read, &mut to_guest)) {
+            Shutdown::Write => libc::SHUT_WR,
+            _ => libc::SHUT_RDWR,
+        };
+        // SAFETY: shutting down a socket we own.
+        unsafe { libc::shutdown(to_guest.as_raw_fd(), how) };
+    })?;
+    let down = if framed { copy_frames(&mut from_guest, &mut client_write) } else { copy(&mut from_guest, &mut client_write) };
+    let _ = client_write.shutdown(pass_on(down));
+    let _ = up.join();
     drop(guest);
     Ok(())
 }
@@ -2131,7 +2767,13 @@ pub const HOST_BOUND_PORT: u32 = 1026;
 /// `ip[4] port[2]` (always 127.0.0.1 today), and we connect to the Mac's
 /// loopback at that port.
 pub fn serve_host_bound(stream: kiri_vmm::VsockStream) {
-    let _ = std::thread::Builder::new().name("kiri-host-bound".into()).spawn(move || {
+    let Some(permit) = tcp_permit(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) else {
+        shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+        drop(stream);
+        return;
+    };
+    spawn_relay("kiri-host-bound", move || {
+        let _permit = permit;
         let _ = host_bound(stream);
     });
 }
@@ -2151,6 +2793,17 @@ fn host_bound_fd(
 ) -> io::Result<()> {
     let mut header = [0u8; 6];
     read_exact_timeout(guest_fd, &mut header, EGRESS_CONNECT)?;
+    let port = host_bound_port(header, router, loopback_on, kiris_own)?;
+    // Refused or unreachable: dropping closes the container's connection,
+    // which is what it would see from a real host too.
+    let target = dial_loopback(port)?;
+    relayed_tcp(&target)?;
+    relay_guest_target(guest_fd, target.as_raw_fd())
+}
+
+/// The port of the Mac's loopback that a host-bound session (TCP or UDP)
+/// asks for with its `ip[4] port[2]` header, if it is relayed at all.
+fn host_bound_port(header: [u8; 6], router: impl Fn(u16) -> bool, loopback_on: bool, kiris_own: impl Fn(u16) -> bool) -> io::Result<u16> {
     let ip = std::net::Ipv4Addr::new(header[0], header[1], header[2], header[3]);
     let port = u16::from_be_bytes([header[4], header[5]]);
     if !host_bound_allowed(ip, port, router) {
@@ -2164,16 +2817,266 @@ fn host_bound_fd(
         }
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "host loopback is off"));
     }
-    // Refused or unreachable: dropping closes the container's connection,
-    // which is what it would see from a real host too.
-    let target = dial_loopback(port)?;
-    relayed_tcp(&target)?;
-    relay_guest_target(guest_fd, target.as_raw_fd())
+    Ok(port)
+}
+
+/// vsock port the guest dials for each host-bound UDP session, one per
+/// client address (see [`serve_host_udp`]).
+pub const HOST_UDP_PORT: u32 = kiri_proto::HOST_UDP_PORT;
+/// The largest datagram an IPv4 socket takes.
+const MAX_HOST_DATAGRAM: usize = 65_507;
+/// Framed replies waiting for the guest, or datagrams waiting for the
+/// service, past which the relay stops reading that side.
+const HOST_UDP_BACKLOG: usize = 256 * 1024;
+
+/// One host-bound UDP session from a container: the guest sends the same
+/// `ip[4] port[2]` header as for a connection, then datagrams framed
+/// `u16 len | bytes` both ways, one stream per client address. Replies go
+/// back on that stream, so the client hears from the address it dialled.
+/// A session quiet for as long as one on a published port ends here: the
+/// stream's end closes the guest's side.
+pub fn serve_host_udp(stream: kiri_vmm::VsockStream) {
+    let Some(permit) = tcp_permit(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) else {
+        shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+        drop(stream);
+        return;
+    };
+    spawn_relay("kiri-host-udp", move || {
+        let _permit = permit;
+        let _ = host_udp(stream);
+    });
+}
+
+fn host_udp(stream: kiri_vmm::VsockStream) -> io::Result<()> {
+    // The build mirror is TCP-only; UDP never bypasses KIRI_HOST_LOOPBACK=off.
+    let res = host_udp_fd(stream.fd.as_raw_fd(), super::domains::routes, host_loopback(), |_| false, loopback_udp);
+    shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+    drop(stream);
+    res
+}
+
+fn host_udp_fd(
+    guest_fd: std::os::fd::RawFd,
+    router: impl Fn(u16) -> bool,
+    loopback_on: bool,
+    kiris_own: impl Fn(u16) -> bool,
+    mut dial: impl FnMut(u16, bool) -> io::Result<std::net::UdpSocket>,
+) -> io::Result<()> {
+    let mut header = [0u8; 6];
+    read_exact_timeout(guest_fd, &mut header, EGRESS_CONNECT)?;
+    let port = host_bound_port(header, router, loopback_on, kiris_own)?;
+    if port == HOST_BOUND_PORT as u16 || port == HOST_UDP_PORT as u16 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "reserved relay port"));
+    }
+    let mut udp = dial(port, false)?;
+    udp.set_nonblocking(true)?;
+    relay_host_udp(guest_fd, &mut udp, port, udp_idle_timeout(port, port), &mut dial)
+}
+
+/// A socket to talk to the Mac's loopback at `port`: IPv4, or `::1` for a
+/// server on IPv6 only (#258).
+fn loopback_udp(port: u16, v6: bool) -> io::Result<std::net::UdpSocket> {
+    let (local, service) = if v6 {
+        (std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)), std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)))
+    } else {
+        (std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)), std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
+    };
+    connected_udp(local, service)
+}
+
+/// A UDP socket bound to `local` and connected to `service`: it sends there
+/// and takes replies from there only.
+fn connected_udp(local: std::net::SocketAddr, service: std::net::SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let s = std::net::UdpSocket::bind(local)?;
+    s.connect(service)?;
+    Ok(s)
+}
+
+/// Nothing listens at the address of a connected UDP socket: a later ICMP
+/// port unreachable, read back as an error of the socket.
+fn port_unreachable(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::ConnectionRefused
+}
+
+/// The socket's buffers are full; the datagram goes out when it is writable.
+fn send_later(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::ENOBUFS)
+}
+
+/// Moves a session that was refused on 127.0.0.1 to `::1` (a server on IPv6
+/// only, #258), once. UDP has no connect to fail, so this is learned from
+/// the datagram before the switch: that one is lost.
+fn to_ipv6(
+    udp: &mut std::net::UdpSocket,
+    v6: &mut bool,
+    port: u16,
+    dial: &mut impl FnMut(u16, bool) -> io::Result<std::net::UdpSocket>,
+) -> io::Result<bool> {
+    if *v6 {
+        return Ok(false);
+    }
+    let next = dial(port, true)?;
+    next.set_nonblocking(true)?;
+    *udp = next;
+    *v6 = true;
+    Ok(true)
+}
+
+/// The session: datagrams from the guest stream to the loopback service,
+/// replies back, until the guest ends the stream or nothing has moved for
+/// `idle`, as long as a published port's session waits.
+fn relay_host_udp(
+    guest_fd: std::os::fd::RawFd,
+    udp: &mut std::net::UdpSocket,
+    port: u16,
+    idle: Duration,
+    dial: &mut impl FnMut(u16, bool) -> io::Result<std::net::UdpSocket>,
+) -> io::Result<()> {
+    set_nonblocking_cloexec(guest_fd)?;
+    let poll_ms = (idle.as_millis() / 2).clamp(100, 5_000) as libc::c_int;
+    let mut last = Instant::now();
+    let mut from_guest: Vec<u8> = Vec::with_capacity(2 + MAX_HOST_DATAGRAM);
+    let mut waiting: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let mut waiting_bytes: usize = 0;
+    let mut to_guest: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; MAX_HOST_DATAGRAM];
+    let mut v6 = false;
+    loop {
+        let can_queue_more = waiting.len() < 64 && waiting_bytes < HOST_UDP_BACKLOG;
+        let can_queue_buffered = can_queue_more
+            && from_guest.len() >= 2
+            && {
+                let len = u16::from_be_bytes([from_guest[0], from_guest[1]]) as usize;
+                len > MAX_HOST_DATAGRAM
+                    || (from_guest.len() >= 2 + len && (waiting.is_empty() || waiting_bytes + len <= HOST_UDP_BACKLOG))
+            };
+        let can_read_guest = can_queue_more && from_guest.len() < HOST_UDP_BACKLOG;
+        let can_read_udp = to_guest.len() + 2 + MAX_HOST_DATAGRAM <= HOST_UDP_BACKLOG;
+        let mut fds = [
+            libc::pollfd {
+                fd: guest_fd,
+                events: (if can_read_guest { libc::POLLIN } else { 0 }) | if to_guest.is_empty() { 0 } else { libc::POLLOUT },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: udp.as_raw_fd(),
+                events: (if can_read_udp { libc::POLLIN } else { 0 }) | if waiting.is_empty() { 0 } else { libc::POLLOUT },
+                revents: 0,
+            },
+        ];
+        let timeout = if can_queue_buffered { 0 } else { poll_ms };
+        // SAFETY: polling two descriptors we own; waking now and then to reap.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+            continue;
+        }
+        if last.elapsed() >= idle {
+            return Ok(()); // the client went away: closing the stream ends its guest session
+        }
+        let mut moved = false;
+        if !v6 && udp.take_error()?.is_some_and(|e| port_unreachable(&e)) {
+            to_ipv6(udp, &mut v6, port, dial)?;
+            fds[1].revents = 0;
+        }
+        // The service's replies, framed for the guest (strictly bounded by HOST_UDP_BACKLOG).
+        while to_guest.len() + 2 + MAX_HOST_DATAGRAM <= HOST_UDP_BACKLOG && fds[1].revents & libc::POLLIN != 0 {
+            match udp.recv(&mut buf) {
+                Ok(n) => {
+                    to_guest.extend_from_slice(&(n as u16).to_be_bytes());
+                    to_guest.extend_from_slice(&buf[..n]);
+                    moved = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if port_unreachable(&e) => {
+                    let _ = to_ipv6(udp, &mut v6, port, dial)?;
+                    break;
+                }
+                // An ICMP the socket reports as another error: nothing to pass on.
+                Err(_) => break,
+            }
+        }
+        if !to_guest.is_empty() && fds[0].revents & libc::POLLOUT != 0 {
+            // SAFETY: writing from a buffer we own to a descriptor we own.
+            match unsafe { libc::write(guest_fd, to_guest.as_ptr().cast(), to_guest.len()) } {
+                n if n > 0 => {
+                    to_guest.drain(..n as usize);
+                }
+                -1 if send_later(&io::Error::last_os_error()) || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
+        // The client's datagrams: each frame is one, bounded in both count and bytes.
+        if fds[0].revents & libc::POLLIN != 0 && can_read_guest {
+            // SAFETY: reading into a buffer we own.
+            let n = unsafe { libc::read(guest_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            match n {
+                0 => return Ok(()), // the guest ended the session
+                -1 => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+                n => from_guest.extend_from_slice(&buf[..n as usize]),
+            }
+        }
+        while waiting.len() < 64 && waiting_bytes < HOST_UDP_BACKLOG && from_guest.len() >= 2 {
+            let len = u16::from_be_bytes([from_guest[0], from_guest[1]]) as usize;
+            if len > MAX_HOST_DATAGRAM {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "datagram frame exceeds IPv4 UDP limit"));
+            }
+            if waiting_bytes + len > HOST_UDP_BACKLOG && !waiting.is_empty() {
+                break;
+            }
+            if from_guest.len() < 2 + len {
+                break;
+            }
+            waiting_bytes += len;
+            waiting.push_back(from_guest[2..2 + len].to_vec());
+            from_guest.drain(..2 + len);
+        }
+        while let Some(d) = waiting.front() {
+            match udp.send(d) {
+                Ok(_) => {
+                    waiting_bytes -= d.len();
+                    waiting.pop_front();
+                    moved = true;
+                }
+                Err(e) if send_later(&e) => break,
+                Err(e) if port_unreachable(&e) => {
+                    if !to_ipv6(udp, &mut v6, port, dial)? {
+                        // Already on IPv6 and still refused: drop this datagram as UDP may.
+                        waiting_bytes -= d.len();
+                        waiting.pop_front();
+                    }
+                }
+                // Too long for the socket, or a socket error past saving: dropped, as UDP may.
+                Err(_) => {
+                    waiting_bytes -= d.len();
+                    waiting.pop_front();
+                }
+            }
+        }
+        if moved {
+            last = Instant::now();
+        }
+    }
 }
 
 /// The Mac's loopback at `port`: IPv4, then IPv6 for a server on `::1` only (#258).
 fn dial_loopback(port: u16) -> io::Result<TcpStream> {
-    TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).or_else(|e| TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).map_err(|_| e))
+    let v4 = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    match TcpStream::connect_timeout(&v4, EGRESS_CONNECT) {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(e),
+        Err(e) => {
+            let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+            TcpStream::connect_timeout(&v6, EGRESS_CONNECT).map_err(|_| e)
+        }
+    }
 }
 
 /// Whether containers reach this Mac's loopback through `host.docker.internal`
@@ -2203,11 +3106,12 @@ fn loopback_relayed(on: bool, port: u16, kiris_own: impl Fn(u16) -> bool) -> boo
     on || kiris_own(port)
 }
 
-/// The guest's relay only ever asks for the Mac's loopback; anything else is
-/// a guest process speaking the protocol itself. A router's port is refused
-/// too: it serves this Mac, and would take a container to any container.
+/// The guest's relay only ever asks for the Mac's loopback on a non-zero port;
+/// anything else is a guest process speaking the protocol itself. A router's
+/// port is refused too: it serves this Mac, and would take a container to any
+/// container.
 fn host_bound_allowed(ip: std::net::Ipv4Addr, port: u16, router: impl Fn(u16) -> bool) -> bool {
-    ip == std::net::Ipv4Addr::LOCALHOST && !router(port)
+    ip == std::net::Ipv4Addr::LOCALHOST && port != 0 && !router(port)
 }
 
 /// How long an outbound host-dialed TCP connection waits to connect.
@@ -2235,6 +3139,16 @@ pub fn mask_ipv4(ip: [u8; 4], prefix: u8) -> [u8; 4] {
 pub fn cidr_contains(net: [u8; 4], prefix: u8, ip: [u8; 4]) -> bool {
     let mask = ipv4_mask(prefix);
     (u32::from_be_bytes(ip) & mask) == (u32::from_be_bytes(net) & mask)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn cidr6_contains(net: [u8; 16], prefix: u8, ip: [u8; 16]) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    let shift = 128u32.saturating_sub(u32::from(prefix.min(128)));
+    let mask = if shift == 128 { 0 } else { u128::MAX << shift };
+    (u128::from_be_bytes(ip) & mask) == (u128::from_be_bytes(net) & mask)
 }
 
 /// Whether the host egress dialer may connect to `ip:port` on behalf of a
@@ -2278,7 +3192,7 @@ fn current_vm_subnets() -> Vec<([u8; 4], u8)> {
 
 /// Whether the host egress dialer may connect to `ip:port` now, given the VM
 /// NAT subnets learned so far.
-fn egress_target_allowed(ip: std::net::Ipv4Addr, port: u16) -> bool {
+pub(super) fn egress_target_allowed(ip: std::net::Ipv4Addr, port: u16) -> bool {
     egress_allowed(ip, port, &current_vm_subnets())
 }
 
@@ -2289,9 +3203,11 @@ fn egress_target_allowed(ip: std::net::Ipv4Addr, port: u16) -> bool {
 /// filters (#367, #616) carry the connection.
 pub fn serve_egress(stream: kiri_vmm::VsockStream) {
     let Some(permit) = tcp_permit(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) else {
+        shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+        drop(stream);
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-egress".into()).spawn(move || {
+    spawn_relay("kiri-egress", move || {
         let _permit = permit;
         let _ = egress(stream);
     });
@@ -2317,6 +3233,631 @@ fn egress(stream: kiri_vmm::VsockStream) -> io::Result<()> {
     res
 }
 
+const MAX_ICMP_SESSIONS: usize = 4;
+const MAX_ICMP_FLOWS: usize = 128;
+const MAX_ICMP_PER_SRC: usize = 32;
+const MAX_ICMP_TRACKED_SEQS: usize = 32;
+const MAX_ICMP_RECV_PER_TICK: usize = 32;
+const ICMP_FLOW_IDLE: Duration = Duration::from_secs(15);
+const MAX_ICMP_OUT_BUF: usize = 256 * 1024;
+const MAX_ICMP_IN_BUF: usize = 64 * 1024;
+const ICMP_FRAME_HDR_LEN: usize = 10;
+
+static ICMP_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct IcmpSessionGuard;
+impl IcmpSessionGuard {
+    fn acquire() -> Option<Self> {
+        let mut cur = ICMP_SESSIONS.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if cur >= MAX_ICMP_SESSIONS {
+                return None;
+            }
+            match ICMP_SESSIONS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+impl Drop for IcmpSessionGuard {
+    fn drop(&mut self) {
+        ICMP_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Global ICMP flow quota and host Echo ID allocator shared across all active
+/// `serve_egress_icmp` sessions so global caps (128 total, 32 per source) and
+/// unique host Echo IDs hold even across overlapping sessions.
+struct IcmpGlobalQuota {
+    max_total: usize,
+    max_per_src: usize,
+    total: usize,
+    per_src: std::collections::HashMap<[u8; 4], usize>,
+    used_ids: std::collections::HashSet<u16>,
+    next_id: u16,
+}
+
+impl IcmpGlobalQuota {
+    fn new(max_total: usize, max_per_src: usize) -> Self {
+        // Start in the high ephemeral range to minimize collisions with host `ping`.
+        Self {
+            max_total,
+            max_per_src,
+            total: 0,
+            per_src: std::collections::HashMap::new(),
+            used_ids: std::collections::HashSet::new(),
+            next_id: 0x8000,
+        }
+    }
+
+    fn alloc(&mut self, guest_src: [u8; 4]) -> Option<u16> {
+        if self.total >= self.max_total {
+            return None;
+        }
+        let src_count = self.per_src.get(&guest_src).copied().unwrap_or(0);
+        if src_count >= self.max_per_src {
+            return None;
+        }
+        let mut candidate = self.next_id;
+        for _ in 0..=u16::MAX {
+            if candidate != 0 && !self.used_ids.contains(&candidate) {
+                self.used_ids.insert(candidate);
+                self.next_id = candidate.wrapping_add(1);
+                if self.next_id == 0 {
+                    self.next_id = 0x8000;
+                }
+                self.total += 1;
+                *self.per_src.entry(guest_src).or_insert(0) += 1;
+                return Some(candidate);
+            }
+            candidate = candidate.wrapping_add(1);
+        }
+        None
+    }
+
+    fn release(&mut self, guest_src: [u8; 4], host_id: u16) {
+        if self.used_ids.remove(&host_id) {
+            self.total = self.total.saturating_sub(1);
+            if let Some(c) = self.per_src.get_mut(&guest_src) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    self.per_src.remove(&guest_src);
+                }
+            }
+        }
+    }
+}
+
+fn global_icmp_quota() -> &'static Arc<Mutex<IcmpGlobalQuota>> {
+    static QUOTA: std::sync::OnceLock<Arc<Mutex<IcmpGlobalQuota>>> = std::sync::OnceLock::new();
+    QUOTA.get_or_init(|| Arc::new(Mutex::new(IcmpGlobalQuota::new(MAX_ICMP_FLOWS, MAX_ICMP_PER_SRC))))
+}
+
+fn icmp_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let Some(&b) = chunks.remainder().first() {
+        sum += (b as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn csum_replace_u16(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
+    let mut sum = (!old_csum as u32) + (!old_val as u16 as u32) + (new_val as u32);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn encode_icmp_frame(ip_a: [u8; 4], ip_b: [u8; 4], ttl: u8, icmp: &[u8]) -> Option<Vec<u8>> {
+    let body_len = ICMP_FRAME_HDR_LEN.checked_add(icmp.len())?;
+    if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&body_len) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(2 + body_len);
+    out.extend_from_slice(&(body_len as u16).to_be_bytes());
+    out.extend_from_slice(&ip_a);
+    out.extend_from_slice(&ip_b);
+    out.push(ttl);
+    out.push(0);
+    out.extend_from_slice(icmp);
+    Some(out)
+}
+
+fn decode_icmp_frame(body: &[u8]) -> Option<([u8; 4], [u8; 4], u8, &[u8])> {
+    if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&body.len()) {
+        return None;
+    }
+    let ip_a = [body[0], body[1], body[2], body[3]];
+    let ip_b = [body[4], body[5], body[6], body[7]];
+    let ttl = body[8];
+    let icmp = &body[ICMP_FRAME_HDR_LEN..];
+    Some((ip_a, ip_b, ttl, icmp))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct IcmpFlowKey {
+    guest_src: [u8; 4],
+    dst_ip: [u8; 4],
+    guest_id: u16,
+}
+
+struct IcmpFlow {
+    key: IcmpFlowKey,
+    host_id: u16,
+    recent_seqs: std::collections::VecDeque<(u16, Instant)>,
+    last_active: Instant,
+}
+
+impl IcmpFlow {
+    fn record_seq(&mut self, seq: u16, now: Instant) {
+        self.last_active = now;
+        if let Some(entry) = self.recent_seqs.iter_mut().find(|(s, _)| *s == seq) {
+            entry.1 = now;
+            return;
+        }
+        if self.recent_seqs.len() >= MAX_ICMP_TRACKED_SEQS {
+            self.recent_seqs.pop_front();
+        }
+        self.recent_seqs.push_back((seq, now));
+    }
+
+    fn has_recent_seq(&self, seq: u16, now: Instant, idle: Duration) -> bool {
+        self.recent_seqs
+            .iter()
+            .any(|&(s, t)| s == seq && now.duration_since(t) < idle)
+    }
+}
+
+/// Session-local table of active ICMP echo flows backed by a shared
+/// [`IcmpGlobalQuota`] so global caps and unique host Echo IDs hold across
+/// all concurrent sessions.
+struct IcmpFlowTable {
+    flows: Vec<IcmpFlow>,
+    quota: Arc<Mutex<IcmpGlobalQuota>>,
+    idle: Duration,
+}
+
+impl IcmpFlowTable {
+    fn new(quota: Arc<Mutex<IcmpGlobalQuota>>, idle: Duration) -> Self {
+        Self { flows: Vec::new(), quota, idle }
+    }
+
+    fn gc(&mut self, now: Instant) {
+        let idle = self.idle;
+        let quota = &self.quota;
+        self.flows.retain(|f| {
+            let keep = now.duration_since(f.last_active) < idle;
+            if !keep {
+                quota.lock().unwrap_or_else(std::sync::PoisonError::into_inner).release(f.key.guest_src, f.host_id);
+            }
+            keep
+        });
+    }
+
+    /// Looks up or allocates a flow for `key`, records `seq`, and returns the
+    /// flow's globally unique `host_id` to stamp into the outbound Echo Request.
+    fn prepare_outbound(&mut self, key: IcmpFlowKey, seq: u16, now: Instant) -> Option<u16> {
+        if let Some(f) = self.flows.iter_mut().find(|f| f.key == key) {
+            f.record_seq(seq, now);
+            return Some(f.host_id);
+        }
+        self.gc(now);
+        let host_id = self.quota.lock().unwrap_or_else(std::sync::PoisonError::into_inner).alloc(key.guest_src)?;
+        let mut flow = IcmpFlow {
+            key,
+            host_id,
+            recent_seqs: std::collections::VecDeque::with_capacity(8),
+            last_active: now,
+        };
+        flow.record_seq(seq, now);
+        self.flows.push(flow);
+        Some(host_id)
+    }
+
+    /// Correlates an incoming packet from the shared `SOCK_DGRAM / IPPROTO_ICMP`
+    /// socket against active flows by `(host_id, dst_ip, seq)`. On an exact
+    /// match, refreshes only that flow and returns `(reply_src, guest_src, ttl,
+    /// rewritten_icmp)`. Unrelated host traffic is dropped without refreshing
+    /// any flow.
+    fn correlate_and_rewrite_reply(
+        &mut self,
+        raw: &[u8],
+        peer_ip: [u8; 4],
+        now: Instant,
+        bsd_quoted_ip_len: bool,
+    ) -> Option<([u8; 4], [u8; 4], u8, Vec<u8>)> {
+        // On Darwin/XNU, SOCK_DGRAM/IPPROTO_ICMP returns the IPv4 header +
+        // ICMP payload with ip_len converted to host byte order (payload len),
+        // never big-endian total length; use recvfrom's exact byte count.
+        let (reply_src, reply_ttl, icmp_slice) = if raw.len() >= 28 && (raw[0] >> 4) == 4 {
+            let ihl = ((raw[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || raw.len() < ihl + 8 {
+                return None;
+            }
+            let src = [raw[12], raw[13], raw[14], raw[15]];
+            (if src == [0; 4] { peer_ip } else { src }, raw[8], &raw[ihl..])
+        } else {
+            (peer_ip, 64, raw)
+        };
+        if icmp_slice.len() < 8 {
+            return None;
+        }
+        let kind = icmp_slice[0];
+        let code = icmp_slice[1];
+        if kind == 0 && code == 0 {
+            let rx_id = u16::from_be_bytes([icmp_slice[4], icmp_slice[5]]);
+            let rx_seq = u16::from_be_bytes([icmp_slice[6], icmp_slice[7]]);
+            let idle = self.idle;
+            let flow = self.flows.iter_mut().find(|f| {
+                f.host_id == rx_id
+                    && f.key.dst_ip == reply_src
+                    && f.has_recent_seq(rx_seq, now, idle)
+            })?;
+            flow.last_active = now;
+            let guest_src = flow.key.guest_src;
+            let guest_id = flow.key.guest_id;
+            let mut reply = icmp_slice.to_vec();
+            reply[4..6].copy_from_slice(&guest_id.to_be_bytes());
+            reply[2] = 0;
+            reply[3] = 0;
+            let csum = icmp_checksum(&reply);
+            reply[2..4].copy_from_slice(&csum.to_be_bytes());
+            return Some((reply_src, guest_src, reply_ttl, reply));
+        }
+        if (kind == 3 || kind == 11) && icmp_slice.len() >= 36 && (icmp_slice[8] >> 4) == 4 {
+            let inner_ihl = ((icmp_slice[8] & 0x0f) as usize) * 4;
+            if inner_ihl < 20 || icmp_slice.len() < 8 + inner_ihl + 8 {
+                return None;
+            }
+            // Only forward errors quoting an ICMP Echo Request sent by one of our flows.
+            if icmp_slice[8 + 9] != libc::IPPROTO_ICMP as u8 {
+                return None;
+            }
+            let q = 8 + inner_ihl;
+            if icmp_slice[q] != 8 || icmp_slice[q + 1] != 0 {
+                return None;
+            }
+            let q_dst = [icmp_slice[8 + 16], icmp_slice[8 + 17], icmp_slice[8 + 18], icmp_slice[8 + 19]];
+            let q_id = u16::from_be_bytes([icmp_slice[q + 4], icmp_slice[q + 5]]);
+            let q_seq = u16::from_be_bytes([icmp_slice[q + 6], icmp_slice[q + 7]]);
+            let idle = self.idle;
+            let flow = self.flows.iter_mut().find(|f| {
+                f.host_id == q_id
+                    && f.key.dst_ip == q_dst
+                    && f.has_recent_seq(q_seq, now, idle)
+            })?;
+            flow.last_active = now;
+            let guest_src = flow.key.guest_src;
+            let guest_id = flow.key.guest_id;
+            let mut reply = icmp_slice.to_vec();
+            // XNU converts icp->icmp_ip.ip_len to host byte order in ip_icmp.c
+            // before raw socket delivery; restore network byte order first.
+            if bsd_quoted_ip_len {
+                let host_len = u16::from_ne_bytes([reply[8 + 2], reply[8 + 3]]);
+                reply[8 + 2..8 + 4].copy_from_slice(&host_len.to_be_bytes());
+            }
+            // Restore the guest's source IP in the quoted IPv4 header and recompute its checksum.
+            reply[8 + 12..8 + 16].copy_from_slice(&guest_src);
+            reply[8 + 10] = 0;
+            reply[8 + 11] = 0;
+            let inner_ip_csum = icmp_checksum(&reply[8..8 + inner_ihl]);
+            reply[8 + 10..8 + 12].copy_from_slice(&inner_ip_csum.to_be_bytes());
+            // Restore the guest's ICMP id in the quoted Echo Request header.
+            let old_qcsum = u16::from_be_bytes([reply[q + 2], reply[q + 3]]);
+            reply[q + 4..q + 6].copy_from_slice(&guest_id.to_be_bytes());
+            let new_qcsum = csum_replace_u16(old_qcsum, q_id, guest_id);
+            reply[q + 2..q + 4].copy_from_slice(&new_qcsum.to_be_bytes());
+            // Recompute outer ICMP checksum.
+            reply[2] = 0;
+            reply[3] = 0;
+            let csum = icmp_checksum(&reply);
+            reply[2..4].copy_from_slice(&csum.to_be_bytes());
+            return Some((reply_src, guest_src, reply_ttl, reply));
+        }
+        None
+    }
+}
+
+impl Drop for IcmpFlowTable {
+    fn drop(&mut self) {
+        let mut q = self.quota.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for f in self.flows.drain(..) {
+            q.release(f.key.guest_src, f.host_id);
+        }
+    }
+}
+
+/// Rewrites an outbound ICMP Echo Request's identifier to `host_id` and
+/// recomputes its checksum.
+fn stamp_outbound_icmp_echo(icmp: &[u8], host_id: u16) -> Option<Vec<u8>> {
+    if icmp.len() < 8 || icmp[0] != 8 || icmp[1] != 0 {
+        return None;
+    }
+    let mut out = icmp.to_vec();
+    out[4..6].copy_from_slice(&host_id.to_be_bytes());
+    out[2] = 0;
+    out[3] = 0;
+    let csum = icmp_checksum(&out);
+    out[2..4].copy_from_slice(&csum.to_be_bytes());
+    Some(out)
+}
+
+/// Parses and drains all complete ICMP relay frames from `in_buf`, invoking
+/// `on_frame` for each. Returns `false` if a frame header violates length bounds.
+fn drain_icmp_in_frames(
+    in_buf: &mut Vec<u8>,
+    mut on_frame: impl FnMut([u8; 4], [u8; 4], u8, &[u8]),
+) -> bool {
+    loop {
+        if in_buf.len() < 2 {
+            return true;
+        }
+        let frame_len = u16::from_be_bytes([in_buf[0], in_buf[1]]) as usize;
+        if !(kiri_proto::EGRESS_ICMP_MIN_FRAME..=kiri_proto::EGRESS_ICMP_MAX_FRAME).contains(&frame_len) {
+            return false;
+        }
+        if in_buf.len() < 2 + frame_len {
+            return true;
+        }
+        if let Some((ip_a, ip_b, ttl, icmp)) = decode_icmp_frame(&in_buf[2..2 + frame_len]) {
+            on_frame(ip_a, ip_b, ttl, icmp);
+        }
+        in_buf.drain(..2 + frame_len);
+    }
+}
+
+fn open_icmp_dgram_socket() -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: creating a non-blocking, close-on-exec unprivileged ICMP datagram socket.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sock = std::os::fd::OwnedFd::from_raw_fd(fd);
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+        if fd_flags < 0 || libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(sock)
+    }
+}
+
+fn set_fd_nonblock(fd: std::os::fd::RawFd) -> io::Result<()> {
+    // SAFETY: setting O_NONBLOCK on a valid descriptor we own.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn sockaddr_v4(ip: [u8; 4]) -> libc::sockaddr_in {
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    #[cfg(target_os = "macos")]
+    {
+        sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+    }
+    sa.sin_family = libc::AF_INET as libc::sa_family_t;
+    sa.sin_port = 0;
+    sa.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(ip) };
+    sa
+}
+
+/// Persistent framed outbound ICMP echo relay (`kiri_proto::EGRESS_ICMP_PORT`,
+/// #1413): carries ICMP Echo Requests from containers when host egress is
+/// active (VPN routes, macOS network extensions, or `KIRI_SHARED_NAT=0`) using
+/// a single unprivileged macOS `SOCK_DGRAM / IPPROTO_ICMP` socket per session
+/// and globally unique Echo IDs so replies are strictly correlated back to the
+/// originating container.
+pub fn serve_egress_icmp(stream: kiri_vmm::VsockStream) {
+    let Some(guard) = IcmpSessionGuard::acquire() else {
+        shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+        drop(stream);
+        return;
+    };
+    if std::thread::Builder::new()
+        .name("kiri-egress-icmp".into())
+        .spawn(move || {
+            let _guard = guard;
+            let _ = egress_icmp_loop(stream);
+        })
+        .is_err()
+    {
+        // Guard is dropped when the thread fails to spawn.
+    }
+}
+
+fn egress_icmp_loop(stream: kiri_vmm::VsockStream) -> io::Result<()> {
+    let guest_fd = stream.fd.as_raw_fd();
+    let res = (|| -> io::Result<()> {
+        set_fd_nonblock(guest_fd)?;
+        let icmp_sock = open_icmp_dgram_socket()?;
+        let mut last_ttl: u8 = 0;
+        let mut table = IcmpFlowTable::new(global_icmp_quota().clone(), ICMP_FLOW_IDLE);
+        let mut in_buf: Vec<u8> = Vec::new();
+        let mut out_buf: Vec<u8> = Vec::new();
+        let mut recv_buf = [0u8; 2048];
+        loop {
+            let now = Instant::now();
+            table.gc(now);
+            let mut guest_ev = libc::POLLIN;
+            if !out_buf.is_empty() {
+                guest_ev |= libc::POLLOUT;
+            }
+            let mut fds = [
+                libc::pollfd { fd: guest_fd, events: guest_ev, revents: 0 },
+                libc::pollfd { fd: icmp_sock.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            let timeout = if table.flows.is_empty() { -1 } else { 1000 };
+            // SAFETY: valid 2-element pollfd array.
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io::Error::last_os_error());
+            }
+            let guest_rev = fds[0].revents;
+            if guest_rev & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Ok(());
+            }
+            if guest_rev & libc::POLLOUT != 0 && !flush_icmp_vsock(guest_fd, &mut out_buf) {
+                return Ok(());
+            }
+            if guest_rev & (libc::POLLIN | libc::POLLHUP) != 0 {
+                let mut closed = false;
+                for _ in 0..MAX_ICMP_RECV_PER_TICK {
+                    // SAFETY: non-blocking read from guest vsock.
+                    let r = unsafe { libc::recv(guest_fd, recv_buf.as_mut_ptr().cast(), recv_buf.len(), 0) };
+                    if r > 0 {
+                        if in_buf.len() + (r as usize) > MAX_ICMP_IN_BUF {
+                            return Ok(());
+                        }
+                        in_buf.extend_from_slice(&recv_buf[..r as usize]);
+                        let now = Instant::now();
+                        let ok = drain_icmp_in_frames(&mut in_buf, |guest_src, dst_ip, ttl, icmp| {
+                            if icmp.len() < 8
+                                || icmp[0] != 8
+                                || icmp[1] != 0
+                                || !egress_target_allowed(std::net::Ipv4Addr::from(dst_ip), 1)
+                            {
+                                return;
+                            }
+                            let guest_id = u16::from_be_bytes([icmp[4], icmp[5]]);
+                            let seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+                            let key = IcmpFlowKey { guest_src, dst_ip, guest_id };
+                            let Some(host_id) = table.prepare_outbound(key, seq, now) else { return };
+                            let Some(outbound) = stamp_outbound_icmp_echo(icmp, host_id) else { return };
+                            let desired_ttl = if ttl > 0 { ttl } else { 64 };
+                            if desired_ttl != last_ttl {
+                                let ttl_val: libc::c_int = desired_ttl as libc::c_int;
+                                // SAFETY: setting IP_TTL on our owned AF_INET socket.
+                                if unsafe {
+                                    libc::setsockopt(
+                                        icmp_sock.as_raw_fd(),
+                                        libc::IPPROTO_IP,
+                                        libc::IP_TTL,
+                                        (&ttl_val as *const libc::c_int).cast(),
+                                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                                    )
+                                } == 0
+                                {
+                                    last_ttl = desired_ttl;
+                                }
+                            }
+                            let sa = sockaddr_v4(dst_ip);
+                            // SAFETY: sending ICMP Echo Request to validated IPv4 target.
+                            let _ = unsafe {
+                                libc::sendto(
+                                    icmp_sock.as_raw_fd(),
+                                    outbound.as_ptr().cast(),
+                                    outbound.len(),
+                                    0,
+                                    (&sa as *const libc::sockaddr_in).cast(),
+                                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                                )
+                            };
+                        });
+                        if !ok {
+                            return Ok(());
+                        }
+                    } else if r == 0 {
+                        closed = true;
+                        break;
+                    } else {
+                        let e = io::Error::last_os_error();
+                        if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted {
+                            break;
+                        }
+                        return Ok(());
+                    }
+                }
+                if closed {
+                    return Ok(());
+                }
+            }
+            if fds[1].revents & libc::POLLIN != 0 {
+                let now = Instant::now();
+                for _ in 0..MAX_ICMP_RECV_PER_TICK {
+                    let mut peer: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                    let mut peer_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                    // SAFETY: non-blocking recvfrom on our owned ICMP socket.
+                    let r = unsafe {
+                        libc::recvfrom(
+                            icmp_sock.as_raw_fd(),
+                            recv_buf.as_mut_ptr().cast(),
+                            recv_buf.len(),
+                            0,
+                            (&mut peer as *mut libc::sockaddr_in).cast(),
+                            &mut peer_len,
+                        )
+                    };
+                    if r <= 0 {
+                        break;
+                    }
+                    let peer_ip = peer.sin_addr.s_addr.to_ne_bytes();
+                    if let Some((reply_src, guest_src, reply_ttl, reply_icmp)) = table.correlate_and_rewrite_reply(
+                        &recv_buf[..r as usize],
+                        peer_ip,
+                        now,
+                        cfg!(target_os = "macos"),
+                    ) && let Some(frame) = encode_icmp_frame(reply_src, guest_src, reply_ttl, &reply_icmp)
+                        && out_buf.len() + frame.len() <= MAX_ICMP_OUT_BUF
+                    {
+                        out_buf.extend_from_slice(&frame);
+                    }
+                }
+            }
+            if !out_buf.is_empty() && !flush_icmp_vsock(guest_fd, &mut out_buf) {
+                return Ok(());
+            }
+        }
+    })();
+    shutdown_fd(guest_fd, libc::SHUT_RDWR);
+    drop(stream);
+    res
+}
+
+fn flush_icmp_vsock(guest_fd: std::os::fd::RawFd, out_buf: &mut Vec<u8>) -> bool {
+    while !out_buf.is_empty() {
+        // SAFETY: non-blocking send on guest vsock.
+        let n = unsafe { libc::send(guest_fd, out_buf.as_ptr().cast(), out_buf.len(), 0) };
+        if n > 0 {
+            out_buf.drain(..n as usize);
+        } else {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted {
+                return true;
+            }
+            return false;
+        }
+    }
+    true
+}
 /// Whether `name` is a tunnel interface that macOS `InternetSharing` does not
 /// NAT `bridge100` out of (`utun*`, `ipsec*`, `ppp*`, `gpd*`, `feth*`).
 pub fn is_tunnel_iface(name: &str) -> bool {
@@ -3126,7 +4667,7 @@ pub fn current_egress_routes() -> Vec<String> {
     let (has_ext, plan) = (false, MacosEgressPlan::default());
     host_egress_routes_with_bypass(
         env_mode.as_deref(),
-        shared_nat_active(),
+        vm_has_uplink(),
         has_ext,
         &plan.tunnel_routes,
         &plan.bypass_routes,
@@ -3174,18 +4715,34 @@ fn watch_macos_routes(weak: std::sync::Weak<VmLink>, mut last: Vec<String>) {
     };
     let mut buf = [0u8; 4096];
     loop {
+        let mut invalidated_dns = false;
         match &sock {
             Some(s) => {
                 // SAFETY: reading into a local buffer with SO_RCVTIMEO set.
                 let n = unsafe { libc::read(s.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
                 if n > 0 {
-                    // Drain any burst of route messages before dumping once.
+                    let mut invalidate_dns = pf_route_msg_invalidates_dns(&buf[..n as usize]);
+                    // Drain any burst of route messages before dumping once,
+                    // inspecting every message so a real change queued behind
+                    // RTM_MISS/RTM_GET lookup noise is never lost.
                     // SAFETY: non-blocking recv into a local buffer.
-                    while unsafe { libc::recv(s.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) } > 0 {}
-                    // Refresh `scutil --dns` split-DNS resolvers immediately when
-                    // a VPN connects or disconnects, even if a security network
-                    // extension already kept `current_egress_routes()` at 0.0.0.0/0 (#1067).
-                    super::dns::invalidate_scutil_cache();
+                    loop {
+                        let m = unsafe { libc::recv(s.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+                        if m <= 0 {
+                            break;
+                        }
+                        if !invalidate_dns && pf_route_msg_invalidates_dns(&buf[..m as usize]) {
+                            invalidate_dns = true;
+                        }
+                    }
+                    // Refresh `scutil --dns` split-DNS resolvers and DNS answer
+                    // cache immediately when a VPN or interface route changes,
+                    // even if a security network extension already kept
+                    // `current_egress_routes()` at 0.0.0.0/0 (#1067).
+                    if invalidate_dns {
+                        super::dns::invalidate_scutil_cache();
+                        invalidated_dns = true;
+                    }
                 }
             }
             None => std::thread::sleep(Duration::from_secs(2)),
@@ -3196,9 +4753,45 @@ fn watch_macos_routes(weak: std::sync::Weak<VmLink>, mut last: Vec<String>) {
         let next = current_egress_routes();
         if next != last {
             last = next;
+            if !invalidated_dns {
+                super::dns::invalidate_scutil_cache();
+            }
             let _ = vm.set_egress_routes(&last);
         }
     }
+}
+
+/// Whether a macOS `PF_ROUTE` message buffer carries a routing, address, or
+/// interface state change that should invalidate cached DNS state. Ignores
+/// read-only lookup traffic such as `RTM_MISS` and `RTM_GET` which macOS emits
+/// every few seconds on an active host.
+#[cfg(any(target_os = "macos", test))]
+fn pf_route_msg_invalidates_dns(buf: &[u8]) -> bool {
+    const RTM_ADD: u8 = 0x01;
+    const RTM_DELETE: u8 = 0x02;
+    const RTM_CHANGE: u8 = 0x03;
+    const RTM_REDIRECT: u8 = 0x06;
+    const RTM_NEWADDR: u8 = 0x0c;
+    const RTM_DELADDR: u8 = 0x0d;
+    const RTM_IFINFO: u8 = 0x0e;
+    const RTM_IFINFO2: u8 = 0x12;
+
+    let mut off = 0usize;
+    while off + 4 <= buf.len() {
+        let msglen = usize::from(u16::from_ne_bytes([buf[off], buf[off + 1]]));
+        let rtm_type = buf[off + 3];
+        if matches!(
+            rtm_type,
+            RTM_ADD | RTM_DELETE | RTM_CHANGE | RTM_REDIRECT | RTM_NEWADDR | RTM_DELADDR | RTM_IFINFO | RTM_IFINFO2
+        ) {
+            return true;
+        }
+        if msglen < 4 {
+            break;
+        }
+        off = off.saturating_add(msglen);
+    }
+    false
 }
 
 /// vsock port the guest dials for SSH agent connections.
@@ -3726,13 +5319,290 @@ pub(crate) fn clear_preferred_ssh_auth_sock() {
 
 /// One container connection to the SSH agent, relayed to the Mac's agent.
 pub fn serve_ssh_agent(stream: kiri_vmm::VsockStream) {
-    let _ = std::thread::Builder::new().name("kiri-ssh-agent".into()).spawn(move || {
+    let Some(permit) = tcp_permit(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) else {
+        shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+        drop(stream);
+        return;
+    };
+    spawn_relay("kiri-ssh-agent", move || {
+        let _permit = permit;
         let guest_fd = stream.fd.as_raw_fd();
         if let Some(agent) = ssh_auth_sock_candidates_for(true)
             .into_iter()
             .find_map(|path| std::os::unix::net::UnixStream::connect(path).ok())
         {
             let _ = relay_guest_target(guest_fd, agent.as_raw_fd());
+        }
+        shutdown_fd(guest_fd, libc::SHUT_RDWR);
+        drop(stream);
+    });
+}
+
+/// vsock port the guest dials for the macOS Apple Silicon per-container GPU
+/// socket channel (`--gpus`, #356).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const GPU_BRIDGE_PORT: u32 = kiri_proto::GPU_BRIDGE_PORT;
+
+/// Maximum concurrent GPU bridge streams relayed to the host socket so GPU
+/// traffic cannot starve SSH agent or port-forwarding relays.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const MAX_GPU_BRIDGE_CONNS: usize = 64;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+static GPU_BRIDGE_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct GpuBridgePermit;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl GpuBridgePermit {
+    fn try_acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut cur = GPU_BRIDGE_ACTIVE.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_GPU_BRIDGE_CONNS {
+                return None;
+            }
+            match GPU_BRIDGE_ACTIVE.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Drop for GpuBridgePermit {
+    fn drop(&mut self) {
+        GPU_BRIDGE_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Returns whether `path` / `md` points to Kiri's own control sockets (Docker
+/// API, containerd API, CRI, or keeper sockets) by path name or `(dev, ino)`
+/// identity, which the GPU bridge must never dial.
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+fn is_kiri_control_socket(path: &std::path::Path, md: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(s) = path.to_str()
+        && super::binds::engine_socket(s).is_some()
+    {
+        return true;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if matches!(name, "docker.sock" | "containerd.sock" | "cri.sock" | "api.sock" | "ctl.sock") {
+        return true;
+    }
+    let id = (md.dev(), md.ino());
+    for own in [
+        super::socket_path().ok(),
+        super::home_socket_path().ok(),
+        super::containerd::socket_path().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(own_md) = std::fs::metadata(&own)
+            && (own_md.dev(), own_md.ino()) == id
+        {
+            return true;
+        }
+        let own_canon = std::fs::canonicalize(&own).unwrap_or(own);
+        if path == own_canon {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates a host GPU bridge Unix socket path:
+/// - Must be a real Unix socket (NOT a symlink) owned by the current effective UID.
+/// - Its immediate parent directory must be owned by `euid` with no group/world
+///   write bits (`mode & 0o022 == 0`).
+/// - Every ancestor directory up to `/` must be owned by `euid` or root (`0`)
+///   and either non-group/world-writable or a root-owned sticky directory.
+/// - Must not match any of Kiri's own control sockets by path or `(dev, ino)`.
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+pub(crate) fn validated_gpu_bridge_sock(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let lmd = std::fs::symlink_metadata(path).ok()?;
+    if lmd.file_type().is_symlink() || !lmd.file_type().is_socket() {
+        return None;
+    }
+    // SAFETY: geteuid only reads this process's effective UID.
+    let euid = unsafe { libc::geteuid() };
+    if lmd.uid() != euid {
+        return None;
+    }
+    let parent = path.parent()?;
+    let parent_canon = std::fs::canonicalize(parent).ok()?;
+    let parent_md = std::fs::metadata(&parent_canon).ok()?;
+    if !parent_md.is_dir() || parent_md.uid() != euid || parent_md.mode() & 0o022 != 0 {
+        return None;
+    }
+    // Verify the entire ancestor directory chain up to `/`.
+    let mut anc = parent_canon.parent();
+    while let Some(dir) = anc {
+        let md = std::fs::metadata(dir).ok()?;
+        if !md.is_dir() {
+            return None;
+        }
+        let owner_ok = md.uid() == euid || md.uid() == 0;
+        let perms_ok = md.mode() & 0o022 == 0 || (md.uid() == 0 && md.mode() & 0o1000 != 0);
+        if !owner_ok || !perms_ok {
+            return None;
+        }
+        anc = dir.parent();
+    }
+    let resolved = parent_canon.join(path.file_name()?);
+    let rmd = std::fs::symlink_metadata(&resolved).ok()?;
+    if rmd.file_type().is_symlink() || !rmd.file_type().is_socket() || rmd.uid() != euid {
+        return None;
+    }
+    if is_kiri_control_socket(&resolved, &rmd) {
+        return None;
+    }
+    Some(resolved)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn gpu_bridge_sock_path() -> Option<std::path::PathBuf> {
+    let raw = match std::env::var_os("KIRI_GPU_SOCK").filter(|v| !v.is_empty()) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => super::state_dir().ok()?.join("run/gpu.sock"),
+    };
+    validated_gpu_bridge_sock(&raw)
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+fn peer_matches_euid(sock: &std::os::unix::net::UnixStream) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        // SAFETY: getpeereid writes peer euid/egid of an owned connected Unix socket.
+        if unsafe { libc::getpeereid(sock.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+            return false;
+        }
+        // SAFETY: geteuid only reads this process's effective UID.
+        uid == unsafe { libc::geteuid() }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: SO_PEERCRED writes a ucred struct for an owned connected Unix socket.
+        if unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        } != 0
+        {
+            return false;
+        }
+        // SAFETY: geteuid only reads this process's effective UID.
+        cred.uid == unsafe { libc::geteuid() }
+    }
+}
+
+/// Probes whether `path` has a live GPU bridge server accepting connections
+/// owned by the current effective UID, using a bounded non-blocking connect
+/// so a stale leftover socket file never tricks `--gpus` into succeeding.
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+pub(crate) fn probe_gpu_bridge_sock(path: &std::path::Path) -> bool {
+    let Some(valid) = validated_gpu_bridge_sock(path) else {
+        return false;
+    };
+    let Ok(bytes) = std::ffi::CString::new(valid.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: plain non-blocking AF_UNIX socket creation and bounded connect probe.
+    unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return false;
+        }
+        let owned = OwnedFd::from_raw_fd(fd);
+        if set_nonblocking_cloexec(owned.as_raw_fd()).is_err() {
+            return false;
+        }
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let slice = bytes.as_bytes_with_nul();
+        if slice.len() > addr.sun_path.len() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(slice.as_ptr(), addr.sun_path.as_mut_ptr().cast(), slice.len());
+        let rc = libc::connect(
+            owned.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        );
+        if rc != 0 {
+            let err = io::Error::last_os_error().raw_os_error();
+            if !matches!(err, Some(libc::EINPROGRESS | libc::EAGAIN)) {
+                return false;
+            }
+            let mut pfd = libc::pollfd { fd: owned.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            if libc::poll(&mut pfd, 1, 100) <= 0 || pfd.revents & libc::POLLOUT == 0 {
+                return false;
+            }
+            let mut so_err: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            if libc::getsockopt(
+                owned.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut so_err as *mut libc::c_int).cast(),
+                &mut len,
+            ) != 0
+                || so_err != 0
+            {
+                return false;
+            }
+        }
+        let stream = std::os::unix::net::UnixStream::from(owned);
+        peer_matches_euid(&stream)
+    }
+}
+
+/// Whether the host Apple Silicon GPU bridge is both path-validated and
+/// actively accepting connections from the current effective UID.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn gpu_bridge_available() -> bool {
+    let raw = match std::env::var_os("KIRI_GPU_SOCK").filter(|v| !v.is_empty()) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => match super::state_dir() {
+            Ok(d) => d.join("run/gpu.sock"),
+            Err(_) => return false,
+        },
+    };
+    probe_gpu_bridge_sock(&raw)
+}
+
+/// One container connection to `/run/kiri/gpu.sock`, relayed over vsock to
+/// `~/.kiri/run/gpu.sock` (or `KIRI_GPU_SOCK`) on Apple Silicon (#356).
+/// Uses a dedicated connection cap separate from TCP port forwarding and
+/// authenticates the connected peer UID via `getpeereid` before relaying.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn serve_gpu_bridge(stream: kiri_vmm::VsockStream) {
+    let Some(permit) = GpuBridgePermit::try_acquire() else {
+        shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
+        drop(stream);
+        return;
+    };
+    spawn_relay("kiri-gpu-bridge", move || {
+        let _permit = permit;
+        let guest_fd = stream.fd.as_raw_fd();
+        if let Some(sock_path) = gpu_bridge_sock_path()
+            && let Ok(host) = std::os::unix::net::UnixStream::connect(sock_path)
+            && peer_matches_euid(&host)
+        {
+            let _ = relay_guest_target(guest_fd, host.as_raw_fd());
         }
         shutdown_fd(guest_fd, libc::SHUT_RDWR);
         drop(stream);
@@ -3750,7 +5620,7 @@ pub fn serve_engine_api(stream: kiri_vmm::VsockStream, engine: std::sync::Weak<s
         drop(stream);
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-engine-api".into()).spawn(move || {
+    spawn_relay("kiri-engine-api", move || {
         let _permit = permit;
         // Served here rather than through the daemon's socket, so the API
         // knows these requests are a container's (caller.rs).
@@ -3791,6 +5661,32 @@ fn shutdown_fd(fd: std::os::fd::RawFd, how: libc::c_int) {
     // SAFETY: caller owns or keeps `fd` alive for the duration of the relay.
     unsafe { libc::shutdown(fd, how) };
 }
+
+/// Returns true when `fd`'s peer has closed its read side (full `close()` or
+/// `SHUT_RDWR`) so any further write would fail with `EPIPE` / `ECONNRESET`.
+/// On macOS Unix domain socketpairs (`VZVirtioSocketConnection`), `POLLHUP`
+/// also fires on peer `SHUT_WR`, whereas a zero-byte `send()` returns `0` for
+/// a write half-close and `EPIPE` once the peer has fully closed (#1412).
+fn peer_write_closed(fd: std::os::fd::RawFd) -> bool {
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::MSG_DONTWAIT;
+    // SAFETY: zero-length send on a non-blocking socket with SIGPIPE suppressed
+    // (`SO_NOSIGPIPE` on macOS via `set_nonblocking_cloexec`, `MSG_NOSIGNAL` on Linux).
+    let n = unsafe { libc::send(fd, std::ptr::null(), 0, flags) };
+    if n >= 0 {
+        return false;
+    }
+    matches!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN)
+    )
+}
+
+/// How often a guest-EOF relay re-checks whether the guest has closed its read
+/// side while waiting on a quiet host target (#1412).
+const GUEST_CLOSE_POLL: Duration = Duration::from_millis(250);
 
 /// Grace window after the host target closes its write side (`t_eof` with
 /// `t2g` drained) while the guest stream has not yet closed: on macOS
@@ -3870,12 +5766,33 @@ fn relay_guest_target_with(
     let mut t_write_closed = false;
     let mut g2t_stall: Option<Instant> = None;
     let mut t2g_stall: Option<Instant> = None;
+    let mut g_eof_idle_since: Option<Instant> = None;
     let mut t_eof_idle_since: Option<Instant> = None;
     let mut tmp = [0u8; 32 * 1024];
 
     loop {
         if (g_eof || t_write_closed) && g2t.is_empty() && t_eof && t2g.is_empty() {
             break;
+        }
+        // Once the guest has closed its write side (or the target refused
+        // writes, suppressing further guest reads) and nothing is queued for
+        // the target, check whether the guest actually closed the whole stream
+        // (e.g. aborted client or OOM-killed container against a hung upstream
+        // proxy, #1412): no response could ever be delivered, so tear down now
+        // instead of pinning the thread and descriptors forever.
+        if (g_eof || t_write_closed) && g2t.is_empty() && !t_eof {
+            if peer_write_closed(guest_fd) {
+                break;
+            }
+            if t2g.is_empty() {
+                if g_eof_idle_since.is_none() {
+                    g_eof_idle_since = Some(Instant::now());
+                }
+            } else {
+                g_eof_idle_since = None;
+            }
+        } else {
+            g_eof_idle_since = None;
         }
         if t_eof && t2g.is_empty() && g2t.is_empty() && !g_eof && !t_write_closed {
             if t_eof_idle_since.is_none() {
@@ -3903,12 +5820,22 @@ fn relay_guest_target_with(
         {
             update_rem(stall.saturating_sub(since.elapsed()));
         }
+        if let Some(since) = g_eof_idle_since {
+            update_rem(stall.saturating_sub(since.elapsed()));
+        }
         if let Some(since) = t_eof_idle_since {
             update_rem(post_target_eof_grace.saturating_sub(since.elapsed()));
         }
         let timeout_ms: libc::c_int = match earliest_rem {
             Some(rem) if rem.is_zero() => break,
-            Some(rem) => rem.as_millis().clamp(1, 5_000) as libc::c_int,
+            Some(rem) => {
+                let cap_ms = if g_eof_idle_since.is_some() {
+                    GUEST_CLOSE_POLL.as_millis()
+                } else {
+                    5_000
+                };
+                rem.as_millis().clamp(1, cap_ms) as libc::c_int
+            }
             None => -1,
         };
 
@@ -4017,6 +5944,9 @@ fn relay_guest_target_with(
         if pushed_g2t {
             t_eof_idle_since = None;
         }
+        if pushed_t2g {
+            g_eof_idle_since = None;
+        }
 
         if g_eof && g2t.is_empty() && !t_shut_wr && !t_write_closed {
             shutdown_fd(target_fd, libc::SHUT_WR);
@@ -4092,7 +6022,7 @@ fn flush_nonblock(fd: std::os::fd::RawFd, buf: &mut VecDeque<u8>, chunk_cap: usi
 /// or EOF) and any buffered response drains (or stalls past `TCP_STALL`),
 /// both directions of `guest` are shut down (`SHUT_RDWR`) so a half-open
 /// guest connection can never leave a relay blocked or pin a container permit.
-fn relay_engine_api(
+pub(super) fn relay_engine_api(
     guest: &OwnedFd,
     serve: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
 ) -> io::Result<()> {
@@ -4331,9 +6261,12 @@ pub fn listening<S: AsRef<str>>(lines: &[S], host_network: bool) -> (Vec<u16>, V
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, dial_loopback, host_bound_allowed, host_loopback_from, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit};
+    use super::{MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, Throttled, WARN_EVERY, connected_udp, dial_loopback, expected_relay_error, host_bound_allowed, host_loopback_from, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit, vm_relay_refused};
+    use std::io;
     use std::net::IpAddr;
+    use std::os::fd::AsRawFd;
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     /// A network's `host_binding_ipv4` is used only by a binding that names
     /// no address: an explicit one (0.0.0.0 too) wins; 0.0.0.0 as the default
@@ -4353,6 +6286,10 @@ mod tests {
         assert_eq!(super::listen_addrs(&b("0.0.0.0"), ip("127.0.0.1")), vec![("0.0.0.0".to_owned(), true)]);
         assert_eq!(super::listen_addrs(&b("[::1]"), ip("127.0.0.1")), vec![("::1".to_owned(), true)]);
         assert_eq!(super::listen_addrs(&b("10.0.0.2"), None), vec![("10.0.0.2".to_owned(), true)]);
+        // A loopback default leaves no IPv6 wildcard listener and triggers no Linux kernel DNAT.
+        assert!(!super::kernel_forwards("127.0.0.1"));
+        assert!(!super::kernel_forwards("::1"));
+        assert!(super::kernel_forwards("0.0.0.0"));
     }
 
     /// host.docker.internal reaches the Mac's loopback, but never the
@@ -4386,6 +6323,176 @@ mod tests {
         assert!(!loopback_relayed(false, 5050, |_| false), "off, with no mirror: nothing");
     }
 
+    /// A pair standing in for the guest's stream: the relay's side and the test's.
+    fn host_udp_guest() -> (std::os::fd::OwnedFd, std::os::unix::net::UnixStream) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        // SAFETY: socketpair succeeded, so both descriptors are fresh and ours.
+        unsafe { (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::unix::net::UnixStream::from_raw_fd(fds[1])) }
+    }
+
+    fn frame(d: &[u8]) -> Vec<u8> {
+        let mut f = (d.len() as u16).to_be_bytes().to_vec();
+        f.extend_from_slice(d);
+        f
+    }
+
+    /// A UDP service on `bind`, echoing what it gets (at most `count`
+    /// datagrams, for up to 5 s each).
+    fn udp_echo(bind: &str, count: usize) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let s = std::net::UdpSocket::bind(bind).unwrap();
+        let addr = s.local_addr().unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let t = std::thread::spawn(move || {
+            let mut b = [0u8; 1000];
+            for _ in 0..count {
+                let (n, from) = s.recv_from(&mut b).unwrap();
+                s.send_to(&b[..n], from).unwrap();
+            }
+        });
+        (addr, t)
+    }
+
+    /// A host-bound UDP session is the TCP header and its checks, then
+    /// datagrams framed both ways, until the guest ends the stream.
+    #[test]
+    fn host_udp_relays_framed_datagrams_to_the_loopback() {
+        use std::io::{Read, Write};
+        let (service, server) = udp_echo("127.0.0.1:0", 2);
+        let port = service.port();
+        let (guest, mut peer) = host_udp_guest();
+        let relay = std::thread::spawn(move || {
+            super::host_udp_fd(guest.as_raw_fd(), |_| false, true, |_| false, |p, v6| {
+                assert_eq!(p, port);
+                assert!(!v6, "a server on 127.0.0.1 needs no ::1");
+                connected_udp("127.0.0.1:0".parse().unwrap(), service)
+            })
+        });
+        let mut hello = vec![127, 0, 0, 1, 0, 0];
+        hello[4..].copy_from_slice(&port.to_be_bytes());
+        hello.extend(frame(b"ping-1"));
+        hello.extend(frame(b"ping-22"));
+        peer.write_all(&hello).unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut echoed = vec![0u8; frame(b"ping-1").len() + frame(b"ping-22").len()];
+        peer.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed[..frame(b"ping-1").len()], &frame(b"ping-1"), "each datagram is its own frame");
+        assert_eq!(&echoed[frame(b"ping-1").len()..], &frame(b"ping-22"));
+        drop(peer); // the guest ended the session
+        relay.join().unwrap().unwrap();
+        server.join().unwrap();
+    }
+
+    /// Nothing listens on 127.0.0.1 and something does on ::1 (#258): the
+    /// refusal moves the session to IPv6. The datagram before it is lost.
+    #[test]
+    fn host_udp_falls_back_to_a_server_on_ipv6_only() {
+        use std::io::{Read, Write};
+        let (service, server) = udp_echo("[::1]:0", 1);
+        // A port that was bound a moment ago and is closed now.
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (guest, mut peer) = host_udp_guest();
+        let relay = std::thread::spawn(move || {
+            super::host_udp_fd(guest.as_raw_fd(), |_| false, true, |_| false, |_, v6| {
+                let local = if v6 { "[::1]:0" } else { "127.0.0.1:0" };
+                connected_udp(local.parse().unwrap(), if v6 { service } else { closed })
+            })
+        });
+        let mut hello = vec![127, 0, 0, 1];
+        hello.extend_from_slice(&service.port().to_be_bytes());
+        peer.write_all(&hello).unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+        let mut reached = false;
+        for i in 0..20 {
+            let ping = format!("ping-{i}").into_bytes();
+            peer.write_all(&frame(&ping)).unwrap();
+            let mut echoed = vec![0u8; ping.len() + 2];
+            if peer.read_exact(&mut echoed).is_ok() {
+                assert_eq!(echoed, frame(&ping), "the reply is the datagram's own");
+                reached = true;
+                break;
+            }
+        }
+        drop(peer);
+        relay.join().unwrap().unwrap();
+        server.join().unwrap();
+        assert!(reached, "datagrams reach a server on ::1 once 127.0.0.1 refused");
+    }
+
+    /// A session nothing moves on ends by itself (the guest closes its side
+    /// once the stream does); the guest's end ends it first.
+    #[test]
+    fn host_udp_closes_a_quiet_session() {
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut dial = |_, _| -> std::io::Result<std::net::UdpSocket> { panic!("a quiet session has nothing to fall back to") };
+        let idle = std::time::Duration::from_millis(300);
+
+        let (guest, _peer) = host_udp_guest();
+        let mut udp = connected_udp("127.0.0.1:0".parse().unwrap(), closed).unwrap();
+        let started = std::time::Instant::now();
+        super::relay_host_udp(guest.as_raw_fd(), &mut udp, 9, idle, &mut dial).unwrap();
+        assert!(started.elapsed() >= idle && started.elapsed() < std::time::Duration::from_secs(2), "ends once nothing moved for the idle time");
+
+        let (guest, peer) = host_udp_guest();
+        let mut udp = connected_udp("127.0.0.1:0".parse().unwrap(), closed).unwrap();
+        let (done_w, done) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let r = super::relay_host_udp(guest.as_raw_fd(), &mut udp, 9, std::time::Duration::from_secs(30), &mut dial);
+            let _ = done_w.send(());
+            r
+        });
+        drop(peer); // the guest ended the session
+        done.recv_timeout(std::time::Duration::from_secs(2)).expect("the guest's end ends the session long before the idle time");
+        t.join().unwrap().unwrap();
+    }
+
+    /// A UDP session is refused what a host-bound connection is: another
+    /// address than the loopback, port 0, reserved relay ports, a domain
+    /// router's port, and any port (even on a non-router port) with
+    /// `KIRI_HOST_LOOPBACK=off`. Nothing is dialled then.
+    #[test]
+    fn host_udp_refuses_what_host_bound_refuses() {
+        use std::io::Write;
+        let router = |p: u16| p == 443;
+        for (ip, port, on) in [
+            ([10, 0, 0, 1], 18994u16, true),
+            ([198, 19, 248, 254], 18994, true),
+            ([127, 0, 0, 1], 443, true),
+            ([127, 0, 0, 1], 0, true),
+            ([127, 0, 0, 1], super::HOST_BOUND_PORT as u16, true),
+            ([127, 0, 0, 1], super::HOST_UDP_PORT as u16, true),
+            ([127, 0, 0, 1], 18994, false),
+        ] {
+            let (guest, mut peer) = host_udp_guest();
+            let mut hello = ip.to_vec();
+            hello.extend_from_slice(&port.to_be_bytes());
+            peer.write_all(&hello).unwrap();
+            let e = super::host_udp_fd(guest.as_raw_fd(), router, on, |_| false, |_, _| panic!("nothing is dialled for {ip:?}:{port}")).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{ip:?}:{port} on={on}");
+        }
+    }
+
+    #[test]
+    fn host_udp_rejects_oversized_frames() {
+        use std::io::Write;
+        let (guest, mut peer) = host_udp_guest();
+        let mut hello = [127, 0, 0, 1, 0, 0];
+        hello[4..].copy_from_slice(&18994u16.to_be_bytes());
+        peer.write_all(&hello).unwrap();
+        // Send a frame length past MAX_HOST_DATAGRAM (65_507).
+        peer.write_all(&65_530u16.to_be_bytes()).unwrap();
+        let e = super::host_udp_fd(
+            guest.as_raw_fd(),
+            |_| false,
+            true,
+            |_| false,
+            |_, _| std::net::UdpSocket::bind("127.0.0.1:0"),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+    }
+
     /// A published port's socket and wake pipe are close-on-exec, so a child
     /// started while it is published (the kiri-forge worker) gets no copy, and
     /// the port and wake pipe close cleanly once the daemon drops them (#1089).
@@ -4417,18 +6524,7 @@ mod tests {
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         drop(fd);
         drop(pipe_w);
-        // Retry briefly while `sleep 30` is still alive: an unrelated parallel
-        // test using `libc::fork()` without `exec` can briefly hold a copy of
-        // `fd` until that short-lived test child exits, whereas `sleep 30`
-        // would hold the port for the full 30 seconds if FD_CLOEXEC were broken.
-        let mut again = super::bind_socket(("127.0.0.1:".to_owned() + &port.to_string()).parse().unwrap(), false);
-        for _ in 0..25 {
-            if again.is_ok() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            again = super::bind_socket(("127.0.0.1:".to_owned() + &port.to_string()).parse().unwrap(), false);
-        }
+        let again = rebind_while_child_lives(port);
         let mut pipe_file = std::fs::File::from(pipe_r);
         let mut buf = [0u8; 1];
         let eof = pipe_file.read(&mut buf);
@@ -4448,7 +6544,18 @@ mod tests {
         let v4 = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         assert_eq!(dial_loopback(port).unwrap().peer_addr().unwrap().ip(), IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
         drop((v4, v6));
-        assert_eq!(dial_loopback(port).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        // A parallel test's fork can hold copies of the listeners for a
+        // moment: until it execs or exits, a dial still connects or is reset.
+        let refused = |r: &std::io::Result<std::net::TcpStream>| r.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
+        let mut gone = dial_loopback(port);
+        for _ in 0..25 {
+            if refused(&gone) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            gone = dial_loopback(port);
+        }
+        assert!(refused(&gone), "nothing listens on port {port}, yet the dial gave {gone:?}");
     }
 
     /// A clash names the other program holding the port, never Kiri itself.
@@ -4558,6 +6665,24 @@ mod tests {
     }
 
     #[test]
+    fn throttled_warnings_count_the_ones_skipped() {
+        let throttled = Throttled::new();
+        let now = Instant::now();
+        assert_eq!(throttled.due(now), Some(0));
+        assert_eq!(throttled.due(now + Duration::from_secs(1)), None);
+        assert_eq!(throttled.due(now + WARN_EVERY - Duration::from_millis(1)), None);
+        assert_eq!(throttled.due(now + WARN_EVERY), Some(2));
+        assert_eq!(throttled.due(now + WARN_EVERY + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn a_refused_vm_relay_is_not_an_expected_error() {
+        assert!(expected_relay_error(&io::Error::from(io::ErrorKind::ConnectionRefused)));
+        assert!(!expected_relay_error(&vm_relay_refused(io::Error::from(io::ErrorKind::ConnectionRefused))));
+        assert!(expected_relay_error(&vm_relay_refused(io::Error::from(io::ErrorKind::PermissionDenied))));
+    }
+
+    #[test]
     fn tcp_permits_are_bounded_and_released() {
         let local: IpAddr = "127.0.0.1".parse().unwrap();
         let held: Vec<_> = (0..MAX_TCP_SESSIONS).map(|_| tcp_permit(local).expect("permit below limit")).collect();
@@ -4638,6 +6763,13 @@ mod tests {
     fn loopback_ports_are_the_ones_on_the_macs_loopback() {
         let bound = [(80, "0.0.0.0", 8080), (80, "::", 8080), (81, "", 8081), (5000, "127.0.0.1", 5999), (5000, "127.0.0.1", 5999), (443, "192.168.1.5", 8443), (53, "::1", 5353)];
         assert_eq!(super::loopback_ports(bound.into_iter()), vec![(80, 8080), (81, 8081), (5000, 5999)]);
+        assert_eq!(
+            super::vm_published_ports(bound.into_iter()),
+            vec![([0, 0, 0, 0], 80, 8080), ([0, 0, 0, 0], 81, 8081), ([127, 0, 0, 1], 5000, 5999)]
+        );
+        // Wildcard wins over loopback-only if both appear for the same port.
+        let upgrade = [(80, "127.0.0.1", 8080), (80, "0.0.0.0", 8080)];
+        assert_eq!(super::vm_published_ports(upgrade.into_iter()), vec![([0, 0, 0, 0], 80, 8080)]);
     }
 
     #[test]
@@ -5775,6 +7907,17 @@ Wireless LAN adapter Wi-Fi:\r\n\
         assert!(!super::shared_nat_active());
         super::set_shared_nat_active(Some(true));
         assert!(super::shared_nat_active());
+
+        // Userspace NAT (#1467): the VM has eth0, so egress goes out through
+        // it, but there is no InternetSharing bridge for the Mac to dial the
+        // guest's address on, so published ports stay relayed over vsock.
+        super::set_shared_nat_active(Some(false));
+        super::set_userspace_nat_active(Some(true));
+        assert!(!super::shared_nat_active());
+        assert!(super::vm_has_uplink());
+        super::set_userspace_nat_active(Some(false));
+        assert!(!super::vm_has_uplink());
+        super::set_userspace_nat_active(None);
         super::set_shared_nat_active(None);
     }
 
@@ -5939,6 +8082,14 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert!(msg_other.contains("(in use by dnsmasq)"), "{msg_other}");
         assert!(!msg_other.contains("--shared-nat off"), "{msg_other}");
 
+        let msg_container = super::format_bind_error(e_in_use(), "0.0.0.0", "0.0.0.0", 8000, Some("container \"api\""), true, false).to_string();
+        assert!(msg_container.contains("port is already allocated"), "{msg_container}");
+        assert!(msg_container.contains("(in use by container \"api\")"), "{msg_container}");
+
+        let msg_container_53 = super::format_bind_error(e_in_use(), "0.0.0.0", "0.0.0.0", 53, Some("container \"dns\""), true, true).to_string();
+        assert!(msg_container_53.contains("(in use by container \"dns\")"), "{msg_container_53}");
+        assert!(!msg_container_53.contains("mDNSResponder"), "do not contradict container holder with mDNSResponder hint: {msg_container_53}");
+
         let msg_linux = super::format_bind_error(e_in_use(), "0.0.0.0", "0.0.0.0", 53, None, false, true).to_string();
         assert!(!msg_linux.contains("--shared-nat off"), "{msg_linux}");
 
@@ -5949,6 +8100,34 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
 
         let err_plain = super::format_bind_error(e_notavail(), "192.168.1.99", "192.168.1.99", 53, None, true, false);
         assert_eq!(err_plain.raw_os_error(), Some(libc::EADDRNOTAVAIL));
+    }
+
+    /// A port held by one of our containers clashes with a bind on the same
+    /// address family only; IPv4 and IPv6 wildcards are separate listeners.
+    #[test]
+    fn bound_ip_overlaps_only_with_its_own_family() {
+        assert!(super::bound_ip_overlaps("0.0.0.0", "0.0.0.0"));
+        assert!(super::bound_ip_overlaps("0.0.0.0", "127.0.0.1"));
+        assert!(super::bound_ip_overlaps("127.0.0.1", "0.0.0.0"));
+        assert!(super::bound_ip_overlaps("::", "::1"));
+        assert!(super::bound_ip_overlaps("::1", "[::]"));
+        assert!(super::bound_ip_overlaps("::1", "0:0:0:0:0:0:0:1"));
+        assert!(super::bound_ip_overlaps("0:0::0", "::1"));
+        assert!(super::bound_ip_overlaps("127.0.0.1", "127.0.0.1"));
+        assert!(!super::bound_ip_overlaps("0.0.0.0", "::"));
+        assert!(!super::bound_ip_overlaps("::", "127.0.0.1"));
+        assert!(!super::bound_ip_overlaps("127.0.0.1", "192.168.1.9"));
+
+        // Actual listening sockets override reported addresses (e.g. macOS low-port
+        // wildcard fallback or WSL eth0 fallback).
+        let mut fw = super::Forwards::test_dummy(
+            vec![(super::Binding { container_port: 80, proto: "tcp".into(), host_ip: "127.0.0.1".into(), host_port: 80 }, "127.0.0.1".into(), 80)],
+            None,
+            || {},
+        );
+        fw.bound_sockets.push(("tcp".into(), "0.0.0.0".into(), 80));
+        assert!(fw.holds_port(80, "tcp", "192.168.1.5"), "wildcard fallback socket clashes with concrete IPv4");
+        assert!(!fw.holds_port(80, "tcp", "::1"), "IPv4 wildcard fallback does not clash with IPv6");
     }
 
     #[test]
@@ -6188,6 +8367,55 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert_eq!(parse_macos_routes_with_tunnels(&[], |_| None, &[sub]), vec![([100, 64, 0, 0], 10)]);
     }
 
+    /// Runs again in a process of its own whose threads ask for a stack no
+    /// machine has, so every one fails to start, as when out of threads.
+    #[test]
+    fn out_of_threads_closes_the_connection_and_frees_its_permit() {
+        use std::io::Read as _;
+        if std::env::var_os("KIRI_TEST_NO_THREADS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::ports::tests::out_of_threads_closes_the_connection_and_frees_its_permit", "--test-threads=1"])
+                .env("KIRI_TEST_NO_THREADS", "1")
+                .env("RUST_MIN_STACK", (1u64 << 60).to_string())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the test did not run again");
+            return;
+        }
+        assert!(std::thread::Builder::new().spawn(|| ()).is_err(), "threads still start");
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let permit = tcp_permit(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).unwrap();
+        super::spawn_relay("kiri-test", move || drop((theirs, permit)));
+        assert_eq!(ours.read(&mut [0u8; 1]).unwrap(), 0, "the connection is closed");
+        assert_eq!(TCP_SESSIONS.load(std::sync::atomic::Ordering::SeqCst), 0, "its permit is freed");
+    }
+
+    #[test]
+    fn a_busy_vm_is_dialled_again_and_never_taken_for_an_older_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        // Refused twice in a burst, then taken.
+        let (seen, none, mut tries) = (AtomicBool::new(false), AtomicBool::new(false), 0);
+        let got = super::dial_framed(&seen, &none, || {
+            tries += 1;
+            if tries < 3 { Err(refused()) } else { Ok(tries) }
+        });
+        assert_eq!(got.unwrap(), Some(3));
+        // Refused every time later: that connection fails, the next is framed.
+        assert_eq!(super::dial_framed::<()>(&seen, &none, || Err(refused())).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        assert!(!none.load(Ordering::Relaxed));
+        assert_eq!(super::dial_framed(&seen, &none, || Ok(1)).unwrap(), Some(1));
+        // An agent that never took one is an older one, and isn't asked again.
+        let seen = AtomicBool::new(false);
+        assert_eq!(super::dial_framed::<()>(&seen, &none, || Err(refused())).unwrap(), None);
+        assert_eq!(super::dial_framed::<()>(&seen, &none, || panic!("asked again")).unwrap(), None);
+        // Unless one dialling beside it was taken just after: the agent was busy.
+        seen.store(true, Ordering::Relaxed);
+        assert_eq!(super::dial_framed(&seen, &none, || Ok(1)).unwrap(), Some(1));
+    }
+
     fn open_fd_count_for_test() -> usize {
         #[cfg(target_os = "macos")]
         let dir = "/dev/fd";
@@ -6366,7 +8594,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             assert_eq!(Sha256::digest(&got_down), down_want);
         }
 
-        // 5. Burst of 64 host-closes-first connections returns open fd count to baseline.
+        // 5. 64 host-closes-first connections, in bursts of 8, return open fd count to baseline.
         {
             let srv = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = srv.local_addr().unwrap().port();
@@ -6380,27 +8608,33 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             });
 
             let fd_before = open_fd_count_for_test();
-            let mut handles = Vec::with_capacity(64);
-            for _ in 0..64 {
-                handles.push(std::thread::spawn(move || {
-                    let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
-                    let relay = std::thread::spawn(move || {
-                        super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
-                        super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
-                        drop(guest_server);
-                    });
-                    let mut hdr = [127, 0, 0, 1, 0, 0];
-                    hdr[4..].copy_from_slice(&port.to_be_bytes());
-                    guest_client.write_all(&hdr).unwrap();
-                    guest_client.write_all(b"hi\n").unwrap();
-                    relay.join().unwrap();
-                    let mut out = String::new();
-                    guest_client.read_to_string(&mut out).unwrap();
-                    assert_eq!(out, "done\n");
-                }));
-            }
-            for h in handles {
-                h.join().unwrap();
+            // Run the 64 concurrent relays in 8 waves of 8 (16 threads peak instead
+            // of 128) so parallel `cargo test` runs on macOS CI runners do not hit
+            // per-user thread limits (EAGAIN / WouldBlock) while still exercising
+            // 64 total host-closes-first relays before checking fd growth.
+            for _ in 0..8 {
+                let mut handles = Vec::with_capacity(8);
+                for _ in 0..8 {
+                    handles.push(std::thread::spawn(move || {
+                        let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+                        let relay = std::thread::spawn(move || {
+                            super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                            super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
+                            drop(guest_server);
+                        });
+                        let mut hdr = [127, 0, 0, 1, 0, 0];
+                        hdr[4..].copy_from_slice(&port.to_be_bytes());
+                        guest_client.write_all(&hdr).unwrap();
+                        guest_client.write_all(b"hi\n").unwrap();
+                        relay.join().unwrap();
+                        let mut out = String::new();
+                        guest_client.read_to_string(&mut out).unwrap();
+                        assert_eq!(out, "done\n");
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
             }
             srv_t.join().unwrap();
             let mut fd_after = open_fd_count_for_test();
@@ -6417,6 +8651,157 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
                 fd_after <= fd_before + 24,
                 "open descriptors grew across 64 host-closes-first relays: before={fd_before}, after={fd_after}"
             );
+        }
+    }
+
+    #[test]
+    fn guest_close_against_hung_upstream_retires_relay_promptly() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{Shutdown, TcpListener};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        // 1. Guest closes completely against a hung upstream proxy (never responds,
+        //    never closes): relay must exit immediately without waiting TCP_STALL (#1412).
+        {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = srv.local_addr().unwrap().port();
+            let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+            let srv_t = std::thread::spawn(move || {
+                let (mut conn, _) = srv.accept().unwrap();
+                let mut req = [0u8; 32];
+                let _ = conn.read(&mut req);
+                // Hold open until test finishes: simulates a hung upstream proxy.
+                let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+                drop(conn);
+            });
+
+            let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+            let target = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let relay_t = std::thread::spawn(move || {
+                super::relay_guest_target_with(
+                    guest_server.as_raw_fd(),
+                    target.as_raw_fd(),
+                    Duration::from_secs(60),
+                    Duration::from_millis(200),
+                )
+                .unwrap();
+            });
+            guest_client.write_all(b"GET /slow HTTP/1.1\r\n\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let t0 = Instant::now();
+            drop(guest_client);
+            relay_t.join().unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "relay against hung upstream stayed alive {:?} after guest closed",
+                t0.elapsed()
+            );
+            let _ = hold_tx.send(());
+            srv_t.join().unwrap();
+        }
+
+        // 2. Guest half-closes write first, waits briefly, then closes completely
+        //    against a hung upstream: relay stays alive during half-close and
+        //    exits within ~GUEST_CLOSE_POLL once guest closes (#1412).
+        {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = srv.local_addr().unwrap().port();
+            let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+            let srv_t = std::thread::spawn(move || {
+                let (_conn, _) = srv.accept().unwrap();
+                let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+            let target = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let relay_t = std::thread::spawn(move || {
+                super::relay_guest_target_with(
+                    guest_server.as_raw_fd(),
+                    target.as_raw_fd(),
+                    Duration::from_secs(60),
+                    Duration::from_millis(200),
+                )
+                .unwrap();
+            });
+            guest_client.write_all(b"req").unwrap();
+            guest_client.shutdown(Shutdown::Write).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            let t0 = Instant::now();
+            drop(guest_client);
+            relay_t.join().unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "half-closed relay stayed alive {:?} after full guest close",
+                t0.elapsed()
+            );
+            let _ = hold_tx.send(());
+            srv_t.join().unwrap();
+        }
+
+        // 3. Guest half-closes write and keeps read open against a hung upstream:
+        //    bounded by `stall` instead of waiting forever (#1412).
+        {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = srv.local_addr().unwrap().port();
+            let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+            let srv_t = std::thread::spawn(move || {
+                let (_conn, _) = srv.accept().unwrap();
+                let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+            let target = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let t0 = Instant::now();
+            let relay_t = std::thread::spawn(move || {
+                super::relay_guest_target_with(
+                    guest_server.as_raw_fd(),
+                    target.as_raw_fd(),
+                    Duration::from_millis(120),
+                    Duration::from_millis(200),
+                )
+                .unwrap();
+            });
+            guest_client.write_all(b"req").unwrap();
+            guest_client.shutdown(Shutdown::Write).unwrap();
+            relay_t.join().unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "half-closed relay exceeded stall bound: {:?}",
+                t0.elapsed()
+            );
+            drop(guest_client);
+            let _ = hold_tx.send(());
+            srv_t.join().unwrap();
+        }
+
+        // 4. Target rejects writes (`t_write_closed`, simulated by closing the
+        //    relay's write half while `target_peer` keeps its write half open
+        //    and silent): relay must still retire within `stall` instead of
+        //    waiting forever (#1412).
+        {
+            let (target_peer, target_relay) = UnixStream::pair().unwrap();
+            let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
+            target_relay.shutdown(Shutdown::Write).unwrap();
+            let t0 = Instant::now();
+            let relay_t = std::thread::spawn(move || {
+                super::relay_guest_target_with(
+                    guest_server.as_raw_fd(),
+                    target_relay.as_raw_fd(),
+                    Duration::from_millis(120),
+                    Duration::from_millis(200),
+                )
+                .unwrap();
+            });
+            guest_client.write_all(b"trigger-epipe").unwrap();
+            relay_t.join().unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "target write-closed relay hung instead of retiring: {:?}",
+                t0.elapsed()
+            );
+            drop((guest_client, target_peer));
         }
     }
 
@@ -6442,9 +8827,27 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         panic!("could not bind any free non-ephemeral loopback port in 24100..28100");
     }
 
+    /// Binds `port` again after its socket was dropped, while a `sleep 30`
+    /// started when it was open still runs. Retries for half a second: a
+    /// parallel test's fork can hold a copy of the socket for a moment, until
+    /// that child execs or exits. A `sleep` that inherited the socket (#1089)
+    /// holds it for the full 30 seconds, so a real leak still fails.
+    fn rebind_while_child_lives(port: u16) -> std::io::Result<std::os::fd::OwnedFd> {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut again = super::bind_socket(addr, false);
+        for _ in 0..25 {
+            if again.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            again = super::bind_socket(addr, false);
+        }
+        again
+    }
+
     #[test]
     fn bound_sockets_set_close_on_exec_and_release_port_across_child_spawn() {
-        use std::net::{SocketAddr, TcpListener};
+        use std::net::TcpListener;
         use std::os::fd::AsRawFd;
 
         let has_cloexec = |fd: std::os::fd::RawFd| unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 };
@@ -6476,11 +8879,12 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             .unwrap();
         drop(listener);
         assert!(child.try_wait().unwrap().is_none());
-        let rebound = super::bind_socket(SocketAddr::from(([127, 0, 0, 1], port)), false)
-            .expect("published port must rebind immediately while child process stays alive");
-        drop((rebound, tcp4, udp4));
+        let rebound = rebind_while_child_lives(port);
+        let still_alive = child.try_wait().unwrap().is_none();
         let _ = child.kill();
         let _ = child.wait();
+        assert!(still_alive, "the child must outlive the rebind, or it proves nothing");
+        drop((rebound.expect("published port must rebind while child process stays alive"), tcp4, udp4));
     }
 
     #[test]
@@ -6716,7 +9120,8 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert!(matches!(res, super::RelayTarget::Vsock("vsock-cached-down")));
         assert_eq!(nat_calls, 0);
 
-        // After NAT_RETRY expires, NAT is probed again and emits info (`already = true`) if still down.
+        // After NAT_RETRY expires, NAT is probed again; staying unreachable does
+        // not repeat the log line (avoiding bursts and 30 s spam, #1428).
         let res = super::dial_relay_target_with::<&str, &str>(
             [172, 19, 0, 2],
             false,
@@ -6732,8 +9137,44 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         )
         .unwrap();
         assert!(matches!(res, super::RelayTarget::Vsock("vsock-reprobe")));
+        assert_eq!(warnings.len(), 1, "staying unreachable does not repeat log line");
+
+        // Once NAT recovers and later drops again, the new transition emits info (`already = true`) once.
+        let t_recover = t0 + super::NAT_RETRY * 2 + Duration::from_secs(2);
+        let res = super::dial_relay_target_with::<&str, &str>(
+            [172, 19, 0, 2],
+            false,
+            &internal_subnets,
+            Some(nat_addr),
+            true,
+            &nat_state,
+            t_recover,
+            || true,
+            |_| Ok("nat-recovered"),
+            |_| Ok("vsock"),
+            |already, addr, e| warnings.push((already, addr, e.to_string())),
+        )
+        .unwrap();
+        assert!(matches!(res, super::RelayTarget::Nat("nat-recovered")));
+        assert_eq!(warnings.len(), 1);
+
+        let res = super::dial_relay_target_with::<&str, &str>(
+            [172, 19, 0, 2],
+            false,
+            &internal_subnets,
+            Some(nat_addr),
+            true,
+            &nat_state,
+            t_recover + Duration::from_secs(1),
+            || true,
+            |_| Err(io::Error::from(io::ErrorKind::HostUnreachable)),
+            |_| Ok("vsock-redrop"),
+            |already, addr, e| warnings.push((already, addr, e.to_string())),
+        )
+        .unwrap();
+        assert!(matches!(res, super::RelayTarget::Vsock("vsock-redrop")));
         assert_eq!(warnings.len(), 2);
-        assert!(warnings[1].0, "subsequent unreachable emits info");
+        assert!(warnings[1].0, "subsequent drop after recovery emits info once");
     }
 
     #[test]
@@ -6759,5 +9200,431 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert!(super::is_internal_ip_in([10, 240, 0, 7], &super::current_internal_subnets()));
         assert!(!super::is_internal_ip_in([10, 241, 0, 7], &super::current_internal_subnets()));
         super::set_internal_subnets(Vec::new());
+    }
+
+    #[test]
+    fn listener_rejects_internal_ipv4_ipv6_and_mapped_peers_on_linux() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+        let v4 = [([172, 22, 0, 0], 16), ([10, 99, 4, 0], 24)];
+        let v6_net = [0xfd, 0x00, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let v6 = [(v6_net, 64)];
+        let bridges = vec!["kiri1".to_owned()];
+        let resolve = |idx: u32| match idx {
+            7 => Some("kiri1".to_owned()),
+            8 => Some("kiri0".to_owned()),
+            _ => None,
+        };
+
+        let int4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 22, 0, 2)), 40000);
+        let int4_mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::new(172, 22, 0, 2).to_ipv6_mapped()), 40000);
+        let open4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 23, 0, 2)), 40000);
+        let int6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::from([0xfd, 0x00, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])), 40000);
+        let open6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::from([0xfd, 0x00, 0x23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])), 40000);
+        let ll_ip = Ipv6Addr::from([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let ll_internal = SocketAddr::V6(SocketAddrV6::new(ll_ip, 40000, 0, 7));
+        let ll_open = SocketAddr::V6(SocketAddrV6::new(ll_ip, 40000, 0, 8));
+        let ll_unknown = SocketAddr::V6(SocketAddrV6::new(ll_ip, 40000, 0, 0));
+        let lo4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
+
+        assert!(!super::peer_allowed_for_listener_with(int4, false, true, &v4, &v6, &bridges, resolve));
+        assert!(!super::peer_allowed_for_listener_with(int4_mapped, false, true, &v4, &v6, &bridges, resolve), "IPv4-mapped IPv6 internal peer must be rejected");
+        assert!(!super::peer_allowed_for_listener_with(int6, false, true, &v4, &v6, &bridges, resolve));
+        assert!(!super::peer_allowed_for_listener_with(ll_internal, false, true, &v4, &v6, &bridges, resolve), "IPv6 link-local peer on internal bridge must be rejected");
+        assert!(!super::peer_allowed_for_listener_with(ll_unknown, false, true, &v4, &v6, &bridges, resolve), "IPv6 link-local peer with unknown scope_id fails closed when internal bridges exist");
+        assert!(super::peer_allowed_for_listener_with(ll_open, false, true, &v4, &v6, &bridges, resolve), "IPv6 link-local peer on open bridge stays allowed");
+        assert!(super::peer_allowed_for_listener_with(ll_unknown, false, true, &v4, &v6, &[], resolve), "link-local stays allowed when no internal bridge exists");
+        assert!(super::peer_allowed_for_listener_with(open4, false, true, &v4, &v6, &bridges, resolve));
+        assert!(super::peer_allowed_for_listener_with(open6, false, true, &v4, &v6, &bridges, resolve));
+        assert!(super::peer_allowed_for_listener_with(lo4, false, true, &v4, &v6, &bridges, resolve));
+        assert!(super::peer_allowed_for_listener_with(lo4, true, true, &v4, &v6, &bridges, resolve));
+        assert!(!super::peer_allowed_for_listener_with(open4, true, true, &v4, &v6, &bridges, resolve));
+        // When reject_internal is false (macOS), non-internal checks keep existing behavior.
+        assert!(super::peer_allowed_for_listener_with(int4, false, false, &v4, &v6, &bridges, resolve));
+
+        // Guard specs include IPv4, IPv6, and UDP non-loopback sockets and skip loopback.
+        let specs = super::build_internal_guard_specs(&[
+            ("tcp".into(), "0.0.0.0".into(), 8080),
+            ("tcp".into(), "::".into(), 8080),
+            ("udp".into(), "::".into(), 53),
+            ("tcp".into(), "127.0.0.1".into(), 9000),
+            ("tcp".into(), "::1".into(), 9001),
+        ]);
+        assert_eq!(specs, "4\ttcp\t0.0.0.0\t8080\n6\ttcp\t::\t8080\n6\tudp\t::\t53");
+
+        // Prefix boundary checks for cidr6_contains.
+        assert!(super::cidr6_contains(v6_net, 64, [0xfd, 0x00, 0x22, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]));
+        assert!(!super::cidr6_contains(v6_net, 64, [0xfd, 0x00, 0x22, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(super::cidr6_contains([0; 16], 0, [0xff; 16]));
+    }
+
+    #[test]
+    fn icmp_egress_rewrites_echo_and_error_replies_and_caps_flows_per_source() {
+        let t0 = Instant::now();
+        let quota = std::sync::Arc::new(std::sync::Mutex::new(super::IcmpGlobalQuota::new(4, 2)));
+        let mut s1 = super::IcmpFlowTable::new(quota.clone(), Duration::from_secs(15));
+        let mut s2 = super::IcmpFlowTable::new(quota.clone(), Duration::from_secs(15));
+
+        // 1. Two concurrent containers pinging the same destination with the SAME guest_id
+        // receive distinct host_ids, and each reply correlates only to its own container.
+        let k_a = super::IcmpFlowKey { guest_src: [172, 18, 0, 2], dst_ip: [1, 1, 1, 1], guest_id: 0x1234 };
+        let k_b = super::IcmpFlowKey { guest_src: [172, 18, 0, 3], dst_ip: [1, 1, 1, 1], guest_id: 0x1234 };
+        let id_a = s1.prepare_outbound(k_a, 7, t0).unwrap();
+        let id_b = s1.prepare_outbound(k_b, 7, t0).unwrap();
+        assert_ne!(id_a, id_b, "concurrent containers must get distinct host echo IDs");
+
+        // 2. 513-byte ICMP payload with Darwin BSD host-order ip_len (513 = 0x0201 LE -> 0x0102 = 258 BE)
+        // must NOT be truncated!
+        let payload_len = 513usize;
+        let mut raw = vec![0u8; 20 + payload_len];
+        raw[0] = 0x45;
+        raw[2..4].copy_from_slice(&(payload_len as u16).to_le_bytes()); // Darwin BSD host-order payload len
+        raw[8] = 57;
+        raw[9] = libc::IPPROTO_ICMP as u8;
+        raw[12..16].copy_from_slice(&[1, 1, 1, 1]);
+        raw[16..20].copy_from_slice(&[192, 168, 1, 10]);
+        raw[20] = 0; // Echo Reply
+        raw[21] = 0;
+        raw[24..26].copy_from_slice(&id_b.to_be_bytes());
+        raw[26..28].copy_from_slice(&7u16.to_be_bytes());
+        for b in &mut raw[28..] {
+            *b = 0x41;
+        }
+        let (src, guest_src, ttl, reply) = s1.correlate_and_rewrite_reply(&raw, [1, 1, 1, 1], t0 + Duration::from_secs(1), true).unwrap();
+        assert_eq!(src, [1, 1, 1, 1]);
+        assert_eq!(guest_src, [172, 18, 0, 3], "reply delivered strictly to container B, never A");
+        assert_eq!(ttl, 57);
+        assert_eq!(reply.len(), 513, "513-byte BSD ip_len payload must not be truncated");
+        assert_eq!(&reply[4..6], &0x1234u16.to_be_bytes(), "restores guest echo id");
+        assert_eq!(&reply[6..8], &7u16.to_be_bytes(), "preserves echo seq");
+        assert_eq!(super::icmp_checksum(&reply), 0, "recomputed ICMP checksum is valid");
+
+        // Unrelated host ping reply (unknown id) is dropped and never refreshes container A.
+        let mut unrelated = raw.clone();
+        unrelated[24..26].copy_from_slice(&0x0042u16.to_be_bytes());
+        assert!(s1.correlate_and_rewrite_reply(&unrelated, [1, 1, 1, 1], t0 + Duration::from_secs(10), true).is_none());
+        // Container A's last_active stays at t0 (not refreshed to t0+10s), so it expires at t0+16s.
+        s1.gc(t0 + Duration::from_secs(15) + Duration::from_millis(500));
+        assert_eq!(s1.flows.len(), 1, "container A expired while refreshed container B survived");
+        assert_eq!(s1.flows[0].key.guest_src, [172, 18, 0, 3]);
+
+        // 3. ICMP Type 11 (Time Exceeded) and Type 3 (Dest Unreachable) with Darwin BSD
+        // host-order quoted ip_len restore network byte order and verify quoted protocol/id/seq.
+        for err_type in [3u8, 11u8] {
+            let mut inner_echo = [8u8, 0, 0, 0, 0, 0, 0, 7];
+            inner_echo[4..6].copy_from_slice(&id_b.to_be_bytes());
+            let qcsum = super::icmp_checksum(&inner_echo);
+            inner_echo[2..4].copy_from_slice(&qcsum.to_be_bytes());
+            let mut err_pkt = vec![0u8; 20 + 8 + 20 + 8];
+            err_pkt[0] = 0x45;
+            err_pkt[2..4].copy_from_slice(&(36u16).to_le_bytes()); // outer BSD host-order payload len
+            err_pkt[8] = 63;
+            err_pkt[9] = libc::IPPROTO_ICMP as u8;
+            err_pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+            err_pkt[20] = err_type;
+            err_pkt[21] = 1;
+            // Quoted IPv4 header with BSD host-order ip_len = 84 (0x0054 -> [0x54, 0x00] on LE)
+            err_pkt[28] = 0x45;
+            err_pkt[28 + 2..28 + 4].copy_from_slice(&(84u16).to_ne_bytes());
+            err_pkt[28 + 9] = libc::IPPROTO_ICMP as u8;
+            err_pkt[28 + 12..28 + 16].copy_from_slice(&[192, 168, 1, 10]);
+            err_pkt[28 + 16..28 + 20].copy_from_slice(&[1, 1, 1, 1]);
+            err_pkt[48..56].copy_from_slice(&inner_echo);
+
+            let (esrc, egdst, ettl, ereply) = s1
+                .correlate_and_rewrite_reply(&err_pkt, [10, 0, 0, 1], t0 + Duration::from_secs(2), true)
+                .unwrap();
+            assert_eq!(esrc, [10, 0, 0, 1]);
+            assert_eq!(egdst, [172, 18, 0, 3]);
+            assert_eq!(ettl, 63);
+            assert_eq!(&ereply[8 + 2..8 + 4], &(84u16).to_be_bytes(), "restores quoted ip_len to network byte order");
+            assert_eq!(&ereply[8 + 12..8 + 16], &[172, 18, 0, 3], "restores guest src IP");
+            assert_eq!(&ereply[28 + 4..28 + 6], &0x1234u16.to_be_bytes(), "restores guest id");
+            assert_eq!(super::icmp_checksum(&ereply), 0, "outer error checksum valid");
+            assert_eq!(super::icmp_checksum(&ereply[8..28]), 0, "inner IPv4 checksum valid");
+            assert_eq!(super::icmp_checksum(&ereply[28..36]), 0, "inner ICMP checksum valid");
+
+            // Unrelated quoted TCP error must be rejected!
+            let mut tcp_err = err_pkt.clone();
+            tcp_err[28 + 9] = libc::IPPROTO_TCP as u8;
+            assert!(s1.correlate_and_rewrite_reply(&tcp_err, [10, 0, 0, 1], t0 + Duration::from_secs(2), true).is_none());
+        }
+
+        // 4. Global flow caps are enforced across multiple concurrent sessions (s1 + s2).
+        let t1 = t0 + Duration::from_secs(2);
+        // s1 already holds 1 flow for .3; adding 1 more on s2 hits per-source cap of 2 globally.
+        let k_b2 = super::IcmpFlowKey { guest_src: [172, 18, 0, 3], dst_ip: [8, 8, 8, 8], guest_id: 2 };
+        let k_b3 = super::IcmpFlowKey { guest_src: [172, 18, 0, 3], dst_ip: [9, 9, 9, 9], guest_id: 3 };
+        assert!(s2.prepare_outbound(k_b2, 1, t1).is_some());
+        assert!(s2.prepare_outbound(k_b3, 1, t1).is_none(), "global per-source cap enforced across sessions");
+        // Fill global total cap (4) using another container across s2.
+        assert!(s2.prepare_outbound(super::IcmpFlowKey { guest_src: [172, 18, 0, 4], dst_ip: [1, 1, 1, 1], guest_id: 1 }, 1, t1).is_some());
+        assert!(s2.prepare_outbound(super::IcmpFlowKey { guest_src: [172, 18, 0, 4], dst_ip: [8, 8, 8, 8], guest_id: 2 }, 1, t1).is_some());
+        assert!(s2.prepare_outbound(super::IcmpFlowKey { guest_src: [172, 18, 0, 5], dst_ip: [1, 1, 1, 1], guest_id: 1 }, 1, t1).is_none(), "global total cap enforced across sessions");
+        // Dropping s2 releases its 3 global slots immediately.
+        drop(s2);
+        assert!(s1.prepare_outbound(k_b3, 1, t1).is_some(), "dropping session releases global quota");
+
+        // 5. Incremental frame parsing processes >64 KiB valid burst without hitting MAX_ICMP_IN_BUF.
+        let sample_icmp = [8u8; 64];
+        let one_frame = super::encode_icmp_frame([172, 18, 0, 2], [1, 1, 1, 1], 64, &sample_icmp).unwrap();
+        let mut burst = Vec::new();
+        let count = 1200; // > 88 KiB > MAX_ICMP_IN_BUF (64 KiB)
+        for _ in 0..count {
+            burst.extend_from_slice(&one_frame);
+        }
+        assert!(burst.len() > super::MAX_ICMP_IN_BUF);
+        let mut in_buf = Vec::new();
+        let mut parsed_count = 0usize;
+        for chunk in burst.chunks(2048) {
+            assert!(in_buf.len() + chunk.len() <= super::MAX_ICMP_IN_BUF);
+            in_buf.extend_from_slice(chunk);
+            assert!(super::drain_icmp_in_frames(&mut in_buf, |_, _, _, _| {
+                parsed_count += 1;
+            }));
+        }
+        assert_eq!(parsed_count, count);
+        assert!(in_buf.is_empty());
+    }
+
+    #[test]
+    fn gpu_bridge_sock_validation_blocks_control_sockets_and_world_writable_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("kiri-gpu-sock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Valid owned socket in a private directory is accepted and live probe succeeds.
+        let good = dir.join("gpu.sock");
+        let good_listener = UnixListener::bind(&good).unwrap();
+        assert!(super::validated_gpu_bridge_sock(&good).is_some());
+        assert!(super::probe_gpu_bridge_sock(&good));
+
+        // Dropping the listener leaves a stale socket file; live probe rejects it.
+        drop(good_listener);
+        assert!(!super::probe_gpu_bridge_sock(&good));
+        let _good_rebound = UnixListener::bind({
+            let _ = std::fs::remove_file(&good);
+            &good
+        })
+        .unwrap();
+
+        // Regular file is rejected.
+        let plain = dir.join("plain.sock");
+        std::fs::write(&plain, b"nope").unwrap();
+        assert!(super::validated_gpu_bridge_sock(&plain).is_none());
+
+        // Symlink socket (even pointing to a valid socket) is rejected.
+        let sym_good = dir.join("sym-gpu.sock");
+        std::os::unix::fs::symlink(&good, &sym_good).unwrap();
+        assert!(super::validated_gpu_bridge_sock(&sym_good).is_none());
+
+        // Symlink targeting Kiri's docker.sock is rejected.
+        let docker = dir.join("docker.sock");
+        let _docker_listener = UnixListener::bind(&docker).unwrap();
+        assert!(super::validated_gpu_bridge_sock(&docker).is_none());
+        let evil = dir.join("evil-gpu.sock");
+        std::os::unix::fs::symlink(&docker, &evil).unwrap();
+        assert!(super::validated_gpu_bridge_sock(&evil).is_none());
+
+        // Socket inside a group-writable or world-writable directory is rejected.
+        for mode in [0o770, 0o777] {
+            let bad_dir = dir.join(format!("mode-{mode:o}"));
+            std::fs::create_dir_all(&bad_dir).unwrap();
+            std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            let bad_sock = bad_dir.join("gpu.sock");
+            let _bad_listener = UnixListener::bind(&bad_sock).unwrap();
+            assert!(super::validated_gpu_bridge_sock(&bad_sock).is_none(), "mode {mode:o} must be rejected");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_v4_port_conflicts_detects_wildcard_ipv4_and_ipv6_listeners() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        // 1. Existing 0.0.0.0:P listener must report a conflict (prevents macOS localhost hijack).
+        let v4 = TcpListener::bind("0.0.0.0:0").unwrap();
+        let p4 = v4.local_addr().unwrap().port();
+        assert!(super::loopback_v4_port_conflicts(p4), "0.0.0.0:{p4} must register as a conflict");
+        drop(v4);
+
+        // 2. Existing [::]:P dual-stack listener must also report a conflict.
+        if let Ok(v6) = TcpListener::bind("[::]:0") {
+            let p6 = v6.local_addr().unwrap().port();
+            assert!(super::loopback_v4_port_conflicts(p6), "[::]:{p6} must register as a conflict");
+            drop(v6);
+        }
+
+        // 3. Existing 127.0.0.1:P and [::1]:P listeners must report a conflict.
+        let lo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let plo = lo.local_addr().unwrap().port();
+        assert!(super::loopback_v4_port_conflicts(plo), "127.0.0.1:{plo} must register as a conflict");
+        drop(lo);
+
+        if let Ok(lo6) = TcpListener::bind("[::1]:0") {
+            let plo6 = lo6.local_addr().unwrap().port();
+            assert!(super::loopback_v4_port_conflicts(plo6), "[::1]:{plo6} must register as a conflict");
+            drop(lo6);
+        }
+
+        // 4. Listener with SO_REUSEPORT on 0.0.0.0:P must still register as a conflict.
+        let rp_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        assert!(rp_fd >= 0);
+        let rp_sock = unsafe { OwnedFd::from_raw_fd(rp_fd) };
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(rp_sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            libc::setsockopt(rp_sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
+        let (st, len) = super::sockaddr_of(std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+        assert_eq!(unsafe { libc::bind(rp_sock.as_raw_fd(), (&st as *const libc::sockaddr_storage).cast(), len) }, 0);
+        assert_eq!(unsafe { libc::listen(rp_sock.as_raw_fd(), 8) }, 0);
+        let mut bound: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut blen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        assert_eq!(unsafe { libc::getsockname(rp_sock.as_raw_fd(), (&mut bound as *mut libc::sockaddr_in).cast(), &mut blen) }, 0);
+        let prp = u16::from_be(bound.sin_port);
+        assert!(super::loopback_v4_port_conflicts(prp), "SO_REUSEPORT 0.0.0.0:{prp} must register as a conflict");
+        drop(rp_sock);
+
+        // 5. A closed listener whose prior accepted connection left the port in
+        //    TIME_WAIT must NOT be treated as a live conflict.
+        let tw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tw_port = tw_listener.local_addr().unwrap().port();
+        let mut client = TcpStream::connect(("127.0.0.1", tw_port)).unwrap();
+        let (mut server, _) = tw_listener.accept().unwrap();
+        server.write_all(b"x").unwrap();
+        let mut buf = [0u8; 1];
+        client.read_exact(&mut buf).unwrap();
+        // Close server side first so server's 127.0.0.1:tw_port enters TIME_WAIT.
+        drop(server);
+        drop(tw_listener);
+        let _ = client.read(&mut buf);
+        drop(client);
+        assert!(
+            !super::loopback_v4_port_conflicts(tw_port),
+            "port {tw_port} in TIME_WAIT must not falsely register as a conflict"
+        );
+    }
+
+    #[test]
+    fn random_wildcard_port_retries_on_optional_ipv6_addr_in_use() {
+        let e_in_use = io::Error::from(io::ErrorKind::AddrInUse);
+        let e_no_v6 = io::Error::from(io::ErrorKind::AddrNotAvailable);
+        assert!(super::should_retry_optional_bind(false, &e_in_use, 1, 16));
+        assert!(super::should_retry_optional_bind(false, &e_in_use, 15, 16));
+        assert!(!super::should_retry_optional_bind(false, &e_in_use, 16, 16));
+        assert!(!super::should_retry_optional_bind(true, &e_in_use, 1, 16));
+        assert!(!super::should_retry_optional_bind(false, &e_no_v6, 1, 16));
+        assert!(!super::should_retry_optional_bind(false, &e_in_use, 1, 1));
+
+        // Exercise the production `bind_addrs_with_retry` loop directly: force the
+        // first 2 attempts to collide on optional `::` with AddrInUse, verify both
+        // abandoned IPv4 sockets are dropped on retry, and attempt 3 succeeds with
+        // both 0.0.0.0 and :: bound on a fresh port.
+        let addrs = vec![("0.0.0.0".to_owned(), true), ("::".to_owned(), false)];
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct DropTrack(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for DropTrack {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mut calls = 0usize;
+        let res = super::bind_addrs_with_retry(&addrs, 0, 16, |ip, port, _req| {
+            calls += 1;
+            if ip == "0.0.0.0" {
+                let picked = match calls {
+                    1 => 41001,
+                    3 => 41002,
+                    _ => 41003,
+                };
+                Ok(Some((picked, DropTrack(dropped.clone()))))
+            } else if port < 41003 {
+                Err((io::Error::from(io::ErrorKind::AddrInUse), io::Error::from(io::ErrorKind::AddrInUse)))
+            } else {
+                Ok(Some((port, DropTrack(dropped.clone()))))
+            }
+        })
+        .unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].1, 41003);
+        assert_eq!(res[1].1, 41003);
+        // Both abandoned IPv4 sockets from attempts 1 and 2 were dropped on retry.
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(res);
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        // Real OS TCP & UDP bind through `bind_addrs_with_retry` on an ephemeral port.
+        let tcp_bound = super::bind_addrs_with_retry(&addrs, 0, 16, |ip, port, _req| {
+            let addr = super::host_addr(ip, port).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let fd = super::bind_socket(addr, false).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let l = std::net::TcpListener::from(fd);
+            let actual = l.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+            Ok(Some((actual, l)))
+        })
+        .unwrap();
+        assert!(!tcp_bound.is_empty());
+        assert!(tcp_bound.iter().all(|(_, p, _)| *p == tcp_bound[0].1 && *p > 0));
+        let udp_bound = super::bind_addrs_with_retry(&addrs, 0, 16, |ip, port, _req| {
+            let addr = super::host_addr(ip, port).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let fd = super::bind_socket(addr, true).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let s = std::net::UdpSocket::from(fd);
+            let actual = s.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+            Ok(Some((actual, s)))
+        })
+        .unwrap();
+        assert!(!udp_bound.is_empty());
+        assert!(udp_bound.iter().all(|(_, p, _)| *p == udp_bound[0].1 && *p > 0));
+    }
+
+    #[test]
+    fn pf_route_filter_ignores_lookup_noise_and_catches_route_changes() {
+        let make_msg = |rtm_type: u8, len: u16| -> Vec<u8> {
+            let mut b = vec![0u8; usize::from(len).max(4)];
+            b[0..2].copy_from_slice(&len.to_ne_bytes());
+            b[2] = 5; // RTM_VERSION
+            b[3] = rtm_type;
+            b
+        };
+
+        // Read-only lookup / multicast noise must NOT flush DNS cache.
+        for noise in [0x04u8 /* RTM_GET */, 0x05 /* RTM_LOSING */, 0x07 /* RTM_MISS */, 0x0f /* RTM_NEWMADDR */, 0x14 /* RTM_GET2 */] {
+            assert!(
+                !super::pf_route_msg_invalidates_dns(&make_msg(noise, 16)),
+                "rtm_type 0x{noise:02x} must not invalidate DNS cache"
+            );
+        }
+        assert!(!super::pf_route_msg_invalidates_dns(&[]));
+        assert!(!super::pf_route_msg_invalidates_dns(&[0, 0, 5]));
+
+        // Actual route, address, and interface transitions MUST invalidate DNS cache.
+        for change in [
+            0x01u8, // RTM_ADD
+            0x02,   // RTM_DELETE
+            0x03,   // RTM_CHANGE
+            0x06,   // RTM_REDIRECT
+            0x0c,   // RTM_NEWADDR
+            0x0d,   // RTM_DELADDR
+            0x0e,   // RTM_IFINFO
+            0x12,   // RTM_IFINFO2
+        ] {
+            assert!(
+                super::pf_route_msg_invalidates_dns(&make_msg(change, 16)),
+                "rtm_type 0x{change:02x} must invalidate DNS cache"
+            );
+        }
+
+        // A real change concatenated behind RTM_MISS noise must still be caught,
+        // and a zero-length malformed header terminates without looping.
+        let mut combined = make_msg(0x07, 16);
+        combined.extend_from_slice(&make_msg(0x01, 16));
+        assert!(super::pf_route_msg_invalidates_dns(&combined));
+        assert!(!super::pf_route_msg_invalidates_dns(&[0, 0, 5, 0x07, 16, 0, 5, 0x01]));
     }
 }

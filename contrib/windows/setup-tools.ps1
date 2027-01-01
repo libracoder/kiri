@@ -25,7 +25,7 @@ trap {
   "ERROR $why"
   exit 1
 }
-# kiri-forge.exe and kfg.exe are multicall copies of kiri.exe. `kiri setup`
+# kiri-forge.exe, kfg.exe, kbx.exe, and docker-credential-wincred.exe are multicall copies of kiri.exe. `kiri setup`
 # (ensure_windows_forge_exe) makes them hard links of it, and Copy-Item onto a
 # hard link of its own source fails ("being used by another process" in
 # Windows PowerShell 5.1), which ended step 4 with "installing the Docker tools
@@ -76,7 +76,7 @@ function Copy-Multicall([string]$Source, [string]$Destination) {
 $dir = Join-Path $env:LOCALAPPDATA "Kiri"
 $bin = Join-Path $dir "bin"
 $plugins = Join-Path $bin "cli-plugins"
-$dockerConfig = Join-Path $env:USERPROFILE ".docker\config.json"
+$dockerConfig = Join-Path $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { "$env:USERPROFILE\.docker" }) "config.json"
 New-Item -ItemType Directory -Force $plugins | Out-Null
 # The MSI installs the bundle straight into %LOCALAPPDATA%\Kiri: nothing to copy then.
 $inPlace = (Resolve-Path $Bundle).Path.TrimEnd('\') -ieq $dir.TrimEnd('\')
@@ -84,6 +84,8 @@ $inPlace = (Resolve-Path $Bundle).Path.TrimEnd('\') -ieq $dir.TrimEnd('\')
 if (-not $inPlace) { Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force }
 Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe")
 Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kbx.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "docker-credential-wincred.exe")
 # Kiri's bin last on this user's PATH: a docker CLI already installed keeps
 # winning. Through the registry so the value keeps its kind (REG_EXPAND_SZ)
 # and its %USERPROFILE%-style entries; SetEnvironmentVariable would flatten
@@ -181,7 +183,19 @@ foreach ($name in @("docker-compose.exe", "docker-buildx.exe")) {
   $dstOurs = $dstExists -and (Test-KiriPluginOurs $dst $src $stamps[$name])
   if ($dstExists -and -not $dstOurs) {
     $stamps.Remove($name)
-    continue
+    # Kept only if docker can run it: one it can't (cut short, for another CPU)
+    # hides every other copy, and `docker buildx` is then no command (#1517).
+    if (-not (Test-Path -LiteralPath $docker -PathType Leaf)) { continue }
+    Docker ($name -replace '^docker-|\.exe$') version | Out-Null
+    if ($LASTEXITCODE -eq 0) { continue }
+    $bak = "$dst.before-kiri"
+    if (Test-Path -LiteralPath $bak) {
+      $i = 1
+      while (Test-Path -LiteralPath "$bak.$i") { $i++ }
+      $bak = "$bak.$i"
+    }
+    Move-Item -LiteralPath $dst -Destination $bak
+    $dstExists = $false
   }
   $elsewhere = $sysDirs | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
   if ($elsewhere) {
@@ -212,9 +226,15 @@ $ErrorActionPreference = $prev
 if ($out -match "Error parsing config") { throw "docker cannot read $dockerConfig after Kiri changed it (the backup is $dockerConfig.before-kiri): $out" }
 "TASK 2"
 
+# Removing the current context resets the saved one to default: put it back
+# after. Read from the file, as DOCKER_CONTEXT and DOCKER_HOST change what
+# `docker context show` says.
+$saved = Join-Path $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { "$env:USERPROFILE\.docker" }) "config.json"
+$was = if (Test-Path -LiteralPath $saved) { try { (Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).currentContext } catch { $null } }
 Docker context rm -f kiri | Out-Null
 $out = Docker context create kiri --description "Kiri (WSL2)" --docker "host=$Pipe"
 if ($LASTEXITCODE -ne 0) { throw "could not create the kiri docker context: $out" }
+if ($was) { Docker context use $was | Out-Null }
 Docker buildx inspect kiri-build | Out-Null
 if ($LASTEXITCODE -ne 0) {
   $out = Docker buildx create --name kiri-build --driver docker-container --driver-opt default-load=true kiri

@@ -62,6 +62,44 @@ pub(super) fn step_env_with_proxy(step_env: &[String], proxy_env: Vec<String>) -
     env
 }
 
+/// Resolves the platform(s) of a build step from its `root_layers`.
+///
+/// Multi-stage builds can pull both a native (`BUILDPLATFORM`) and foreign
+/// (`TARGETPLATFORM`) image that share a common data layer digest. Intersecting
+/// the platform sets recorded for all known layers in `root_layers` narrows the
+/// result to the stage's own platform instead of letting a shared layer drag in
+/// the other stage's platform. If disjoint layers yield an empty intersection,
+/// falls back to their union so emulation is not silently skipped.
+fn step_platforms_for_layers(
+    map: &HashMap<String, std::collections::HashSet<String>>,
+    root_layers: &[LayerId],
+) -> Vec<String> {
+    let sets: Vec<&std::collections::HashSet<String>> = root_layers
+        .iter()
+        .filter_map(|l| map.get(&l.0))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if sets.is_empty() {
+        return Vec::new();
+    }
+    let mut inter: Vec<String> = sets[0]
+        .iter()
+        .filter(|p| sets[1..].iter().all(|s| s.contains(*p)))
+        .cloned()
+        .collect();
+    if inter.is_empty() {
+        let mut union = std::collections::HashSet::new();
+        for s in sets {
+            for p in s {
+                union.insert(p.clone());
+            }
+        }
+        inter = union.into_iter().collect();
+    }
+    inter.sort();
+    inter
+}
+
 /// The media type of every layer made here: an uncompressed tar.
 const TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 
@@ -311,11 +349,16 @@ pub struct Ports {
     engine: Arc<Engine>,
     known: Mutex<HashMap<String, Known>>,
     step_mounts: Mutex<HashMap<String, String>>,
+    layer_platforms: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     pins: Arc<Mutex<Vec<kiri_image::store::Pin>>>,
     layer_pins: Mutex<HashMap<String, super::engine::OwnedLayerPin>>,
     pub ssh_session: Option<String>,
     pub cancel: Cancel,
     pub state_dir: Option<PathBuf>,
+    /// Whether this build was granted the `security.insecure` entitlement, so a
+    /// step asking for `insecure: true` may run privileged. Set from the
+    /// build's granted entitlements (never by the worker).
+    pub allow_insecure: bool,
     next_token: AtomicU64,
     ingests: Mutex<HashMap<u64, PendingIngest>>,
     streams: Mutex<HashMap<u64, std::thread::JoinHandle<Result<(), Error>>>>,
@@ -385,7 +428,7 @@ impl Drop for Ports {
         let to_evict = std::mem::take(&mut *self.evict_on_drop.lock().unwrap_or_else(|e| e.into_inner()));
         for d in to_evict {
             if self.engine.store.verified_layer_entry(&d).is_some() {
-                self.engine.store.evict_unpacked_blob(&d);
+                self.engine.store.evict_refetchable_blob(&d);
             }
         }
         let cap = self.engine.store.layer_tar_cap_bytes();
@@ -501,10 +544,18 @@ impl Write for Hashing<'_> {
     }
 }
 
-/// Extra platforms supported by the guest runtime (Rosetta `linux/amd64` on Apple silicon).
+/// Extra platforms supported by the guest runtime on macOS (Rosetta on VZ
+/// or on-demand static QEMU on Apple Silicon HVF and Intel Macs).
 pub fn extra_platforms() -> Vec<Platform> {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && kiri_vmm::rosetta_installed() {
-        return vec![Platform { os: "linux".into(), architecture: "amd64".into(), variant: String::new() }];
+    if cfg!(target_os = "macos") {
+        return super::qemu::extra_build_platforms_for(std::env::consts::ARCH)
+            .into_iter()
+            .map(|(arch, variant)| Platform {
+                os: "linux".into(),
+                architecture: arch.into(),
+                variant: variant.into(),
+            })
+            .collect();
     }
     Vec::new()
 }
@@ -518,9 +569,11 @@ impl Ports {
             layer_pins: Mutex::new(HashMap::new()),
             known: Mutex::new(HashMap::new()),
             step_mounts: Mutex::new(HashMap::new()),
+            layer_platforms: Mutex::new(HashMap::new()),
             ssh_session: None,
             cancel: Cancel::default(),
             state_dir: None,
+            allow_insecure: false,
             next_token: AtomicU64::new(1),
             ingests: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
@@ -829,6 +882,11 @@ impl Ports {
     // ---- 1. Running a step ----
 
     pub fn run(&self, step: StepRequest, output: &mut dyn FnMut(Stream, &[u8])) -> Result<StepOutcome, Error> {
+        if step.insecure && !self.allow_insecure {
+            return Err(Error::Refused(
+                "step asked for insecure (privileged) execution, but this build was not granted the security.insecure entitlement".into(),
+            ));
+        }
         let mut mount_lines = Vec::with_capacity(step.mounts.len());
         let mut mount_layers = Vec::new();
         let mut targets = String::new();
@@ -994,6 +1052,13 @@ impl Ports {
             opts: &opts,
             privileged: step.insecure,
         };
+        let step_platforms = {
+            let map = self.layer_platforms.lock().unwrap_or_else(|e| e.into_inner());
+            step_platforms_for_layers(&map, &step.root_layers)
+        };
+        if !step_platforms.is_empty() {
+            self.engine.ensure_emulation_for_platforms(&step_platforms).map_err(engine_error)?;
+        }
         let mut start_failure: Option<String> = None;
         let mut said_anything = false;
         let cancel = step.cancel.clone();
@@ -1403,12 +1468,34 @@ impl Ports {
         if diff_ids.len() != image.layers.len() {
             return Err(Error::Mismatch(format!("{reference}: the config names {} layers, the manifest {}", diff_ids.len(), image.layers.len())));
         }
+        let actual_platform = match (
+            cfg["os"].as_str().filter(|s| !s.is_empty()),
+            cfg["architecture"].as_str().filter(|s| !s.is_empty()),
+        ) {
+            (Some(os), Some(arch)) => {
+                let cfg_var = cfg["variant"].as_str().filter(|s| !s.is_empty());
+                let fallback_var = if cfg_var.is_none() {
+                    kiri_image::Platform::parse(&image.platform)
+                        .filter(|p| p.os.eq_ignore_ascii_case(os) && p.architecture.eq_ignore_ascii_case(arch))
+                        .and_then(|p| p.variant)
+                } else {
+                    None
+                };
+                kiri_image::format_platform_spec(os, arch, cfg_var.or(fallback_var.as_deref()))
+            }
+            _ => image.platform.clone(),
+        };
         let mut layers = Vec::with_capacity(image.layers.len());
+        let mut lp = self.layer_platforms.lock().unwrap_or_else(|e| e.into_inner());
         for (l, d) in image.layers.iter().zip(diff_ids) {
             let diff_id = parse(d.as_str().unwrap_or_default())?;
             self.lock().entry(l.digest.clone()).or_insert(Known { diff_id: diff_id.clone(), media_type: l.media_type.clone(), size: l.size });
+            if !actual_platform.is_empty() {
+                lp.entry(l.digest.clone()).or_default().insert(actual_platform.clone());
+            }
             layers.push(LayerBlob { digest: parse(&l.digest)?, media_type: l.media_type.clone(), size: l.size, diff_id });
         }
+        drop(lp);
         Ok(ResolvedImage {
             reference: reference.to_owned(),
             root_digest: parse(image.index_digest.as_deref().unwrap_or(&image.digest))?,
@@ -1418,14 +1505,27 @@ impl Ports {
         })
     }
 
-    fn resolve_local(&self, reference: &str, name: &str, platforms: &[&str]) -> Result<Option<ResolvedImage>, Error> {
+    fn resolve_local(
+        &self,
+        reference: &str,
+        name: &str,
+        wanted: &kiri_image::Platform,
+        exact_only: bool,
+    ) -> Result<Option<ResolvedImage>, Error> {
         let r = kiri_image::Reference::parse(name).ok();
         let found = self.engine.store.with_images(|images| {
             let found = images
                 .iter()
-                .find(|i| i.name == name || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r)))
-                .filter(|i| platforms.contains(&i.platform.as_str()))
-                .cloned()?;
+                .filter(|i| i.name == name || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r)))
+                .filter_map(|i| {
+                    let rank = wanted.match_rank(&i.platform)?;
+                    if exact_only && rank != 0 {
+                        return None;
+                    }
+                    Some((rank, i))
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, i)| i.clone())?;
             self.pin(&found.config_digest);
             for l in &found.layers {
                 self.pin(&l.digest);
@@ -1443,36 +1543,82 @@ impl Ports {
             return Err(Error::Io(io::Error::other(crate::forge_rpc::CANCELED)));
         }
         let r = kiri_image::Reference::parse(reference).map_err(|e| Error::Refused(format!("invalid reference format: {e}")))?;
-        let want = if platform.variant.is_empty() {
-            format!("{}/{}", platform.os, platform.architecture)
-        } else {
-            format!("{}/{}/{}", platform.os, platform.architecture, platform.variant)
-        };
-        let plain = format!("{}/{}", platform.os, platform.architecture);
-        if let Some(image) = self.resolve_local(reference, &r.short(), &[&want, &plain])? {
+        let wanted = kiri_image::Platform::with_variant(
+            platform.os.clone(),
+            platform.architecture.clone(),
+            (!platform.variant.is_empty()).then_some(platform.variant.as_str()),
+        );
+        // Prefer an exact (rank 0) local match without hitting the registry, so
+        // a merely compatible local variant (e.g. amd64/v3 when asking for
+        // baseline linux/amd64, or arm/v6 when asking for arm/v7) does not
+        // shadow an exact variant available from the registry.
+        if let Some(image) = self.resolve_local(reference, &r.short(), &wanted, true)? {
             return Ok(image);
         }
-        let wanted = kiri_image::Platform { os: platform.os.clone(), architecture: platform.architecture.clone() };
         let _ = self.engine.vm();
         let tee = self.engine.layer_tee();
         let pull_cancel = kiri_image::Cancel::new();
-        let image = kiri_image::Client::new()
-            .pull_tee(&self.engine.store, &r, &wanted, &|_| {
+        let client = kiri_image::Client::new();
+        let mut pull_res = client.pull_tee(
+            &self.engine.store,
+            &r,
+            &wanted,
+            &|_| {
                 if self.cancel.is_cancelled() {
                     pull_cancel.cancel();
                 }
-            }, &pull_cancel, tee.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee))
-            .map_err(|e| match e {
-                kiri_image::registry::Error::NotFound(m) => Error::NotFound(m),
-                kiri_image::registry::Error::Cancelled => Error::Io(io::Error::other(crate::forge_rpc::CANCELED)),
-                e => Error::Io(io::Error::other(super::api::format_registry_transport_error(&e, &r.registry, true))),
-            })?;
+            },
+            &pull_cancel,
+            tee.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee),
+        );
+        if cfg!(target_os = "macos")
+            && let Err(kiri_image::registry::Error::NoPlatform { available, .. }) = &pull_res
+            && wanted == kiri_image::Platform::host_linux()
+            && let Some((fallback, _)) = super::qemu::mac_pull_fallback_for(
+                &wanted,
+                available,
+                std::env::consts::ARCH,
+                kiri_vmm::rosetta_installed(),
+            )
+        {
+            pull_res = client.pull_tee(
+                &self.engine.store,
+                &r,
+                &fallback,
+                &|_| {
+                    if self.cancel.is_cancelled() {
+                        pull_cancel.cancel();
+                    }
+                },
+                &pull_cancel,
+                tee.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee),
+            );
+        }
+        let image = match pull_res {
+            Ok(img) => img,
+            Err(kiri_image::registry::Error::Cancelled) => {
+                return Err(Error::Io(io::Error::other(crate::forge_rpc::CANCELED)));
+            }
+            Err(e) => {
+                // Offline or registry-unavailable fallback: accept a compatible
+                // local variant (e.g. local amd64/v2 for linux/amd64, or arm/v6
+                // for arm/v7) while still rejecting incompatible explicit variants.
+                if let Some(compat) = self.resolve_local(reference, &r.short(), &wanted, false)? {
+                    return Ok(compat);
+                }
+                return Err(match e {
+                    kiri_image::registry::Error::NotFound(m) => Error::NotFound(m),
+                    e => Error::Io(io::Error::other(super::api::format_registry_transport_error(&e, &r.registry, true))),
+                });
+            }
+        };
         self.engine.emit_image("pull", &image.config_digest, &image.name);
         self.pin(&image.config_digest);
         for l in &image.layers {
             self.pin(&l.digest);
         }
-        match self.resolve_local(reference, &image.name, &[&image.platform])? {
+        let pulled_plat = kiri_image::Platform::parse(&image.platform).unwrap_or_else(|| wanted.clone());
+        match self.resolve_local(reference, &image.name, &pulled_plat, true)? {
             Some(resolved) => Ok(resolved),
             None => self.resolved(reference, &image),
         }
@@ -1527,10 +1673,13 @@ impl Ports {
                     }
                     _ => {
                         let writer_c = Arc::clone(&writer);
-                        scope.spawn(move || {
+                        let started = std::thread::Builder::new().spawn_scoped(scope, move || {
                             let res = self.handle_rpc(req_id, &method, &params, fds, &writer_c);
                             send_rpc_reply(&writer_c, req_id, res);
                         });
+                        if let Err(e) = started {
+                            send_rpc_reply(&writer, req_id, Err(e.into()));
+                        }
                     }
                 }
             }
@@ -1851,12 +2000,13 @@ impl Ports {
             "fetch_url" => {
                 let url = params["url"].as_str().unwrap_or_default();
                 let mut temp = self.open_unlinked_temp_file()?;
+                let policy = super::buildfetch::Policy::for_engine(&self.engine);
                 let reply = if let (Some(max_bytes), Some(total_ms), Some(read_ms)) = (
                     params["max_bytes"].as_u64(),
                     params["total_ms"].as_u64(),
                     params["read_ms"].as_u64(),
                 ) {
-                    super::buildfetch::get_bounded(
+                    policy.get_bounded(
                         url,
                         &mut temp,
                         max_bytes,
@@ -1865,7 +2015,7 @@ impl Ports {
                         &self.cancel,
                     )?
                 } else {
-                    super::buildfetch::get(url, &mut temp, &self.cancel)?
+                    policy.get(url, &mut temp, &self.cancel)?
                 };
                 temp.flush()?;
                 temp.seek(SeekFrom::Start(0))?;
@@ -2647,10 +2797,10 @@ mod tests {
             engine.store.put_image(image).unwrap();
         };
         record();
-        let platform = format!("linux/{}", kiri_image::Platform::host_linux().architecture);
+        let platform = kiri_image::Platform::host_linux();
         {
             let ports = Ports::new(engine.clone());
-            let image = ports.resolve_local("localhost:1/base:1", "localhost:1/base:1", &[&platform]).unwrap().unwrap();
+            let image = ports.resolve_local("localhost:1/base:1", "localhost:1/base:1", &platform, true).unwrap().unwrap();
             engine.store.remove_image("localhost:1/base:1").unwrap();
             ports.fetch_config(&image).unwrap();
             let l = ports.find_layer(&image.layers[0].diff_id).unwrap().expect("the layer is held");
@@ -2667,7 +2817,7 @@ mod tests {
             });
             for round in 0..2000 {
                 let ports = Ports::new(engine.clone());
-                let image = match ports.resolve_local("localhost:1/base:1", "localhost:1/base:1", &[&platform]) {
+                let image = match ports.resolve_local("localhost:1/base:1", "localhost:1/base:1", &platform, true) {
                     Ok(Some(i)) => i,
                     Ok(None) => continue,
                     Err(e) => panic!("round {round}: resolve: {e:?}"),
@@ -3219,10 +3369,31 @@ mod tests {
             .unwrap();
         assert_eq!(rpc_tar, base_tar);
 
-        // Pin `step_digest` inside `Ports.pins`, record a synchronous durable
-        // guest unpack, then record an image using the evicted base layer and
-        // committed step layer: `record_image` queues eviction on drop, keeps the
-        // pinned blob intact until `Ports` drops, and evicts once `Ports::drop` runs.
+        // Pin `step_digest` and a pulled layer `pulled_digest` inside `Ports.pins`,
+        // record synchronous durable guest unpacks, then record `child:built`:
+        // `Ports::drop` must keep the locally built `step_digest` (no registry
+        // source, needed by `docker save` #1478) while evicting the pulled layer
+        // once `Ports::drop` clears its pin.
+        let pulled_tar = make_tar("pulled.txt", b"pulled-refetchable-layer");
+        let pulled_diff = kiri_image::store::sha256_digest(&pulled_tar);
+        let (pulled_digest, pulled_size) = put(&pulled_tar);
+        let pulled_cfg = json!({
+            "os": "linux",
+            "architecture": kiri_image::Platform::host_linux().architecture,
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [&pulled_diff]},
+        });
+        let (pulled_cfg_digest, _) = put(&serde_json::to_vec(&pulled_cfg).unwrap());
+        let mut pulled_layer = kiri_image::Layer::new(pulled_digest.clone(), pulled_size, TAR.into());
+        pulled_layer.diff_id = Some(pulled_diff.clone());
+        pulled_layer.source = Some("registry.example/pulled".into());
+        let mut pulled_img = kiri_image::archive::from_config("registry.example/pulled:1".into(), &pulled_cfg_digest, &pulled_cfg, vec![pulled_layer]);
+        pulled_img.digest = kiri_image::store::sha256_digest(b"pulled-manifest");
+        engine.store.put_image(pulled_img).unwrap();
+        ports.pins.lock().unwrap().push(engine.store.pin(&pulled_digest));
+        ports.evict_on_drop.lock().unwrap().push(pulled_digest.clone());
+        assert_eq!(engine.store.evict_refetchable_blob(&pulled_digest), 0);
+
         ports
             .pins
             .lock()
@@ -3260,8 +3431,12 @@ mod tests {
         );
         drop(ports);
         assert!(
-            !engine.store.blob_path(&step_digest).unwrap().exists(),
-            "queued layer must be evicted once Ports::drop clears pins"
+            engine.store.blob_path(&step_digest).unwrap().exists(),
+            "locally built step layer must retain its host blob after Ports::drop (#1478)"
+        );
+        assert!(
+            !engine.store.blob_path(&pulled_digest).unwrap().exists(),
+            "queued pulled layer must be evicted once Ports::drop clears pins"
         );
 
         // Blocking #2: an uncommitted `.staging` layer (`staged_layers`) whose
@@ -3321,6 +3496,157 @@ mod tests {
             "uncommitted .staging host blob must not be evicted when sync_build_layers returns Ok(false)"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn insecure_step() -> StepRequest {
+        StepRequest {
+            root_layers: Vec::new(),
+            argv: vec!["true".into()],
+            env: Vec::new(),
+            user: String::new(),
+            workdir: "/".into(),
+            network: Network::None,
+            mounts: Vec::new(),
+            hostname: String::new(),
+            ulimits: Vec::new(),
+            cancel: Cancel::default(),
+            insecure: true,
+        }
+    }
+
+    /// A `run_step` from the worker that asks for `insecure: true` must be
+    /// refused by the daemon unless this build was granted `security.insecure`.
+    /// The daemon is the privileged side of the worker socket, so it must not
+    /// rely on the worker alone to have checked the entitlement.
+    #[test]
+    fn a_step_asking_for_insecure_is_refused_without_the_granted_entitlement() {
+        let root = std::env::temp_dir().join(format!("kiri-ports-insecure-{}", super::super::engine::random_hex(8)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+        let ports = Ports::new(engine.clone());
+        let err = ports.run(insecure_step(), &mut |_, _| {}).unwrap_err();
+        match err {
+            Error::Refused(m) => assert!(m.contains("security.insecure"), "{m}"),
+            other => panic!("expected Refused, got {other:?}"),
+        }
+
+        // With the entitlement granted, the gate lets it through to the VM
+        // (which is not running in this test, so it fails there instead).
+        let mut granted = Ports::new(engine.clone());
+        granted.allow_insecure = true;
+        let err = granted.run(insecure_step(), &mut |_, _| {}).unwrap_err();
+        assert!(!matches!(err, Error::Refused(_)), "granted insecure step must not be refused: {err:?}");
+        drop(ports);
+        drop(granted);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step_platforms_for_layers_narrows_shared_layers_across_stages() {
+        use std::collections::HashSet;
+        let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+        map.insert(
+            "sha256:shared".into(),
+            HashSet::from(["linux/arm64".into(), "linux/amd64".into()]),
+        );
+        map.insert("sha256:arm64-bin".into(), HashSet::from(["linux/arm64".into()]));
+        map.insert("sha256:amd64-bin".into(), HashSet::from(["linux/amd64".into()]));
+
+        // Native BUILDPLATFORM stage shares `sha256:shared` with foreign stage,
+        // plus a step-created layer absent from the map: must resolve ONLY to native.
+        assert_eq!(
+            step_platforms_for_layers(
+                &map,
+                &[
+                    LayerId("sha256:shared".into()),
+                    LayerId("sha256:arm64-bin".into()),
+                    LayerId("sha256:step-diff".into()),
+                ]
+            ),
+            vec!["linux/arm64".to_owned()]
+        );
+
+        // Foreign TARGETPLATFORM stage resolves ONLY to linux/amd64.
+        assert_eq!(
+            step_platforms_for_layers(
+                &map,
+                &[LayerId("sha256:shared".into()), LayerId("sha256:amd64-bin".into())]
+            ),
+            vec!["linux/amd64".to_owned()]
+        );
+
+        // Disjoint layers fall back to union rather than silently skipping emulation.
+        assert_eq!(
+            step_platforms_for_layers(
+                &map,
+                &[LayerId("sha256:arm64-bin".into()), LayerId("sha256:amd64-bin".into())]
+            ),
+            vec!["linux/amd64".to_owned(), "linux/arm64".to_owned()]
+        );
+    }
+
+    #[test]
+    fn resolve_local_requires_exact_rank_first_and_preserves_amd64_v1_constraint() {
+        let root = std::env::temp_dir().join(format!("kiri-ports-rank-{}", super::super::engine::random_hex(8)));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+        let ports = Ports::new(engine.clone());
+
+        let put_local = |name: &str, platform: &str, arch: &str, var: Option<&str>| {
+            let mut w_l = engine.store.ingest().unwrap();
+            w_l.write_all(platform.as_bytes()).unwrap();
+            let (layer_digest, layer_size) = w_l.finish().unwrap();
+            let mut cfg = json!({
+                "created": "2026-01-01T00:00:00Z",
+                "os": "linux",
+                "architecture": arch,
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": [&layer_digest]},
+            });
+            if let Some(v) = var {
+                cfg["variant"] = json!(v);
+            }
+            let cfg_bytes = serde_json::to_vec(&cfg).unwrap();
+            let mut w_c = engine.store.ingest().unwrap();
+            w_c.write_all(&cfg_bytes).unwrap();
+            let (cfg_digest, _) = w_c.finish().unwrap();
+            let mut img = kiri_image::archive::from_config(
+                name.to_owned(),
+                &cfg_digest,
+                &cfg,
+                vec![kiri_image::Layer::new(layer_digest, layer_size, TAR.into())],
+            );
+            img.platform = platform.to_owned();
+            engine.store.put_image(img).unwrap();
+        };
+
+        // Local amd64/v3 must NOT satisfy an exact-only lookup for baseline
+        // linux/amd64 or explicit linux/amd64/v1; in offline/compat mode it
+        // satisfies baseline linux/amd64 but still rejects explicit linux/amd64/v1.
+        put_local("demo/amd:1", "linux/amd64/v3", "amd64", Some("v3"));
+        let amd_base = kiri_image::Platform::with_variant("linux", "amd64", None);
+        let amd_v1 = kiri_image::Platform::with_variant("linux", "amd64", Some("v1"));
+        let amd_v3 = kiri_image::Platform::with_variant("linux", "amd64", Some("v3"));
+        assert!(ports.resolve_local("demo/amd:1", "demo/amd:1", &amd_base, true).unwrap().is_none());
+        assert!(ports.resolve_local("demo/amd:1", "demo/amd:1", &amd_v1, true).unwrap().is_none());
+        assert!(ports.resolve_local("demo/amd:1", "demo/amd:1", &amd_v3, true).unwrap().is_some());
+        assert!(ports.resolve_local("demo/amd:1", "demo/amd:1", &amd_base, false).unwrap().is_some());
+        assert!(ports.resolve_local("demo/amd:1", "demo/amd:1", &amd_v1, false).unwrap().is_none());
+
+        // Local arm/v6 must NOT shadow a registry arm/v7 on exact-only lookup,
+        // and local baseline amd64 must NOT shadow amd64/v3 on exact-only lookup,
+        // while still matching explicit amd64/v1 at rank 0.
+        put_local("demo/arm:1", "linux/arm/v6", "arm", Some("v6"));
+        let arm_v7 = kiri_image::Platform::with_variant("linux", "arm", Some("v7"));
+        assert!(ports.resolve_local("demo/arm:1", "demo/arm:1", &arm_v7, true).unwrap().is_none());
+        assert!(ports.resolve_local("demo/arm:1", "demo/arm:1", &arm_v7, false).unwrap().is_some());
+
+        put_local("demo/base:1", "linux/amd64", "amd64", None);
+        assert!(ports.resolve_local("demo/base:1", "demo/base:1", &amd_v3, true).unwrap().is_none());
+        assert!(ports.resolve_local("demo/base:1", "demo/base:1", &amd_v1, true).unwrap().is_some());
+
+        drop(ports);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -115,13 +115,50 @@ impl MacArch {
     }
 }
 
-/// Kiri Forge standalone build engine (`kiri-forge`), bundled in Kiri.app
-/// and Kiri for Windows (WSL2). Verified against its pinned SHA-256 before unpacking.
-pub const FORGE_VERSION: &str = "0.1.1";
-pub const FORGE_DARWIN_ARM64: (&str, &str) = (FORGE_VERSION, "4adf4d9d83c18d215920472f382714bd8b70d7d98c65431609eb92343ce8f89d");
-pub const FORGE_DARWIN_X86_64: (&str, &str) = (FORGE_VERSION, "a86c30b349ca3e3be6fed2bcbf4f95a0cc464cf5372b0772a74e4b9858a85925");
-pub const FORGE_LINUX_AARCH64: (&str, &str) = (FORGE_VERSION, "93c9314e678a431f8c911bfcdd9fd6ad143089292e3d2357b6136debb472bfa9");
-pub const FORGE_LINUX_X86_64: (&str, &str) = (FORGE_VERSION, "b8da0457c4dc5a3d794327e71e8974d0600aa0e225f66ed68c28dc590dbf7ae7");
+/// Kiri Forge standalone build engine (`kiri-forge`), bundled in Kiri.app,
+/// Kiri for Windows (WSL2), and Linux packages. Verified against its pinned
+/// SHA-256 (or signed `SHA256SUMS.asc` when fetching the latest release).
+pub const FORGE_VERSION: &str = "0.1.6";
+pub const FORGE_DARWIN_ARM64: (&str, &str) = (FORGE_VERSION, "aef0909a41c80cea831b45bddeb4a225d86a131e698d4c0d475d1ee10433f456");
+pub const FORGE_DARWIN_X86_64: (&str, &str) = (FORGE_VERSION, "319ae72f92aea0b1c88bf73733fa80dcacc2a5ce2156525c1bf0e969cd28971d");
+pub const FORGE_LINUX_AARCH64: (&str, &str) = (FORGE_VERSION, "04c97aedc68c94183b2f645bde1f6a26cec7d0949ee116553a7cceac53d3acfe");
+pub const FORGE_LINUX_X86_64: (&str, &str) = (FORGE_VERSION, "fbfc17155766f38ad2f2769f1d87618e65c68352dad9b02bc264d495ed25ab87");
+
+/// Kiri Releases OpenPGP public key (`kiri-archive-key.asc`), used to verify
+/// `SHA256SUMS.asc` when packaging the latest published `kiri-forge` release.
+pub const KIRI_ARCHIVE_KEY_FP_HEX: &str = "900CB63F75328B627AF5549353263AE758141A6B";
+pub const KIRI_ARCHIVE_KEY_ASC: &str = "\
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mQINBGrpb/UBEACY+nuXU5qBW4RnK/4rxcmSLq6NUnliE4lAOMZ3fYCW/heBwEmB
+ZKInlcsXEaQSC7zFQBoC4qDEmKleUg3oTHWlXIWKwm8XtymVQ1QBG7/+/Xw/NHCf
+5jsb6p3aXl3wVjUzW86owvPYZgDGCQsWHiD5udKRTmHFyhNudOXhS6N1D+N9DNUC
+Ot2iOqOlj2NFoX6F7R75JjxSyUmWz2Wxpt5fd2mF8dHGFrEy1O86UlhMn8zINiO7
+RZqlXa4R015fPKDzd1hIxiSsI4T2Wym+6kc+LRoQdua3xmhsdiheSvw7Gt1nerWf
+bRpp8TIrJQvwCbYb/AJ03TMnpgW1E0BthYJ4kOIwanld2U5EfQ0RoTL5vOQwz7KV
+1dfCuxgZ0psVXje5d7QnLQjAz/PxYuDur/7SrDk+ehoczV0IF9IDzcan+mDt1BHr
+1OfIzMWhxPNaOpywdKVqrRVZk/OM36OEEJux9aPhOBx9YOsZ7DACIpati/jpt2Mu
+akRMy9kYcYyL+gMe9QHWLQKXkyDh2KwSph6KCcwp4Cc4rVKcMMKlweOtlTJ4//Z6
+mm/tlwPcW9TtMKzv0DhfLYy3xTcSrVJxvrAL5ozW+siALWePVBr5oExwQMLhLKrq
+qygXlDHqdk15SCPgNT69ehTnWuAQNLPxyt/oYybKvUxqEE+tl0lOa9MA2wARAQAB
+tDRLaXJpIFJlbGVhc2VzIChMaW51eCBwYWNrYWdlcywgZG93bmxvYWQucnVua2ly
+aS5jb20piQJzBBMBCABdFiEEkAy2P3Uyi2J69VSTUyY651gUGmsFAmrpb/UbFIAA
+AAAABAAObWFudTIsMi41KzEuMTIsMCwzAhsDBQkJZgGABQsJCAcCAiICBhUKCQgL
+AgQWAgMBAh4HAheAAAoJEFMmOudYFBpr5YoP/2Nh02Gg2Syo1S0CBKzTZf137xRJ
+iZ0whg49fEQYVp26gV9rIhrGjUmdsdaZWWOz7+HxSWDKufQaDcoorw4sj++3EEE4
+n1pZGKPH5sRzaFWL9Z0cvammptM0U+nsWRjke3QdxgyJpS2/+Tr1QvkgjtZ9lTXz
+CZRTLxF2wq5MzWPM4CT8I3i5FvCl447qR677/zW0Nx0ZMs4+KCV2dJ7p9qHykvdc
+j8SNobE0bZefXOdVuIOaFRaICDXSPUrNjmJdpSJE9yhChN8Hg/YNc3+BzF6yDT59
+Rdkgik6B9YWx2ele/xVVSARlFaG3YEO1or1kcqpbalACLN/u4Hm9DwAok2xzC3yx
+qhC+BPLrsuiFqaa2aahEFg+x4DquZXM0ILwHU1h79EmseHRqwJ9De6dlm7vsc8tk
+qszQLqy2/CDlj+H8hhHqApbb5sHv/dWCtUqeg0gYt7ju6ORzJH6wjGieGwmFZLC7
+Jts1m3zVMwElrZ2bNd0nwJnMHmQ8ehAS7N62D3I/RrKjkjGLu/9S2xBen4NnjeFk
+4c4kAUXC8aq83xSqv6d4T+uNKUq89J+EC3yKhzAdONRnjEY/7/ApaQe/6Bxr58O7
+MciHs1dWfFcEQwNF3e+mmk+iUCqm1UhXdT9fgkkawn9eh7s7k5o5lYBkYj8nM2rD
+RlUNm5ltpA1k26SK
+=mxGY
+-----END PGP PUBLIC KEY BLOCK-----
+";
 
 pub fn forge_archive_name(version: &str, pair: &str) -> String {
     format!("kiri-forge-{version}-{pair}.tar.gz")
@@ -131,6 +168,10 @@ pub fn forge_url(version: &str, pair: &str) -> String {
     format!("https://download.runkiri.com/forge/{version}/{}", forge_archive_name(version, pair))
 }
 
+pub fn forge_latest_feed_url(pair: &str) -> String {
+    format!("https://download.runkiri.com/latest-forge-{pair}.json")
+}
+
 /// The same versions for Linux x86-64, bundled in the `kiri` .deb and .rpm
 /// (packaging/linux; `kiri-lite` ships the engine alone). The docker CLI is
 /// `docker/docker` inside download.docker.com's static tarball; Compose and
@@ -138,18 +179,6 @@ pub fn forge_url(version: &str, pair: &str) -> String {
 pub const LINUX_DOCKER_CLI: (&str, &str) = ("29.9.2", "9ac225999fd5e863f7694c728ef23d480616b1e5639328fa309befd4243d69eb");
 pub const LINUX_COMPOSE: (&str, &str) = ("v5.8.0", "b8840f5008c447f41fce0a57ae3adeab42c89b1eb6e6012524bcabbfb4ffbaf6");
 pub const LINUX_BUILDX: (&str, &str) = ("v0.38.1", "e25d5cd675092bb5d1d03632fdc46cdf3fede7b514dc5f023a105e00d3ce5ad4");
-
-pub fn linux_docker_url(v: &str) -> String {
-    format!("https://download.docker.com/linux/static/stable/x86_64/docker-{v}.tgz")
-}
-
-pub fn linux_compose_url(v: &str) -> String {
-    format!("https://github.com/docker/compose/releases/download/{v}/docker-compose-linux-x86_64")
-}
-
-pub fn linux_buildx_url(v: &str) -> String {
-    format!("https://github.com/docker/buildx/releases/download/{v}/buildx-{v}.linux-amd64")
-}
 
 /// The same versions for Linux arm64, in the arm64 `kiri` .deb and .rpm,
 /// from the same places (packaging/linux/fetch-cli.sh).
@@ -283,7 +312,11 @@ pub const GUEST_FS_TOOLS_AARCH64: &[GuestApkFile] = &[
     GuestApkFile {
         apk: "e2fsprogs-1.47.4-r0.apk",
         sha256: "52fd401e79ce6b0ff7648733ba4de3135083cd0132543534e72106e7ea767a00",
-        files: &[("sbin/e2fsck", "sbin/e2fsck")],
+        files: &[
+            ("sbin/e2fsck", "sbin/e2fsck"),
+            ("sbin/mke2fs", "sbin/mke2fs"),
+            ("etc/mke2fs.conf", "etc/mke2fs.conf"),
+        ],
     },
     GuestApkFile {
         apk: "e2fsprogs-extra-1.47.4-r0.apk",
@@ -329,7 +362,11 @@ pub const GUEST_FS_TOOLS_X86_64: &[GuestApkFile] = &[
     GuestApkFile {
         apk: "e2fsprogs-1.47.4-r0.apk",
         sha256: "c7a99a18206827b09f0cfa2373e6f1db0963845ad8468a378a3b99a7e716a0e8",
-        files: &[("sbin/e2fsck", "sbin/e2fsck")],
+        files: &[
+            ("sbin/e2fsck", "sbin/e2fsck"),
+            ("sbin/mke2fs", "sbin/mke2fs"),
+            ("etc/mke2fs.conf", "etc/mke2fs.conf"),
+        ],
     },
     GuestApkFile {
         apk: "e2fsprogs-extra-1.47.4-r0.apk",
@@ -375,3 +412,18 @@ pub const GUEST_FS_TOOLS_X86_64: &[GuestApkFile] = &[
 /// for the GPL-2.0 / LGPL-2.1 user-space filesystem tools in `initramfs.cpio`.
 pub const E2FSPROGS_SOURCE: (&str, &str) = ("1.47.4", "fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b");
 pub const UTIL_LINUX_SOURCE: (&str, &str) = ("2.42.3", "66ac7c0e725278eb2b039e3104f2c91119341d941b41bac7a285c695f940bd57");
+
+/// On-demand static QEMU user-mode emulators from `tonistiigi/binfmt`
+/// (`deploy/v10.2.3-68`), downloaded on first foreign-architecture container
+/// or build run on macOS (Apple Silicon HVF `amd64`/`386`/`arm`, Intel Mac
+/// `arm64`/`arm`/`386`), verified against SHA-256 before extraction.
+pub const QEMU_VERSION: &str = "10.2.3";
+pub const QEMU_RELEASE_TAG: &str = "deploy/v10.2.3-68";
+pub const QEMU_LINUX_ARM64: (&str, &str) = (QEMU_VERSION, "ca19f8d202b977904f70fa6464b5ef9439740951d40f89730d2f2981f853bfaa");
+pub const QEMU_LINUX_AMD64: (&str, &str) = (QEMU_VERSION, "8e7d8f4c0c7809fc3fea0085199fd6b16f671e7c73d9bf6bec711e1cb535920a");
+
+pub fn qemu_url(version: &str, linux_go_arch: &str) -> String {
+    format!(
+        "https://github.com/tonistiigi/binfmt/releases/download/{QEMU_RELEASE_TAG}/qemu_v{version}_linux-{linux_go_arch}.tar.gz"
+    )
+}

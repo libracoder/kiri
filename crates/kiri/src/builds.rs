@@ -76,6 +76,8 @@ fn kiri_host() -> io::Result<String> {
 }
 
 fn buildx_command(args: &[&str]) -> io::Result<Command> {
+    #[cfg(target_os = "macos")]
+    crate::setup::ensure_cred_helper_installed();
     let docker = crate::client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found (Kiri.app bundles one)"))?;
     let host = kiri_host()?;
     let mut cmd = Command::new(docker);
@@ -86,6 +88,7 @@ fn buildx_command(args: &[&str]) -> io::Result<Command> {
     // implicit "default" builder (used by `docker compose build`) resolves to
     // Kiri's engine while named builders on Kiri's context still work.
     cmd.env_remove("DOCKER_CONTEXT").env("DOCKER_HOST", host).arg("buildx").args(args).stdin(Stdio::null());
+    crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     Ok(cmd)
 }
 
@@ -926,10 +929,12 @@ pub fn builder() -> io::Result<bool> {
     }
     let quiet = || std::process::Stdio::null();
     let new_docker = || {
-        #[allow(unused_mut)]
+        #[cfg(target_os = "macos")]
+        crate::setup::ensure_cred_helper_installed();
         let mut cmd = Command::new(&docker);
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+        crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
         cmd
     };
     if !new_docker().args(["buildx", "version"]).stdout(quiet()).stderr(quiet()).status()?.success() {

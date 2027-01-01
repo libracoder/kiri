@@ -94,7 +94,7 @@ $exe = Join-Path $dir "kiri-win.exe"
 $bin = Join-Path $dir "bin"
 $plugins = Join-Path $bin "cli-plugins"
 $link = Join-Path ([Environment]::GetFolderPath("Startup")) "Kiri.lnk"
-$dockerConfig = Join-Path $env:USERPROFILE ".docker\config.json"
+$dockerConfig = Join-Path $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { "$env:USERPROFILE\.docker" }) "config.json"
 $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 # Kiri's bin on this user's PATH: last, so a docker CLI already installed
@@ -201,7 +201,21 @@ function Set-KiriPlugins([bool]$On) {
       $dstOurs = $dstExists -and (Test-KiriPluginOurs $dst $src $stamps[$name])
       if ($dstExists -and -not $dstOurs) {
         $stamps.Remove($name)
-        continue
+        # Kept only if docker can run it: one it can't (cut short, for another CPU)
+        # hides every other copy, and `docker buildx` is then no command (#1517).
+        # Continue: with Stop, what docker writes to stderr would end this script.
+        $dockerExe = (Join-Path $bin "docker.exe")
+        if (-not (Test-Path -LiteralPath $dockerExe -PathType Leaf)) { continue }
+        & { $ErrorActionPreference = "Continue"; & $dockerExe ($name -replace '^docker-|\.exe$') version 2>$null } | Out-Null
+        if ($LASTEXITCODE -eq 0) { continue }
+        $bak = "$dst.before-kiri"
+        if (Test-Path -LiteralPath $bak) {
+          $i = 1
+          while (Test-Path -LiteralPath "$bak.$i") { $i++ }
+          $bak = "$bak.$i"
+        }
+        Move-Item -LiteralPath $dst -Destination $bak
+        $dstExists = $false
       }
       $elsewhere = $sysDirs | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
       if ($elsewhere) {
@@ -272,7 +286,7 @@ if ($Uninstall) {
   # kiri or docker command still running from Kiri's folder (`kiri share`, a
   # docker compose up) goes too, before the engine in WSL stops (below).
   Step "Kiri commands still running stopped" {
-    Get-Process kiri, kiri-forge, kfg, docker, docker-compose, docker-buildx -ErrorAction SilentlyContinue |
+    Get-Process kiri, kiri-forge, kfg, kbx, docker-credential-wincred, docker, docker-compose, docker-buildx -ErrorAction SilentlyContinue |
       Where-Object { $_.Path -and $_.Path.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) } |
       Stop-Process -Force
   }
@@ -321,7 +335,7 @@ if ($Uninstall) {
     }
   } else {
     Step "engine removed from $Distro (systemd unit and /usr/local/bin/kiri*)" {
-      wsl.exe -d $Distro -u root sh -c "systemctl disable --now kiri 2>/dev/null; rm -f /etc/systemd/system/kiri.service /etc/kiri/no-docker-sock /usr/local/bin/kiri /usr/local/bin/kiri-init /usr/local/bin/kiri-forge /usr/local/bin/kfg"
+      wsl.exe -d $Distro -u root -e sh -c 'systemctl disable --now kiri 2>/dev/null; rm -f /etc/systemd/system/kiri.service /etc/kiri/no-docker-sock /usr/local/bin/kiri /usr/local/bin/kiri-init /usr/local/bin/kiri-forge /usr/local/bin/kfg || exit 1; case $(readlink /usr/local/bin/kbx 2>/dev/null) in kiri) rm -f /usr/local/bin/kbx;; esac'
       if ($LASTEXITCODE -ne 0) { throw "wsl exited $LASTEXITCODE" }
     }
     Write-Host "Its images, containers and volumes stay in /var/lib/kiri and /var/lib/kiri-daemon in $Distro."
@@ -364,7 +378,7 @@ if ([IO.Path]::GetFullPath($Bundle).TrimEnd('\') -ne [IO.Path]::GetFullPath($dir
     }
   }
 }
-# kiri-forge.exe and kfg.exe are multicall copies of kiri.exe. `kiri setup`
+# kiri-forge.exe, kfg.exe, kbx.exe, and docker-credential-wincred.exe are multicall copies of kiri.exe. `kiri setup`
 # (ensure_windows_forge_exe) makes them hard links of it, and Copy-Item onto a
 # hard link of its own source fails ("being used by another process" in
 # Windows PowerShell 5.1), which ended step 4 with "installing the Docker tools
@@ -415,6 +429,8 @@ function Copy-Multicall([string]$Source, [string]$Destination) {
 Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force
 Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe")
 Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kbx.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "docker-credential-wincred.exe")
 Copy-Item (Join-Path $Bundle "bin\cli-plugins\*.exe") $plugins -Force
 Set-KiriPath $true
 Set-KiriPlugins $true
@@ -429,8 +445,14 @@ $s.Save()
 Start-Process $exe -ArgumentList "--distro", $Distro
 
 $docker = (Get-Command docker.exe).Source
+# Removing the current context resets the saved one to default: put it back
+# after. Read from the file, as DOCKER_CONTEXT and DOCKER_HOST change what
+# `docker context show` says.
+$saved = Join-Path $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { "$env:USERPROFILE\.docker" }) "config.json"
+$was = if (Test-Path -LiteralPath $saved) { try { (Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).currentContext } catch { $null } }
 & $docker context rm -f kiri 2>$null | Out-Null
 & $docker context create kiri --description "Kiri (WSL2)" --docker "host=npipe:////./pipe/kiri" | Out-Null
+if ($was) { & $docker context use $was 2>$null | Out-Null }
 # docker build: BuildKit in a Kiri container, loading what it builds into
 # Kiri (kiri-win makes it too, if this finds the engine not up yet).
 & $docker buildx inspect kiri-build 2>$null | Out-Null
@@ -440,7 +462,7 @@ if ($LASTEXITCODE -ne 0) { & $docker buildx create --name kiri-build --driver do
 # kiri-win makes the `kiri` one a copy of Kiri's, and which builder plain
 # `docker build` uses beside Docker Desktop is asked in its window
 # (crates/kiri/src/buildwith.rs).
-$desktop = Test-Path (Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe")
+$desktop = (Test-Path (Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe")) -or (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\DockerDesktop\Docker Desktop.exe"))
 if ($Default -or -not $desktop) {
   & $docker context use kiri | Out-Null
   Write-Host "Kiri is docker's default engine: docker run --rm alpine echo hello"

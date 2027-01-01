@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The commands passed to the engine in WSL.
-pub const COMMANDS: &[&str] = &["k8s", "machine", "diag", "usb", "domains", "proxy", "addresses", "registry", "scan", "storage"];
+pub const COMMANDS: &[&str] = &["k8s", "machine", "diag", "usb", "gpu", "domains", "proxy", "addresses", "registry", "scan", "storage"];
 
 /// In Kiri Linux, kiri-start wakes the engine if it isn't up (`domains` skips
 /// waking so `kiri domains` reports when stopped and `set`/`reset` edit
@@ -869,7 +869,7 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
     };
     let has_flag = sub[..scan_end].iter().any(|a| matches!(a.as_str(), "-h" | "--help"));
     let help_word = sub.first().map(String::as_str) == Some("help")
-        && matches!(cmd, "k8s" | "machine" | "diag" | "usb" | "domains" | "proxy" | "addresses" | "registry" | "storage");
+        && matches!(cmd, "k8s" | "machine" | "diag" | "usb" | "gpu" | "domains" | "proxy" | "addresses" | "registry" | "storage");
     if !has_flag && !help_word {
         return None;
     }
@@ -882,13 +882,19 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
             "usage: kiri k8s start [--use] | stop | status [--json] | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
         ),
         "machine" => Some(
-            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse | --image IMAGE] [--systemd]\n       kiri machine list [--json] | shell NAME [-- CMD...] | start | stop | restart | delete NAME",
+            "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--config|--cloud-init FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64|arm64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--host-bridge] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start NAME | stop NAME | restart NAME | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--mount HOST:GUEST[:ro|rw]]... [--unmount GUEST]... [--systemd on|off] [--docker on|off] [--ssh-agent on|off] [--host-bridge on|off] [--rename NEW] | clone SRC DST [--home host|local|DIR] [--cpus N] [--memory SIZE] [--storage SIZE] | snapshot <create NAME SNAP [--force]|list NAME [--json]|restore NAME SNAP|rm NAME SNAP> | export NAME OUT.tar[.gz] | import NAME IN.tar[.gz|.zst] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64|arm64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--host-bridge] [--systemd (elevated privileges)] | ssh-config [--enable|--disable|--status] | delete NAME",
         ),
         "diag" => Some(
             "usage: kiri diag logs [-f] [--ui|--engine|--cli] [--errors] [--op ID] [-n N]\n       kiri diag report [--out PATH] [--send]",
         ),
         "usb" => Some(
             "usage: kiri usb [list [--json]] | attach DEVICE | detach DEVICE\n    DEVICE is a location (0x02114000), vendor:product (1532:00d7) or part of the name",
+        ),
+        "gpu" if sub.first().map(String::as_str) == Some("dra-plugin") => Some(
+            "usage: kiri gpu dra-plugin [--driver NAME] [--node-name NAME]\n                           [--kubeconfig PATH] [--cdi-dir PATH]\n                           [--registrar-socket PATH] [--plugin-socket PATH]\n                           [--state-dir PATH]",
+        ),
+        "gpu" => Some(
+            "usage: kiri gpu [status] [--json]                         show detected GPUs and bridge/CDI readiness\n       kiri gpu enable | disable [--json]                 enable or disable GPU passthrough (gpu.json)\n       kiri gpu setup [--output PATH] [--dry-run] [--force]   generate hook-free Linux CDI spec (/etc/cdi/kiri-*.yaml)\n       kiri gpu inference --url http://127.0.0.1:8080     proxy a local llama.cpp / OpenAI server over gpu.sock (Apple Silicon)\n       kiri gpu inference --detect                        auto-detect local loopback inference servers (Ollama, llama.cpp, LM Studio)\n       kiri gpu inference --off                           disable host inference proxying\n       kiri gpu dra-plugin [OPTIONS]                      run Kiri's Kubernetes 1.37 DRA kubelet plugin (NodePrepareResources)\n       kiri gpu dra-manifest [--node NAME] [--driver D]   print Kubernetes 1.37 DRA DeviceClass and ResourceSlice YAML\n       kiri gpu test [--json]                             run a live GPU self-test (Metal compute on Apple Silicon)",
         ),
         "domains" => Some(
             "usage: kiri domains                          the routers' ports, and whether each runs\n       kiri domains set [--http N] [--https N]   move them (no restart)\n       kiri domains reset                    back to the ports a start gives (a test copy's: off)\n       --json, with any of them, prints the engine's answer as one line of JSON",
@@ -1380,6 +1386,595 @@ pub(crate) fn run_status(
     Ok(status.code().unwrap_or(1))
 }
 
+/// Runs `kiri box` inside Kiri's WSL 2 distro after optional `cd "$1"`.
+/// Uses positional `"$1"` and `"$@"` so Windows paths with spaces or quotes
+/// are never interpolated into shell code.
+const BOX_SCRIPT: &str = r#"export HOME=/var/lib/kiri-daemon; d="$1"; shift; if [ -n "$d" ]; then cd "$d" || exit 1; fi; exec /usr/local/bin/kiri box "$@""#;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TranslatedBoxArgs {
+    pub args: Vec<String>,
+    pub chdir_wsl: Option<String>,
+    pub secret_env_vars: Vec<String>,
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+}
+
+/// Splits a `HOST:BOX...` spec while keeping Windows drive prefixes (`C:\...`)
+/// intact on the host side.
+fn split_box_host_colon_spec(spec: &str) -> Option<(&str, &str)> {
+    if is_windows_drive_path(spec) {
+        let idx = spec[2..].find(':')? + 2;
+        Some((&spec[..idx], &spec[idx + 1..]))
+    } else {
+        spec.split_once(':')
+    }
+}
+
+/// Returns true for `/`, `/mnt`, a bare Windows drive mount root `/mnt/<c>`,
+/// or `/mnt/<c>/Users` (all Windows user profiles).
+fn is_forbidden_windows_root(wsl_path: &str) -> bool {
+    let trimmed = wsl_path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/mnt" {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("/mnt/") {
+        let mut parts = rest.split('/');
+        let Some(drive) = parts.next() else { return false };
+        if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() {
+            match (parts.next(), parts.next()) {
+                (None, _) => return true,
+                (Some(u), None) if u.eq_ignore_ascii_case("users") => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Extracts the host environment variable name from a `--secret NAME=ENV@hosts...` spec.
+fn parse_box_secret_env_var(spec: &str) -> Option<String> {
+    let main = spec.split_once(';').map_or(spec, |(m, _)| m);
+    let (_, rest) = main.split_once('=')?;
+    let (env, _) = rest.split_once('@')?;
+    if !env.is_empty() && env.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Some(env.to_owned())
+    } else {
+        None
+    }
+}
+
+fn push_unique_env(list: &mut Vec<String>, name: &str) {
+    if !list.iter().any(|existing| existing == name) {
+        list.push(name.to_owned());
+    }
+}
+
+/// True when a `kiri box cp` operand refers to `BOX:PATH` rather than a host path.
+fn is_box_side_cp_arg(s: &str) -> bool {
+    if s == "-" || is_windows_drive_path(s) {
+        return false;
+    }
+    if s.starts_with('/') || s.starts_with('.') || s.starts_with('\\') || s.starts_with('~') {
+        return false;
+    }
+    s.contains(':')
+}
+
+const BOX_WINDOWS_HELP: &str = "usage: kbx COMMAND  (or: kiri box COMMAND)
+
+Agents
+  claude [OPTIONS] [ARGS...]   Claude Code in a box, in the folder you are in
+  codex [OPTIONS] [ARGS...]    Codex CLI, the same way
+
+Boxes
+  create [OPTIONS]             start a box; prints its name
+  run [OPTIONS] [-it] [--keep] CMD...
+  ls | inspect | rm | stop | start | restart | fork | pause | resume | wait | ping | touch | pool
+
+Commands & files
+  exec | shell | jobs | kill | logs | cp | export | policy | reap | stats | top | snapshot | port | volume
+
+Run `kbx <COMMAND> --help` (or `kiri box <COMMAND> --help`) after setting up Kiri for full options.";
+
+fn canon_windows_path(raw: &str) -> String {
+    #[cfg(windows)]
+    {
+        if let Ok(canon) = std::fs::canonicalize(raw) {
+            return clean_cd_dir(&canon).unwrap_or_else(|| canon.to_string_lossy().into_owned());
+        }
+    }
+    raw.to_owned()
+}
+
+fn is_user_profile_wsl(wsl_path: &str, user_profile_wsl: Option<&str>) -> bool {
+    let Some(prof) = user_profile_wsl else {
+        return false;
+    };
+    wsl_path.trim_end_matches('/').eq_ignore_ascii_case(prof.trim_end_matches('/'))
+}
+
+fn translate_box_host_spec(
+    flag: &str,
+    spec: &str,
+    cwd: &str,
+    user_profile_wsl: Option<&str>,
+    engine_distro: Option<&str>,
+) -> io::Result<String> {
+    let Some((host_raw, box_rest)) = split_box_host_colon_spec(spec) else {
+        return Ok(spec.to_owned());
+    };
+    let resolved_raw = canon_windows_path(host_raw);
+    let wsl_host = win_to_wsl_path(&resolved_raw, cwd, engine_distro).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{flag}: path {host_raw:?} is not accessible inside Kiri's WSL distro"),
+        )
+    })?;
+    if is_forbidden_windows_root(&wsl_host) || is_user_profile_wsl(&wsl_host, user_profile_wsl) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{flag}: refusing to share drive root, filesystem root, or home folder {host_raw:?} with a box"
+            ),
+        ));
+    }
+    Ok(format!("{wsl_host}:{box_rest}"))
+}
+
+fn create_opt_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--name"
+            | "--image"
+            | "--cpus"
+            | "--memory"
+            | "--pids-limit"
+            | "--nofile"
+            | "--tmpfs-mib"
+            | "-e"
+            | "--env"
+            | "-w"
+            | "--workdir"
+            | "-u"
+            | "--user"
+            | "--hostname"
+            | "--label"
+            | "--idle-timeout"
+            | "--max-duration"
+            | "--copy"
+            | "--script"
+            | "--mount"
+            | "--volume"
+            | "--clone"
+            | "--from"
+            | "--allow-host"
+            | "--deny-host"
+            | "--secret"
+            | "-p"
+            | "--publish"
+            | "--timeout"
+    )
+}
+
+/// Exact option table matching `sandbox::agent::parse` so Windows never
+/// misparses an agent's own arguments (such as `-p hi --no-folder` or
+/// `--continue --help`) as Kiri options.
+fn agent_opt_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--name"
+            | "--allow-host"
+            | "--deny-host"
+            | "--cpus"
+            | "--memory"
+            | "--pids-limit"
+            | "--nofile"
+            | "--tmpfs-mib"
+            | "--env"
+            | "--mount"
+            | "--volume"
+            | "--publish"
+            | "--label"
+            | "--idle-timeout"
+            | "--max-duration"
+    )
+}
+
+fn agent_opt_is_bool(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--ask"
+            | "--clone"
+            | "--live"
+            | "--read-only"
+            | "--no-folder"
+            | "--only-model"
+            | "--keep"
+            | "--replace"
+            | "--update"
+            | "--strict-l7"
+            | "--read-only-rootfs"
+            | "--help"
+            | "-h"
+    )
+}
+
+/// Translates Windows `kiri box <rest...>` arguments into WSL paths, validates
+/// Windows drive-root / `%USERPROFILE%` boundaries, and collects ONLY the
+/// explicitly referenced secret environment variable names to forward via `WSLENV`.
+pub(crate) fn translate_box_args(
+    rest: &[String],
+    cwd: &str,
+    user_profile: Option<&str>,
+    engine_distro: Option<&str>,
+) -> io::Result<TranslatedBoxArgs> {
+    let mut out = rest.to_vec();
+    let mut chdir_wsl = None;
+    let mut secret_env_vars = Vec::new();
+    let Some(sub) = rest.first().map(String::as_str) else {
+        return Ok(TranslatedBoxArgs {
+            args: out,
+            chdir_wsl,
+            secret_env_vars,
+        });
+    };
+
+    let cwd_resolved = canon_windows_path(cwd);
+    let profile_wsl = user_profile
+        .map(canon_windows_path)
+        .and_then(|p| win_to_wsl_path(&p, &p, engine_distro));
+
+    match sub {
+        "claude" | "codex" => {
+            // Follow `sandbox::agent::parse` grammar strictly: stop scanning at
+            // `--` OR the very first unknown token (flag or positional) so
+            // agent arguments like `-p hi --no-folder` or `--continue --help`
+            // can never bypass folder guards.
+            let mut no_folder = false;
+            let mut help_requested = false;
+            let mut i = 1usize;
+            while i < out.len() {
+                let tok = out[i].clone();
+                if tok == "--" {
+                    break;
+                }
+                if tok == "--no-folder" {
+                    no_folder = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(tok.as_str(), "-h" | "--help") {
+                    help_requested = true;
+                    i += 1;
+                    continue;
+                }
+                if agent_opt_is_bool(&tok) {
+                    i += 1;
+                    continue;
+                }
+                if let Some((flag, val)) = tok.split_once('=') {
+                    if flag == "--mount" {
+                        let translated = translate_box_host_spec(
+                            "--mount",
+                            val,
+                            &cwd_resolved,
+                            profile_wsl.as_deref(),
+                            engine_distro,
+                        )?;
+                        out[i] = format!("--mount={translated}");
+                        i += 1;
+                        continue;
+                    }
+                    if agent_opt_takes_value(flag) {
+                        i += 1;
+                        continue;
+                    }
+                    // First unknown token belongs to the agent; stop parsing Kiri opts!
+                    break;
+                }
+                if tok == "--mount" {
+                    if i + 1 < out.len() {
+                        let translated = translate_box_host_spec(
+                            "--mount",
+                            &out[i + 1],
+                            &cwd_resolved,
+                            profile_wsl.as_deref(),
+                            engine_distro,
+                        )?;
+                        out[i + 1] = translated;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if agent_opt_takes_value(&tok) {
+                    i += 2;
+                    continue;
+                }
+                // First unknown token belongs to the agent; stop parsing Kiri opts!
+                break;
+            }
+
+            if !help_requested {
+                if sub == "claude" {
+                    push_unique_env(&mut secret_env_vars, "ANTHROPIC_API_KEY");
+                    push_unique_env(&mut secret_env_vars, "CLAUDE_CODE_OAUTH_TOKEN");
+                } else {
+                    push_unique_env(&mut secret_env_vars, "OPENAI_API_KEY");
+                }
+                if !no_folder {
+                    let cwd_wsl = win_to_wsl_path(&cwd_resolved, &cwd_resolved, engine_distro).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("kiri box {sub}: current folder {cwd:?} is not accessible inside Kiri's WSL distro; go to a local drive folder or pass --no-folder"),
+                        )
+                    })?;
+                    if is_forbidden_windows_root(&cwd_wsl)
+                        || is_user_profile_wsl(&cwd_wsl, profile_wsl.as_deref())
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "kiri box {sub} gives the agent the folder you are in, and this is a drive root or your whole home folder. Go to a project folder first, or add --no-folder."
+                            ),
+                        ));
+                    }
+                    chdir_wsl = Some(cwd_wsl);
+                }
+            }
+        }
+        "create" | "run" => {
+            let mut i = 1usize;
+            while i < out.len() {
+                let tok = out[i].clone();
+                if tok == "--" {
+                    break;
+                }
+                if !tok.starts_with('-') {
+                    if sub == "run" {
+                        break;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if let Some((flag, val)) = tok.split_once('=') {
+                    if matches!(flag, "--mount" | "--clone" | "--copy") {
+                        let translated = translate_box_host_spec(
+                            flag,
+                            val,
+                            &cwd_resolved,
+                            profile_wsl.as_deref(),
+                            engine_distro,
+                        )?;
+                        out[i] = format!("{flag}={translated}");
+                    } else if flag == "--secret"
+                        && let Some(env_name) = parse_box_secret_env_var(val)
+                    {
+                        push_unique_env(&mut secret_env_vars, &env_name);
+                    }
+                    i += 1;
+                    continue;
+                }
+                if matches!(tok.as_str(), "--mount" | "--clone" | "--copy") {
+                    if i + 1 < out.len() {
+                        let translated = translate_box_host_spec(
+                            &tok,
+                            &out[i + 1],
+                            &cwd_resolved,
+                            profile_wsl.as_deref(),
+                            engine_distro,
+                        )?;
+                        out[i + 1] = translated;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if tok == "--secret" {
+                    if i + 1 < out.len() {
+                        if let Some(env_name) = parse_box_secret_env_var(&out[i + 1]) {
+                            push_unique_env(&mut secret_env_vars, &env_name);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if create_opt_takes_value(&tok) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        "cp" => {
+            // `kiri box cp SRC DST`: translate whichever side is a Windows host path,
+            // preserving trailing directory slash and refusing drive roots / %USERPROFILE%.
+            for idx in [1usize, 2usize] {
+                if idx < out.len() && out[idx] != "-" && !is_box_side_cp_arg(&out[idx]) {
+                    let had_trailing = out[idx].ends_with('\\') || out[idx].ends_with('/');
+                    let resolved = canon_windows_path(&out[idx]);
+                    let mut wsl = win_to_wsl_path(&resolved, &cwd_resolved, engine_distro).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("cp: path {:?} is not accessible inside Kiri's WSL distro", out[idx]),
+                        )
+                    })?;
+                    if is_forbidden_windows_root(&wsl) || is_user_profile_wsl(&wsl, profile_wsl.as_deref()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("cp: refusing drive root or home folder {:?}", out[idx]),
+                        ));
+                    }
+                    if had_trailing && !wsl.ends_with('/') {
+                        wsl.push('/');
+                    }
+                    out[idx] = wsl;
+                }
+            }
+        }
+        "export" => {
+            // `kiri box export BOX PATH DEST [--policy-check] [--keep-running]`
+            let mut pos = 0usize;
+            for item in out.iter_mut().skip(1) {
+                if item.starts_with('-') {
+                    continue;
+                }
+                if pos == 2 {
+                    let resolved = canon_windows_path(item);
+                    let wsl = win_to_wsl_path(&resolved, &cwd_resolved, engine_distro).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("export: destination {item:?} is not accessible inside Kiri's WSL distro"),
+                        )
+                    })?;
+                    if is_forbidden_windows_root(&wsl) || is_user_profile_wsl(&wsl, profile_wsl.as_deref()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("export: refusing drive root or home folder {item:?}"),
+                        ));
+                    }
+                    *item = wsl;
+                    break;
+                }
+                pos += 1;
+            }
+        }
+        "snapshot" | "snap" => {
+            match out.get(1).map(String::as_str) {
+                Some("export") if out.len() >= 4 => {
+                    let resolved = canon_windows_path(&out[3]);
+                    let wsl = win_to_wsl_path(&resolved, &cwd_resolved, engine_distro).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("snapshot export: path {:?} is not accessible inside Kiri's WSL distro", out[3]),
+                        )
+                    })?;
+                    out[3] = wsl;
+                }
+                Some("import") if out.len() >= 3 => {
+                    let resolved = canon_windows_path(&out[2]);
+                    let wsl = win_to_wsl_path(&resolved, &cwd_resolved, engine_distro).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("snapshot import: path {:?} is not accessible inside Kiri's WSL distro", out[2]),
+                        )
+                    })?;
+                    out[2] = wsl;
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
+    Ok(TranslatedBoxArgs {
+        args: out,
+        chdir_wsl,
+        secret_env_vars,
+    })
+}
+
+/// Selects the exact `WSLENV` string for `kiri box`: forwards ONLY the needed
+/// secret env vars (never inherits unrelated `WSLENV` entries or `/p`/`/w`
+/// flags), and for `claude` forwards ONLY the first set credential matching
+/// `sandbox::agent::key`.
+pub(crate) fn select_box_wslenv<F>(sub: Option<&str>, candidates: &[String], is_set: F) -> String
+where
+    F: Fn(&str) -> bool,
+{
+    let mut chosen: Vec<&str> = Vec::new();
+    let is_claude = sub == Some("claude");
+    let mut claude_key_picked = false;
+    for k in candidates {
+        let is_claude_key = k == "ANTHROPIC_API_KEY" || k == "CLAUDE_CODE_OAUTH_TOKEN";
+        if is_claude && is_claude_key {
+            if !claude_key_picked && is_set(k) {
+                chosen.push(k.as_str());
+                claude_key_picked = true;
+            }
+        } else if is_set(k) {
+            chosen.push(k.as_str());
+        }
+    }
+    chosen.join(":")
+}
+
+pub(crate) fn wsl_box_command_args(distro: &str, chdir_wsl: Option<&str>, args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = [
+        "-d",
+        distro,
+        "-u",
+        "root",
+        "-e",
+        "sh",
+        "-c",
+        BOX_SCRIPT,
+        "kiri",
+        chdir_wsl.unwrap_or(""),
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    out.extend(args.iter().cloned());
+    out
+}
+
+/// Runs `kiri box <rest...>` inside Kiri's WSL 2 distro on Windows, translating
+/// Windows paths, guarding drive roots / `%USERPROFILE%`, forwarding ONLY
+/// requested secret env vars via an isolated `WSLENV`, and preserving ConPTY TTY.
+pub fn run_box(rest: &[String]) -> io::Result<()> {
+    if rest.is_empty() || matches!(rest.first().map(String::as_str), Some("-h" | "--help" | "help")) {
+        if distro().is_none() {
+            println!("{BOX_WINDOWS_HELP}");
+            return Ok(());
+        }
+    }
+    let distro = distro().ok_or_else(|| {
+        io::Error::other("Kiri isn't set up yet. Open Kiri from the Start menu first")
+    })?;
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|p| clean_cd_dir(&p).or_else(|| Some(p.to_string_lossy().into_owned())))
+        .unwrap_or_default();
+    let user_profile = std::env::var("USERPROFILE").ok();
+    let translated = translate_box_args(rest, &cwd, user_profile.as_deref(), Some(&distro))?;
+
+    let wslenv = select_box_wslenv(
+        rest.first().map(String::as_str),
+        &translated.secret_env_vars,
+        |k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()),
+    );
+
+    let system = std::env::var_os("SystemRoot")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let mut cmd = Command::new(system.join("System32").join("wsl.exe"));
+    cmd.args(wsl_box_command_args(
+        &distro,
+        translated.chdir_wsl.as_deref(),
+        &translated.args,
+    ));
+    if wslenv.is_empty() {
+        cmd.env_remove("WSLENV");
+    } else {
+        cmd.env("WSLENV", wslenv);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| io::Error::other(format!("could not run wsl.exe ({e})")))?;
+    std::process::exit(status.code().unwrap_or(1))
+}
+
 /// Runs `kiri <args>` inside WSL forwarding `wslenv_vars` and exits with its code.
 pub fn run_with_env(args: &[String], wslenv_vars: &[&str]) -> io::Result<()> {
     let code = run_status(args, None, &[], wslenv_vars, None, None)?;
@@ -1419,6 +2014,280 @@ pub(crate) fn translate_proxy_args(args: &[String], cwd: &str, engine_distro: Op
     out
 }
 
+/// Translates the Windows host-path portion of `--mount HOST:GUEST[:ro|rw]`
+/// into a WSL path while preserving `:GUEST[:ro|rw]`, handling Windows drive
+/// paths (`C:\work:/workspace:ro`) and extended-length paths (`\\?\C:\work:/workspace:ro`).
+fn translate_mount_spec(val: &str, cwd: &str, engine_distro: Option<&str>) -> Option<String> {
+    let last_colon = val.rfind(':')?;
+    let tail = &val[last_colon + 1..];
+    let (rest, mode_suffix) = if tail.starts_with('/') {
+        (val, "")
+    } else if matches!(tail, "ro" | "rw") {
+        (&val[..last_colon], &val[last_colon..])
+    } else {
+        return None;
+    };
+    let split_at = rest.rfind(":/")?;
+    let host_part = &rest[..split_at];
+    let guest_part = &rest[split_at..];
+    if host_part.is_empty() {
+        return None;
+    }
+    // `win_to_wsl_path` handles both `\\?\C:\...` drive paths and rejects
+    // `\\?\UNC\server\share\...` extended UNC paths without turning them relative.
+    let wsl_host = win_to_wsl_path(host_part, cwd, engine_distro)?;
+    Some(format!("{wsl_host}{guest_part}{mode_suffix}"))
+}
+
+/// Rejects forbidden Windows drive/system roots in translated `kiri machine create|import|update --mount` args.
+fn validate_translated_machine_mounts(args: &[String]) -> io::Result<()> {
+    if args.first().map(String::as_str) != Some("machine")
+        || !matches!(args.get(1).map(String::as_str), Some("create" | "import" | "update"))
+    {
+        return Ok(());
+    }
+    let check_spec = |spec: &str| -> io::Result<()> {
+        let rest = match spec.rfind(':') {
+            Some(pos) if matches!(&spec[pos + 1..], "ro" | "rw") => &spec[..pos],
+            _ => spec,
+        };
+        if let Some(split_at) = rest.rfind(":/") {
+            let host = &rest[..split_at];
+            if host.starts_with(r"\\") || host.starts_with("//") {
+                return Err(io::Error::other(format!(
+                    "mount source {host:?} cannot be translated into WSL (use a local drive path such as C:\\...)"
+                )));
+            }
+            if is_forbidden_windows_root(host) {
+                return Err(io::Error::other(format!("refusing to mount Windows drive or system root {host:?} into a machine")));
+            }
+        }
+        Ok(())
+    };
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--mount" {
+            if let Some(v) = args.get(i + 1) {
+                check_spec(v)?;
+            }
+            i += 2;
+            continue;
+        } else if let Some(v) = a.strip_prefix("--mount=") {
+            check_spec(v)?;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Rejects archive and config path arguments in `kiri machine export|import|create`
+/// that `win_to_wsl_path` cannot translate into a WSL path (such as UNC shares
+/// `\\nas\share\...` or bare filenames invoked from a UNC working directory) so
+/// WSL never silently reads/writes an unintended directory.
+fn validate_machine_archive_paths(raw_args: &[String], cwd: &str, engine_distro: Option<&str>) -> io::Result<()> {
+    if raw_args.first().map(String::as_str) != Some("machine") {
+        return Ok(());
+    }
+    let verb = raw_args.get(1).map(String::as_str).unwrap_or("");
+    if !matches!(verb, "export" | "import" | "create") {
+        return Ok(());
+    }
+    let takes_value = |flag: &str| {
+        matches!(
+            flag,
+            "--distro"
+                | "--image"
+                | "-i"
+                | "--home"
+                | "--folder"
+                | "--mount"
+                | "--cpus"
+                | "--memory"
+                | "--storage"
+                | "--arch"
+                | "--setup"
+                | "--config"
+                | "--cloud-init"
+        )
+    };
+    let mut i = 2;
+    let mut pos = 0usize;
+    while i < raw_args.len() {
+        let a = raw_args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if verb == "create" {
+            if matches!(a, "--config" | "--cloud-init") {
+                if let Some(v) = raw_args.get(i + 1)
+                    && !v.starts_with('-')
+                {
+                    if win_to_wsl_path(v, cwd, engine_distro).is_none() {
+                        return Err(io::Error::other(format!(
+                            "config path {v:?} cannot be translated into WSL (use a local drive path such as C:\\...)"
+                        )));
+                    }
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(v) = a.strip_prefix("--config=").or_else(|| a.strip_prefix("--cloud-init=")) {
+                if !v.is_empty() && win_to_wsl_path(v, cwd, engine_distro).is_none() {
+                    return Err(io::Error::other(format!(
+                        "config path {v:?} cannot be translated into WSL (use a local drive path such as C:\\...)"
+                    )));
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if takes_value(a) {
+            if raw_args.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if matches!(verb, "export" | "import") && pos == 1 && win_to_wsl_path(a, cwd, engine_distro).is_none() {
+            return Err(io::Error::other(format!(
+                "archive path {a:?} cannot be translated into WSL (use a local drive path such as C:\\...)"
+            )));
+        }
+        pos += 1;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Translates Windows host paths in `kiri machine create|update|clone|export|import`
+/// flags (`--image`/`-i`, `--home`, `--folder`, `--mount`, `--setup`, `--config`,
+/// `--cloud-init`) and archive file positionals (`export NAME OUT`, `import NAME IN`)
+/// into WSL `/mnt/...` paths while preserving registry refs (`ubuntu:24.04`) and
+/// keywords (`host`, `local`, `node`, `python`, `rust`).
+pub(crate) fn translate_machine_args(args: &[String], cwd: &str, engine_distro: Option<&str>) -> Vec<String> {
+    let mut out = args.to_vec();
+    if out.first().map(String::as_str) != Some("machine") {
+        return out;
+    }
+    let Some(verb) = out.get(1).cloned() else { return out };
+    if !matches!(verb.as_str(), "create" | "clone" | "export" | "import" | "update") {
+        return out;
+    }
+    let looks_like_image_path = |v: &str| {
+        let lower = v.to_ascii_lowercase();
+        let drive_prefix = v.as_bytes().get(1) == Some(&b':') && v.as_bytes()[0].is_ascii_alphabetic();
+        v.contains('\\')
+            || drive_prefix
+            || v.starts_with('/')
+            || v.starts_with("~/")
+            || v.starts_with("./")
+            || v.starts_with("../")
+            || lower.ends_with(".tar")
+            || lower.ends_with(".tar.gz")
+            || lower.ends_with(".tgz")
+            || lower.ends_with(".tar.zst")
+    };
+    let should_translate = |flag: &str, val: &str| {
+        if val.is_empty() || val.starts_with('-') {
+            return false;
+        }
+        match flag {
+            "--home" => !matches!(val, "host" | "local"),
+            "--folder" | "--config" | "--cloud-init" => true,
+            "--setup" => !matches!(val, "node" | "python" | "rust"),
+            "--image" | "-i" => looks_like_image_path(val),
+            _ => false,
+        }
+    };
+    let takes_value = |flag: &str| {
+        matches!(
+            flag,
+            "--distro"
+                | "--image"
+                | "-i"
+                | "--home"
+                | "--folder"
+                | "--mount"
+                | "--unmount"
+                | "--cpus"
+                | "--memory"
+                | "--storage"
+                | "--arch"
+                | "--setup"
+                | "--config"
+                | "--cloud-init"
+                | "--auto"
+                | "--autoports"
+                | "--rename"
+        ) || (verb == "update" && matches!(flag, "--systemd" | "--docker" | "--ssh-agent" | "--host-bridge"))
+    };
+    let mut i = 2;
+    let mut pos = 0usize;
+    while i < out.len() {
+        let arg = out[i].clone();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--mount" && matches!(verb.as_str(), "create" | "import" | "update") {
+            if let Some(val) = out.get(i + 1).cloned()
+                && !val.starts_with('-')
+            {
+                if let Some(translated) = translate_mount_spec(&val, cwd, engine_distro) {
+                    out[i + 1] = translated;
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--mount=")
+            && matches!(verb.as_str(), "create" | "import" | "update")
+        {
+            if let Some(translated) = translate_mount_spec(val, cwd, engine_distro) {
+                out[i] = format!("--mount={translated}");
+            }
+        } else if matches!(arg.as_str(), "--home" | "--folder" | "--setup" | "--image" | "-i" | "--config" | "--cloud-init") {
+            if let Some(val) = out.get(i + 1).cloned()
+                && !val.starts_with('-')
+            {
+                if should_translate(&arg, &val)
+                    && let Some(wsl_path) = win_to_wsl_path(&val, cwd, engine_distro)
+                {
+                    out[i + 1] = wsl_path;
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some((flag, val)) = arg.split_once('=')
+            && matches!(flag, "--home" | "--folder" | "--setup" | "--image" | "-i" | "--config" | "--cloud-init")
+            && should_translate(flag, val)
+            && let Some(wsl_path) = win_to_wsl_path(val, cwd, engine_distro)
+        {
+            out[i] = format!("{flag}={wsl_path}");
+        } else if takes_value(arg.as_str()) {
+            if out.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
+                i += 2;
+                continue;
+            }
+        } else if !arg.starts_with('-') {
+            if matches!(verb.as_str(), "export" | "import") && pos == 1
+                && let Some(wsl_path) = win_to_wsl_path(&arg, cwd, engine_distro)
+            {
+                out[i] = wsl_path;
+            }
+            pos += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
 pub fn run(args: &[String]) -> io::Result<()> {
     if let Some(help) = help_for(args) {
         println!("{help}");
@@ -1428,11 +2297,25 @@ pub fn run(args: &[String]) -> io::Result<()> {
         print!("{{\n  \"mode\": \"custom\",\n  \"http\": \"http://192.168.0.1:1080\",\n  \"https\": \"http://192.168.0.1:1080\",\n  \"no_proxy\": \".localhost,.internal,.local,.lan\",\n  \"containers\": true\n}}\n");
         return Ok(());
     }
-    if let [m, verb, name, rest @ ..] = args
+    if let [m, verb, rest @ ..] = args
         && m == "machine"
-        && verb == "shell"
     {
-        return machine_shell(name, rest);
+        if verb == "shell"
+            && let [name, tail @ ..] = rest
+        {
+            return machine_shell(name, tail);
+        }
+        if verb == "code" {
+            return machine_code_windows(rest);
+        }
+        if verb == "ssh-config" {
+            return machine_ssh_config_windows(rest);
+        }
+        if verb == "ssh-proxy"
+            && let [host] = rest
+        {
+            return machine_ssh_proxy_windows(host);
+        }
     }
     if let [d, verb, rest @ ..] = args
         && d == "diag"
@@ -1455,13 +2338,26 @@ pub fn run(args: &[String]) -> io::Result<()> {
     }
     let distro = distro().ok_or_else(|| io::Error::other("Kiri isn't set up yet. Open Kiri from the Start menu first"))?;
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let forwarded = translate_proxy_args(args, &cwd, Some(&distro));
+    let forwarded = translate_machine_args(&translate_proxy_args(args, &cwd, Some(&distro)), &cwd, Some(&distro));
+    validate_translated_machine_mounts(&forwarded)?;
+    validate_machine_archive_paths(args, &cwd, Some(&distro))?;
     // wsl.exe from System32, never one found in the current folder.
     let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let status = Command::new(system.join("System32").join("wsl.exe"))
         .args(wsl_command_args(&distro, &forwarded))
         .status()
         .map_err(|e| io::Error::other(format!("could not run wsl.exe ({e})")))?;
+    let verb = args.get(1).map(String::as_str);
+    if args.first().map(String::as_str) == Some("machine")
+        && (verb == Some("update")
+            || (status.success()
+                && matches!(
+                    verb,
+                    Some("create" | "delete" | "rm" | "start" | "restart" | "clone" | "import" | "snapshot")
+                )))
+    {
+        let _ = sync_windows_ssh_config_if_enabled();
+    }
     std::process::exit(status.code().unwrap_or(1))
 }
 
@@ -1487,6 +2383,48 @@ pub(crate) fn distro() -> Option<String> {
     distro_from_setup_json(&dir.join("setup.json"))
 }
 
+const MACHINE_LABEL: &str = "dev.kiri.machine";
+const MACHINE_SSH_AGENT_LABEL: &str = "dev.kiri.machine.ssh_agent";
+const MACHINE_HOST_BRIDGE_LABEL: &str = "dev.kiri.machine.host_bridge";
+const MACHINE_SSH_AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
+
+fn validate_machine_name(name: &str) -> io::Result<()> {
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || name.starts_with('-') {
+        return Err(io::Error::other("a machine name is letters, digits and dashes"));
+    }
+    Ok(())
+}
+
+/// Checks that `machine-{name}` exists, carries Kiri's machine label, and is
+/// running, returning `(container_id, ssh_agent_enabled, host_bridge_enabled)`.
+fn ensure_machine_running_with<Req>(name: &str, mut req: Req) -> io::Result<(String, bool, bool)>
+where
+    Req: FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<crate::client::Response>,
+{
+    validate_machine_name(name)?;
+    let r = req("GET", &format!("/containers/machine-{name}/json"), None)?;
+    if r.status == 404 {
+        return Err(io::Error::other(format!("no such machine: {name}")));
+    }
+    if !r.ok() {
+        return Err(io::Error::other(r.error()));
+    }
+    let info: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_default();
+    if !info["Config"]["Labels"][MACHINE_LABEL].is_string() {
+        return Err(io::Error::other(format!("no such machine: {name}")));
+    }
+    if info["State"]["Running"].as_bool() != Some(true) {
+        return Err(io::Error::other(format!("machine {name} is stopped: run `kiri machine start {name}`")));
+    }
+    let id = info["Id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| io::Error::other(format!("machine {name} inspect response missing container id")))?;
+    let ssh_agent = info["Config"]["Labels"][MACHINE_SSH_AGENT_LABEL].as_str() == Some("1");
+    let host_bridge = info["Config"]["Labels"][MACHINE_HOST_BRIDGE_LABEL].as_str() == Some("1");
+    Ok((id.to_owned(), ssh_agent, host_bridge))
+}
+
 /// `kiri machine shell NAME [-- CMD...]` on Windows: Kiri's docker.exe runs
 /// the exec, with the console as its terminal, as `kiri exec` does
 /// (crates/kiri/src/docker.rs). Kiri's WSL distro has no docker CLI, so the
@@ -1494,15 +2432,524 @@ pub(crate) fn distro() -> Option<String> {
 /// WSL, so the shell is root's, in /root.
 fn machine_shell(name: &str, rest: &[String]) -> io::Result<()> {
     use std::io::IsTerminal;
+    let (id, ssh_agent, host_bridge) = ensure_machine_running_with(name, crate::client::request)?;
     let tty = if std::io::stdin().is_terminal() { "-it" } else { "-i" };
-    let mut args: Vec<String> = ["exec", tty, "-u", "root", "-w", "/root", "-e", "HOME=/root"].map(str::to_owned).to_vec();
-    args.push(format!("machine-{name}"));
+    let mut args: Vec<String> = [
+        "exec", tty, "-u", "root", "-w", "/root", "-e", "HOME=/root", "-e", "USER=root", "-e", "LOGNAME=root",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if ssh_agent {
+        args.push("-e".to_owned());
+        args.push(format!("SSH_AUTH_SOCK={MACHINE_SSH_AGENT_SOCK}"));
+    }
+    if host_bridge {
+        args.push("-e".to_owned());
+        args.push("BROWSER=/usr/local/bin/kiri-open".to_owned());
+    }
+    args.push(id);
     match rest {
         [dd, cmd @ ..] if dd == "--" && !cmd.is_empty() => args.extend(cmd.iter().cloned()),
         // bash when the distro has it, else its sh.
         _ => args.extend(["sh", "-c", "exec $(command -v bash || command -v sh) -l"].map(str::to_owned)),
     }
     crate::docker::run(&args)
+}
+
+fn parse_existing_win_ssh_users(content: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut cur_host: Option<String> = None;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Host ") {
+            let h = rest.trim();
+            cur_host = h
+                .strip_suffix(".kiri-machine")
+                .filter(|n| !n.is_empty() && !n.starts_with('-') && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                .map(str::to_owned);
+        } else if let Some(rest) = line.strip_prefix("User ")
+            && let Some(ref host) = cur_host
+        {
+            let u = rest.trim();
+            if !u.is_empty()
+                && !u.starts_with('-')
+                && u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                map.insert(host.clone(), u.to_owned());
+            }
+        }
+    }
+    map
+}
+
+fn sync_windows_ssh_config_if_enabled() -> io::Result<()> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("USERPROFILE is not set"))?;
+    let cfg = home.join(crate::flavor::STATE.get()).join("ssh").join("config");
+    let user_cfg = home.join(".ssh").join("config");
+    let exact = format!("Include \"{}\" # Added by Kiri", cfg.display());
+    let Ok(bytes) = std::fs::read(&user_cfg) else { return Ok(()) };
+    let Ok(content) = std::str::from_utf8(&bytes) else { return Ok(()) };
+    if !content.lines().any(|l| l.trim() == exact) {
+        return Ok(());
+    }
+    machine_ssh_config_windows_inner(&["--enable".to_owned()], true)
+}
+
+/// Manages Windows `%USERPROFILE%\.ssh\config` and `%USERPROFILE%\.kiri\ssh\config`
+/// directly on the Windows host (never inside WSL's `/root/.ssh/config`) so Windows
+/// OpenSSH and VS Code Remote-SSH can reach `*.kiri-machine` through `kiri-win.exe`.
+fn machine_ssh_config_windows(args: &[String]) -> io::Result<()> {
+    machine_ssh_config_windows_inner(args, false)
+}
+
+fn machine_ssh_config_windows_inner(args: &[String], quiet: bool) -> io::Result<()> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("USERPROFILE is not set"))?;
+    let dir = home.join(crate::flavor::STATE.get()).join("ssh");
+    let cfg = dir.join("config");
+    let user_cfg = home.join(".ssh").join("config");
+    let exact = format!("Include \"{}\" # Added by Kiri", cfg.display());
+
+    let enable = args.iter().any(|a| a == "--enable");
+    let disable = args.iter().any(|a| a == "--disable");
+
+    // Hold an OS-managed exclusive lock handle only for writes: on Windows
+    // `share_mode(0)` is kernel-enforced and released automatically on drop or
+    // process termination, so a killed Kiri process can never leave a dead lockfile.
+    let _lock: Option<std::fs::File> = if enable || disable {
+        std::fs::create_dir_all(&dir)?;
+        let lock_path = dir.join(".config.lock");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut handle = None;
+            for _ in 0..80 {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .share_mode(0)
+                    .open(&lock_path)
+                {
+                    Ok(f) => {
+                        handle = Some(f);
+                        break;
+                    }
+                    Err(e) if e.raw_os_error() == Some(32) || e.kind() == io::ErrorKind::PermissionDenied => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Some(handle.ok_or_else(|| io::Error::other("another Kiri process is updating SSH config; try again in a moment"))?)
+        }
+        #[cfg(not(windows))]
+        {
+            Some(std::fs::OpenOptions::new().read(true).write(true).create(true).open(&lock_path)?)
+        }
+    } else {
+        None
+    };
+
+    let existing_str = match std::fs::read(&user_cfg) {
+        Ok(b) => Some(String::from_utf8(b).map_err(|_| io::Error::other("~/.ssh/config is not valid UTF-8; refusing to modify it"))?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    let write_preserving_symlink = |path: &Path, bytes: &[u8]| -> io::Result<()> {
+        let target = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path).unwrap_or_else(|_| {
+                std::fs::read_link(path).map_or_else(
+                    |_| path.to_path_buf(),
+                    |rel| if rel.is_absolute() { rel } else { path.parent().map_or(rel.clone(), |p| p.join(rel)) },
+                )
+            }),
+            Ok(_) => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            Err(_) => path.to_path_buf(),
+        };
+        let parent = target.parent().ok_or_else(|| io::Error::other("invalid ssh config path"))?;
+        std::fs::create_dir_all(parent)?;
+        static WIN_SSH_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = WIN_SSH_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".kiri-ssh-config-{}-{seq}.tmp", std::process::id()));
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(f);
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    };
+
+    if enable {
+        let key = dir.join("id_ed25519");
+        if !key.exists() {
+            let st = Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-C", "kiri-machine", "-f"])
+                .arg(&key)
+                .status()?;
+            if !st.success() {
+                return Err(io::Error::other("ssh-keygen failed to create Kiri's SSH key"));
+            }
+        }
+        let cur_exe = std::env::current_exe().ok();
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+        let proxy_exe = find_windows_kiri_win_exe(
+            cur_exe.as_deref(),
+            local_app_data.as_deref(),
+            program_files.as_deref(),
+        )
+        .or(cur_exe)
+        .unwrap_or_else(|| PathBuf::from("kiri-win.exe"));
+        let exe_s = proxy_exe.to_string_lossy();
+        let key_s = key.to_string_lossy();
+        if exe_s.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n' | b'"' | b'%'))
+            || key_s.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n' | b'"'))
+        {
+            return Err(io::Error::other("SSH config path contains unsupported characters"));
+        }
+        let key_escaped = key_s.replace('%', "%%");
+        // List genuine Kiri machines and emit literal per-machine `Host` blocks
+        // (never `Host *.kiri-machine` with `%n`, closing CVE-2023-51385).
+        let existing_users = std::fs::read_to_string(&cfg)
+            .map(|s| parse_existing_win_ssh_users(&s))
+            .unwrap_or_default();
+        let ps_res = crate::docker::output(&[
+            "ps",
+            "-a",
+            "--no-trunc",
+            "--filter",
+            "label=dev.kiri.machine",
+            "--format",
+            "{{.ID}}\t{{.Names}}\t{{.Label \"dev.kiri.machine\"}}\t{{.State}}\t{{.Label \"dev.kiri.machine.ssh_agent\"}}",
+        ]);
+        match ps_res {
+            Ok(out) => {
+                let mut entries: Vec<(String, String, bool)> = out
+                    .lines()
+                    .filter_map(|line| {
+                        let mut parts = line.split('\t');
+                        let cid = parts.next()?.trim();
+                        let cname = parts.next()?.trim().trim_start_matches('/');
+                        let label = parts.next()?.trim();
+                        let state = parts.next().unwrap_or("").trim();
+                        let forward_agent = parts.next().unwrap_or("").trim() == "1";
+                        if cid.is_empty()
+                            || label.is_empty()
+                            || label.starts_with('-')
+                            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            || cname != format!("machine-{label}")
+                        {
+                            return None;
+                        }
+                        let fallback = existing_users.get(label).map(String::as_str).unwrap_or("root");
+                        let guest_user = if state == "running" {
+                            crate::docker::output(&[
+                                "exec",
+                                cid,
+                                "sh",
+                                "-c",
+                                "if [ -s /etc/sudoers.d/kiri ]; then cut -d' ' -f1 /etc/sudoers.d/kiri; fi",
+                            ])
+                            .ok()
+                            .and_then(|s| {
+                                let u = s.lines().next().unwrap_or("").trim().to_owned();
+                                (!u.is_empty()
+                                    && !u.starts_with('-')
+                                    && u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
+                                .then_some(u)
+                            })
+                            .unwrap_or_else(|| fallback.to_owned())
+                        } else {
+                            fallback.to_owned()
+                        };
+                        Some((label.to_owned(), guest_user, forward_agent))
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                entries.dedup_by(|a, b| a.0 == b.0);
+                let mut body = String::from(
+                    "# Managed by Kiri. Connections pass through `kiri machine ssh-proxy`; no SSH port is opened.\n",
+                );
+                for (name, guest_user, forward_agent) in &entries {
+                    let fa = if *forward_agent { "yes" } else { "no" };
+                    body.push_str(&format!(
+                        "\nHost {name}.kiri-machine\n\
+                         \x20   User {guest_user}\n\
+                         \x20   ProxyCommand \"{exe_s}\" machine ssh-proxy {name}.kiri-machine\n\
+                         \x20   IdentityFile \"{key_escaped}\"\n\
+                         \x20   IdentitiesOnly yes\n\
+                         \x20   ForwardAgent {fa}\n\
+                         \x20   ForwardX11 no\n\
+                         \x20   StrictHostKeyChecking no\n\
+                         \x20   UserKnownHostsFile NUL\n\
+                         \x20   LogLevel ERROR\n"
+                    ));
+                }
+                write_preserving_symlink(&cfg, body.as_bytes())?;
+            }
+            Err(_) if cfg.exists() => {
+                // Engine stopped or unreachable: preserve existing host entries.
+            }
+            Err(_) => {
+                let body = "# Managed by Kiri. Connections pass through `kiri machine ssh-proxy`; no SSH port is opened.\n";
+                write_preserving_symlink(&cfg, body.as_bytes())?;
+            }
+        }
+        let cur = existing_str.as_deref().unwrap_or("");
+        if !cur.lines().any(|l| l.trim() == exact) {
+            let updated = if cur.is_empty() { format!("{exact}\n") } else { format!("{exact}\n{cur}") };
+            write_preserving_symlink(&user_cfg, updated.as_bytes())?;
+        }
+        if !quiet {
+            println!("SSH enabled for *.kiri-machine (using Kiri's own key, no port opened)");
+        }
+        return Ok(());
+    }
+    if disable {
+        if let Some(cur) = existing_str.as_deref() {
+            let mut updated = String::with_capacity(cur.len());
+            for line in cur.split_inclusive('\n') {
+                if line.trim_end_matches(&['\r', '\n'][..]).trim() == exact {
+                    continue;
+                }
+                updated.push_str(line);
+            }
+            write_preserving_symlink(&user_cfg, updated.as_bytes())?;
+        }
+        println!("SSH disabled for *.kiri-machine");
+        return Ok(());
+    }
+    let enabled = existing_str.as_deref().is_some_and(|s| s.lines().any(|l| l.trim() == exact));
+    println!("{}", if enabled { "enabled" } else { "disabled" });
+    Ok(())
+}
+
+fn valid_win_ssh_user(u: &str) -> bool {
+    !u.is_empty()
+        && !u.starts_with('-')
+        && u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn validate_windows_guest_path(path: &str) -> io::Result<()> {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path.bytes().any(|b| b.is_ascii_control() || b == 0)
+        || path.contains(['"', '%', '&', '|', '<', '>', '^', '!'])
+    {
+        return Err(io::Error::other(format!(
+            "guest path must be an absolute path without control or Windows command metacharacters: {path:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_windows_code_args(args: &[String]) -> io::Result<(String, Option<String>, &'static str)> {
+    let mut name: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut editor = "code";
+    let mut i = 0;
+    let parse_editor = |raw: &str| -> io::Result<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "code" | "vscode" => Ok("code"),
+            "cursor" => Ok("cursor"),
+            "windsurf" => Ok("windsurf"),
+            "zed" => Ok("zed"),
+            _ => Err(io::Error::other(format!("unknown editor {raw:?} (choose code, cursor, windsurf, or zed)"))),
+        }
+    };
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--editor" {
+            i += 1;
+            let val = args.get(i).ok_or_else(|| io::Error::other("--editor needs a value"))?;
+            editor = parse_editor(val)?;
+        } else if let Some(v) = a.strip_prefix("--editor=") {
+            editor = parse_editor(v)?;
+        } else if a.starts_with('-') {
+            return Err(io::Error::other(format!("unknown option {a:?}")));
+        } else if name.is_none() {
+            name = Some(a.to_owned());
+        } else if path.is_none() {
+            validate_windows_guest_path(a)?;
+            path = Some(a.to_owned());
+        } else {
+            return Err(io::Error::other(format!("unexpected argument {a:?}")));
+        }
+        i += 1;
+    }
+    let name = name.ok_or_else(|| io::Error::other("name a machine"))?;
+    validate_machine_name(&name)?;
+    Ok((name, path, editor))
+}
+
+fn windows_editor_launch_args(editor: &str, name: &str, guest_user: &str, target_path: &str) -> io::Result<Vec<String>> {
+    validate_machine_name(name)?;
+    validate_windows_guest_path(target_path)?;
+    if editor == "zed" {
+        if !valid_win_ssh_user(guest_user) {
+            return Err(io::Error::other(format!("invalid guest SSH username: {guest_user:?}")));
+        }
+        let encoded: String = target_path
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        Ok(vec![format!("ssh://{guest_user}@{name}.kiri-machine{encoded}")])
+    } else {
+        Ok(vec!["--remote".to_owned(), format!("ssh-remote+{name}.kiri-machine"), target_path.to_owned()])
+    }
+}
+
+fn probe_windows_machine_user_and_home(cid: &str) -> (String, String) {
+    let out = crate::docker::output(&[
+        "exec",
+        cid,
+        "sh",
+        "-c",
+        "u=$(if [ -s /etc/sudoers.d/kiri ]; then cut -d' ' -f1 /etc/sudoers.d/kiri; else echo root; fi); h=$(getent passwd \"$u\" 2>/dev/null | cut -d: -f6); printf '%s\\t%s\\n' \"$u\" \"$h\"",
+    ])
+    .unwrap_or_default();
+    let line = out.lines().next().unwrap_or("").trim();
+    let mut parts = line.split('\t');
+    let u = parts.next().map(str::trim).filter(|s| valid_win_ssh_user(s)).unwrap_or("root").to_owned();
+    let h = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| validate_windows_guest_path(s).is_ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| if u == "root" { "/root".to_owned() } else { format!("/home/{u}") });
+    (u, h)
+}
+
+fn find_windows_editor_cli(editor: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let prog = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    match editor {
+        "code" => {
+            if let Some(ref d) = local {
+                candidates.push(d.join(r"Programs\Microsoft VS Code\bin\code.cmd"));
+            }
+            if let Some(ref d) = prog {
+                candidates.push(d.join(r"Microsoft VS Code\bin\code.cmd"));
+            }
+            candidates.push(PathBuf::from("code.cmd"));
+            candidates.push(PathBuf::from("code"));
+        }
+        "cursor" => {
+            if let Some(ref d) = local {
+                candidates.push(d.join(r"Programs\cursor\resources\app\bin\cursor.cmd"));
+            }
+            candidates.push(PathBuf::from("cursor.cmd"));
+            candidates.push(PathBuf::from("cursor"));
+        }
+        "windsurf" => {
+            if let Some(ref d) = local {
+                candidates.push(d.join(r"Programs\Windsurf\bin\windsurf.cmd"));
+            }
+            candidates.push(PathBuf::from("windsurf.cmd"));
+            candidates.push(PathBuf::from("windsurf"));
+        }
+        "zed" => {
+            if let Some(ref d) = local {
+                candidates.push(d.join(r"Programs\Zed\bin\zed.exe"));
+                candidates.push(d.join(r"Programs\Zed\Zed.exe"));
+            }
+            candidates.push(PathBuf::from("zed.exe"));
+            candidates.push(PathBuf::from("zed"));
+        }
+        _ => {}
+    }
+    for cand in candidates {
+        if cand.is_absolute() {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        } else {
+            let mut c = Command::new(&cand);
+            c.arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x08000000);
+            }
+            if c.status().is_ok_and(|s| s.success()) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn machine_code_windows(args: &[String]) -> io::Result<()> {
+    let (name, path, editor) = parse_windows_code_args(args)?;
+    let (cid, _, _) = ensure_machine_running_with(&name, crate::client::request)?;
+    let (guest_user, guest_home) = probe_windows_machine_user_and_home(&cid);
+    let target_path = path.as_deref().unwrap_or(&guest_home);
+    // Verify editor availability and build launch args BEFORE touching %USERPROFILE%\.ssh\config.
+    let bin = find_windows_editor_cli(editor).ok_or_else(|| {
+        io::Error::other(format!(
+            "Editor CLI `{editor}` was not found in PATH or standard install locations. Install it or connect to SSH host {name}.kiri-machine."
+        ))
+    })?;
+    let launch_args = windows_editor_launch_args(editor, &name, &guest_user, target_path)?;
+    machine_ssh_config_windows_inner(&["--enable".to_owned()], true)?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(&launch_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.spawn().map_err(|e| io::Error::other(format!("could not launch {editor}: {e}")))?;
+    println!("Opening {name}:{target_path} in {editor}");
+    Ok(())
+}
+
+/// Delegates `kiri.exe machine ssh-proxy <host>` to `kiri-win.exe` on Windows
+/// (using `find_windows_kiri_win_exe` so installed `Kiri\bin\kiri.exe` finds
+/// `Kiri\kiri-win.exe` in the parent folder).
+fn machine_ssh_proxy_windows(host: &str) -> io::Result<()> {
+    let cur_exe = std::env::current_exe().ok();
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let win_exe = find_windows_kiri_win_exe(
+        cur_exe.as_deref(),
+        local_app_data.as_deref(),
+        program_files.as_deref(),
+    )
+    .ok_or_else(|| io::Error::other("kiri-win.exe not found"))?;
+    let status = Command::new(win_exe).args(["machine", "ssh-proxy", host]).status()?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1636,6 +3083,72 @@ mod tests {
     }
 
     #[test]
+    fn translates_windows_paths_in_machine_create_args() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        let cwd = r"C:\Users\alice\proj";
+        let got = super::translate_machine_args(
+            &s(&[
+                "machine",
+                "create",
+                "dev",
+                "--image",
+                r"C:\Images\ubuntu.tar.gz",
+                "--home",
+                r"D:\Homes\dev",
+                r"--folder=.\work",
+                "--setup",
+                r"C:\Scripts\init.sh",
+            ]),
+            cwd,
+            Some("kiri"),
+        );
+        assert_eq!(
+            got,
+            s(&[
+                "machine",
+                "create",
+                "dev",
+                "--image",
+                "/mnt/c/Images/ubuntu.tar.gz",
+                "--home",
+                "/mnt/d/Homes/dev",
+                "--folder=/mnt/c/Users/alice/proj/work",
+                "--setup",
+                "/mnt/c/Scripts/init.sh",
+            ])
+        );
+
+        // Plain and extended UNC mount sources fail cleanly across create, import, and update.
+        for verb in ["create", "import", "update"] {
+            for bad_unc in [r"\\server\share\dir:/workspace", r"\\?\UNC\server\share\dir:/workspace"] {
+                let args = super::translate_machine_args(
+                    &s(&["machine", verb, "dev", "--mount", bad_unc]),
+                    cwd,
+                    Some("kiri"),
+                );
+                assert!(
+                    super::validate_translated_machine_mounts(&args).is_err(),
+                    "UNC {verb} --mount {bad_unc} must be rejected: {args:?}"
+                );
+            }
+        }
+
+        // Keywords and container registry image references stay untouched.
+        let keep = s(&[
+            "machine",
+            "create",
+            "dev",
+            "--image",
+            "ubuntu:24.04",
+            "--home",
+            "local",
+            "--setup",
+            "node",
+        ]);
+        assert_eq!(super::translate_machine_args(&keep, cwd, Some("kiri")), keep);
+    }
+
+    #[test]
     fn forwards_scan_to_wsl() {
         assert!(COMMANDS.contains(&"scan"));
         assert!(COMMANDS.contains(&"addresses"));
@@ -1715,6 +3228,14 @@ mod tests {
     fn help_for_intercepts_wsl_commands_without_intercepting_container_help() {
         use super::help_for;
         let s = |list: &[&str]| list.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        assert_eq!(help_for(&s(&["gpu", "dra-plugin", "--help"])), Some(
+            "usage: kiri gpu dra-plugin [--driver NAME] [--node-name NAME]\n                           [--kubeconfig PATH] [--cdi-dir PATH]\n                           [--registrar-socket PATH] [--plugin-socket PATH]\n                           [--state-dir PATH]",
+        ));
+        #[cfg(unix)]
+        assert_eq!(
+            help_for(&s(&["gpu", "dra-plugin", "--help"])),
+            Some(crate::dra_plugin::USAGE)
+        );
         for cmd in [
             &["start", "--help"][..],
             &["start", "-h"],
@@ -1731,6 +3252,8 @@ mod tests {
             &["diag", "logs", "-h"],
             &["usb", "--help"],
             &["usb", "attach", "-h"],
+            &["gpu", "--help"],
+            &["gpu", "dra-plugin", "--help"],
             &["domains", "--help"],
             &["proxy", "--help"],
             &["proxy", "set", "-h"],
@@ -1747,6 +3270,14 @@ mod tests {
             assert!(text.starts_with("usage: kiri "), "{cmd:?}: {text}");
         }
         assert!(help_for(&s(&["k8s", "set", "--help"])).unwrap().contains("kiri k8s set"));
+        // `kiri machine` is the same command on every system.
+        assert!(help_for(&s(&["machine", "create", "--help"])).unwrap().contains("[--home host|local|DIR]"));
+        #[cfg(unix)]
+        assert_eq!(help_for(&s(&["machine", "--help"])), Some(crate::machine::USAGE));
+        // Its options reach the engine's own `kiri` as they were typed.
+        let create = s(&["machine", "create", "dev", "--distro", "alpine", "--home", "local"]);
+        assert_eq!(super::translate_proxy_args(&create, r"C:\Users\me", Some("kiri")), create);
+        assert!(wsl_command_args("kiri", &create).ends_with(&create));
 
         // Must NOT intercept container commands after `--` or non-help invocations.
         for pass_through in [
@@ -2046,6 +3577,181 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn windows_machine_shell_validates_name_label_and_running_state() {
+        let resp = |status: u16, body: &[u8]| crate::client::Response { status, body: body.to_vec() };
+        assert_eq!(
+            super::ensure_machine_running_with("../bad", |_, _, _| panic!("invalid name must fail before request")).unwrap_err().to_string(),
+            "a machine name is letters, digits and dashes"
+        );
+        assert_eq!(
+            super::ensure_machine_running_with("ghost", |_, _, _| Ok(resp(404, br#"{"message":"No such container"}"#))).unwrap_err().to_string(),
+            "no such machine: ghost"
+        );
+        assert_eq!(
+            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"State":{"Running":true},"Config":{"Labels":{}}}"#))).unwrap_err().to_string(),
+            "no such machine: dev"
+        );
+        assert_eq!(
+            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"Id":"cid123","State":{"Running":false},"Config":{"Labels":{"dev.kiri.machine":"dev"}}}"#)))
+                .unwrap_err()
+                .to_string(),
+            "machine dev is stopped: run `kiri machine start dev`"
+        );
+        assert!(
+            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev"}}}"#)))
+                .unwrap_err()
+                .to_string()
+                .contains("missing container id")
+        );
+        assert_eq!(
+            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"Id":"cid123","State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev"}}}"#))).unwrap(),
+            ("cid123".to_owned(), false, false)
+        );
+        assert_eq!(
+            super::ensure_machine_running_with("dev", |_, _, _| Ok(resp(200, br#"{"Id":"cid123","State":{"Running":true},"Config":{"Labels":{"dev.kiri.machine":"dev","dev.kiri.machine.ssh_agent":"1","dev.kiri.machine.host_bridge":"1"}}}"#))).unwrap(),
+            ("cid123".to_owned(), true, true)
+        );
+
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        let translated = super::translate_machine_args(
+            &s(&[
+                "machine",
+                "create",
+                "dev",
+                "--mount",
+                r"C:\Users\ada\work:/workspace:ro",
+                r"--mount=\\?\D:\data:/data",
+                "--docker",
+                "--ssh-agent",
+            ]),
+            r"C:\Users\ada",
+            Some("kiri"),
+        );
+        assert_eq!(
+            translated,
+            s(&[
+                "machine",
+                "create",
+                "dev",
+                "--mount",
+                "/mnt/c/Users/ada/work:/workspace:ro",
+                "--mount=/mnt/d/data:/data",
+                "--docker",
+                "--ssh-agent",
+            ])
+        );
+        assert!(super::validate_translated_machine_mounts(&translated).is_ok());
+
+        let imp_translated = super::translate_machine_args(
+            &s(&["machine", "import", "work", "--host-bridge", r"C:\Images\dev.tar"]),
+            r"C:\Users\ada",
+            Some("kiri"),
+        );
+        assert_eq!(
+            imp_translated,
+            s(&["machine", "import", "work", "--host-bridge", "/mnt/c/Images/dev.tar"])
+        );
+
+        // Windows drive roots (including C:\ and \\?\C:\) must be rejected after translation.
+        for bad_mount in [r"C:\:/workspace", r"\\?\C:\:/workspace", r"C:\Users:/workspace"] {
+            let bad_args = super::translate_machine_args(
+                &s(&["machine", "create", "dev", "--mount", bad_mount]),
+                r"C:\Users\ada",
+                Some("kiri"),
+            );
+            assert!(
+                super::validate_translated_machine_mounts(&bad_args).is_err(),
+                "must reject Windows root mount {bad_mount:?} -> {bad_args:?}"
+            );
+        }
+
+        assert_eq!(
+            super::parse_windows_code_args(&s(&["dev", "/workspace", "--editor", "cursor"])).unwrap(),
+            ("dev".into(), Some("/workspace".into()), "cursor")
+        );
+        assert!(super::parse_windows_code_args(&s(&["dev", "/workspace/%PATH%"])).is_err());
+        assert!(super::parse_windows_code_args(&s(&["dev", "/workspace&calc"])).is_err());
+        assert_eq!(
+            super::windows_editor_launch_args("zed", "dev", "devuser", "/home/devuser/my app").unwrap(),
+            vec!["ssh://devuser@dev.kiri-machine/home/devuser/my%20app"]
+        );
+        assert!(super::windows_editor_launch_args("zed", "dev", "evil@attacker.com#", "/root").is_err());
+
+        // Clone, export, and import Windows path translation.
+        assert_eq!(
+            super::translate_machine_args(
+                &s(&["machine", "clone", "dev", "dev2", "--home", r"D:\Homes\dev2"]),
+                r"C:\Users\ada",
+                Some("kiri"),
+            ),
+            s(&["machine", "clone", "dev", "dev2", "--home", "/mnt/d/Homes/dev2"])
+        );
+        assert_eq!(
+            super::translate_machine_args(
+                &s(&["machine", "export", "dev", r".\dev.tar.gz"]),
+                r"C:\Users\ada\backups",
+                Some("kiri"),
+            ),
+            s(&["machine", "export", "dev", "/mnt/c/Users/ada/backups/dev.tar.gz"])
+        );
+        let imp = super::translate_machine_args(
+            &s(&["machine", "import", "box1", r"D:\Backups\dev.tar.gz", "--mount", r"C:\Users\ada\work:/work:ro"]),
+            r"C:\Users\ada",
+            Some("kiri"),
+        );
+        assert_eq!(
+            imp,
+            s(&["machine", "import", "box1", "/mnt/d/Backups/dev.tar.gz", "--mount", "/mnt/c/Users/ada/work:/work:ro"])
+        );
+        assert!(super::validate_translated_machine_mounts(&imp).is_ok());
+        let bad_imp = super::translate_machine_args(
+            &s(&["machine", "import", "box1", r"D:\Backups\dev.tar.gz", "--mount", r"C:\:/work"]),
+            r"C:\Users\ada",
+            Some("kiri"),
+        );
+        assert!(super::validate_translated_machine_mounts(&bad_imp).is_err());
+        // Missing value before another flag must not mangle the next flag into a path.
+        assert_eq!(
+            super::translate_machine_args(&s(&["machine", "clone", "dev", "dev2", "--home", "--cpus", "2"]), r"C:\Users\ada", Some("kiri")),
+            s(&["machine", "clone", "dev", "dev2", "--home", "--cpus", "2"])
+        );
+        // Untranslatable UNC paths (and bare filenames invoked from a UNC CWD) for export/import/create --config must be refused.
+        assert!(super::validate_machine_archive_paths(&s(&["machine", "export", "dev", r"\\nas\backup\dev.tar.gz"]), r"C:\Users\ada", Some("kiri")).is_err());
+        assert!(super::validate_machine_archive_paths(&s(&["machine", "export", "dev", r".\dev.tar.gz"]), r"\\nas\share", Some("kiri")).is_err());
+        assert!(super::validate_machine_archive_paths(&s(&["machine", "export", "dev", "dev.tar.gz"]), r"\\nas\share", Some("kiri")).is_err());
+        assert!(super::validate_machine_archive_paths(&s(&["machine", "export", "dev", "dev.tar.gz"]), r"C:\Users\ada", Some("kiri")).is_ok());
+        assert!(super::validate_machine_archive_paths(&s(&["machine", "create", "dev", "--config", r"\\nas\share\dev.yaml"]), r"C:\Users\ada", Some("kiri")).is_err());
+        assert!(super::validate_machine_archive_paths(&s(&["machine", "create", "dev", "--cloud-init=dev.yaml"]), r"\\nas\share", Some("kiri")).is_err());
+        assert!(super::validate_machine_archive_paths(&s(&["machine", "create", "dev", "--config", r"C:\Users\ada\dev.yaml"]), r"C:\Users\ada", Some("kiri")).is_ok());
+
+        // `--config` / `--cloud-init` and `update --mount` path translation + root guards.
+        assert_eq!(
+            super::translate_machine_args(&s(&["machine", "create", "dev", "--config", r"C:\Users\ada\dev.yaml"]), r"C:\Users\ada", Some("kiri")),
+            s(&["machine", "create", "dev", "--config", "/mnt/c/Users/ada/dev.yaml"])
+        );
+        assert_eq!(
+            super::translate_machine_args(&s(&["machine", "create", "dev", r"--cloud-init=.\dev.yaml"]), r"C:\Users\ada\proj", Some("kiri")),
+            s(&["machine", "create", "dev", "--cloud-init=/mnt/c/Users/ada/proj/dev.yaml"])
+        );
+        let upd = super::translate_machine_args(
+            &s(&["machine", "update", "dev", "--mount", r"C:\Users\ada\work:/work:ro", "--unmount", "/old", "--docker", "on"]),
+            r"C:\Users\ada",
+            Some("kiri"),
+        );
+        assert_eq!(
+            upd,
+            s(&["machine", "update", "dev", "--mount", "/mnt/c/Users/ada/work:/work:ro", "--unmount", "/old", "--docker", "on"])
+        );
+        assert!(super::validate_translated_machine_mounts(&upd).is_ok());
+        let bad_upd = super::translate_machine_args(
+            &s(&["machine", "update", "dev", "--mount", r"C:\:/work"]),
+            r"C:\Users\ada",
+            Some("kiri"),
+        );
+        assert!(super::validate_translated_machine_mounts(&bad_upd).is_err());
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_detached_spawn_child_noop() {
@@ -2209,5 +3915,252 @@ mod tests {
             WaitForSingleObject(h, 5000);
             CloseHandle(h);
         }
+    }
+
+    #[test]
+    fn translates_windows_box_paths_secrets_and_guards_drive_roots() {
+        use super::{translate_box_args, wsl_box_command_args};
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+
+        // 1. create with --mount, --clone, --copy, and --secret
+        let r = translate_box_args(
+            &s(&[
+                "create",
+                "--mount",
+                r"C:\Users\alice\data:/data:rw",
+                r"--clone=D:\work\repo:/work",
+                "--copy",
+                r".\seed.txt:/tmp/seed.txt",
+                "--secret",
+                "TOK=MY_API_KEY@api.example.com;header=x-api-key",
+            ]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .unwrap();
+        assert_eq!(
+            r.args,
+            s(&[
+                "create",
+                "--mount",
+                "/mnt/c/Users/alice/data:/data:rw",
+                "--clone=/mnt/d/work/repo:/work",
+                "--copy",
+                "/mnt/c/Users/alice/proj/seed.txt:/tmp/seed.txt",
+                "--secret",
+                "TOK=MY_API_KEY@api.example.com;header=x-api-key",
+            ])
+        );
+        assert_eq!(r.chdir_wsl, None);
+        assert_eq!(r.secret_env_vars, vec!["MY_API_KEY"]);
+
+        // 2. Drive root mounts (`C:\` -> `/mnt/c`) MUST be refused.
+        assert!(translate_box_args(
+            &s(&["create", "--mount", r"C:\:/x"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .is_err());
+
+        // 3. `kiri box claude` sets chdir_wsl, forwards Claude API keys, and refuses %USERPROFILE% / C:\.
+        let c = translate_box_args(
+            &s(&["claude", "--ask", "--", "-p", r"C:\unchanged"]),
+            r"C:\Users\alice\My App",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .unwrap();
+        assert_eq!(c.chdir_wsl.as_deref(), Some("/mnt/c/Users/alice/My App"));
+        assert_eq!(c.args, s(&["claude", "--ask", "--", "-p", r"C:\unchanged"]));
+        assert_eq!(c.secret_env_vars, vec!["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]);
+        let wsl_argv = wsl_box_command_args("kiri", c.chdir_wsl.as_deref(), &c.args);
+        assert_eq!(wsl_argv[9], "/mnt/c/Users/alice/My App");
+        assert_eq!(wsl_argv[10], "claude");
+
+        // Refuses running `kiri box claude` in %USERPROFILE% or drive root without --no-folder.
+        assert!(translate_box_args(
+            &s(&["claude"]),
+            r"C:\Users\alice",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .is_err());
+        assert!(translate_box_args(
+            &s(&["claude"]),
+            r"C:\",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .is_err());
+        // Allowed with --no-folder, including `--flag=VALUE` agent options!
+        let c_eq = translate_box_args(
+            &s(&[
+                "claude",
+                "--name=demo",
+                r"--mount=D:\work\repo:/work",
+                "--no-folder",
+                "-p",
+                r"C:\unchanged",
+            ]),
+            r"C:\Users\alice",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .unwrap();
+        assert!(c_eq.chdir_wsl.is_none());
+        assert_eq!(
+            c_eq.args,
+            s(&[
+                "claude",
+                "--name=demo",
+                "--mount=/mnt/d/work/repo:/work",
+                "--no-folder",
+                "-p",
+                r"C:\unchanged",
+            ])
+        );
+
+        // 4. `cp`, `export`, and `snapshot export/import` translate Windows host paths only.
+        let cp_out = translate_box_args(
+            &s(&["cp", "mybox:/work/out.txt", r"C:\Temp\out.txt"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .unwrap();
+        assert_eq!(cp_out.args, s(&["cp", "mybox:/work/out.txt", "/mnt/c/Temp/out.txt"]));
+
+        let cp_tar = translate_box_args(
+            &s(&["cp", "mybox:/work", "-"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .unwrap();
+        assert_eq!(cp_tar.args, s(&["cp", "mybox:/work", "-"]));
+
+        let exp = translate_box_args(
+            &s(&["export", "mybox", "/work/out", r".\exported", "--policy-check"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .unwrap();
+        assert_eq!(
+            exp.args,
+            s(&["export", "mybox", "/work/out", "/mnt/c/Users/alice/proj/exported", "--policy-check"])
+        );
+
+        let snap_exp = translate_box_args(
+            &s(&["snapshot", "export", "s1", r"C:\backups\s1.tar"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .unwrap();
+        assert_eq!(snap_exp.args, s(&["snapshot", "export", "s1", "/mnt/c/backups/s1.tar"]));
+
+        let snap_imp = translate_box_args(
+            &s(&["snap", "import", r".\s1.tar", "s2"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .unwrap();
+        assert_eq!(snap_imp.args, s(&["snap", "import", "/mnt/c/Users/alice/proj/s1.tar", "s2"]));
+
+        // 5. Security regressions caught in review:
+        //    a) Unknown agent flags (`-p`, `--continue`) stop Kiri parsing immediately,
+        //       so trailing `--no-folder` or `--help` CANNOT bypass folder guards!
+        assert!(translate_box_args(
+            &s(&["claude", "-p", "hi", "--no-folder"]),
+            r"C:\Users\alice",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .is_err());
+        assert!(translate_box_args(
+            &s(&["claude", "--live", "--continue", "--no-folder"]),
+            r"C:\",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .is_err());
+        assert!(translate_box_args(
+            &s(&["claude", "--continue", "--help"]),
+            r"C:\Users\alice",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .is_err());
+
+        //    b) Agent `--clone` is boolean, NOT value-taking, so a following `--mount`
+        //       is still parsed and validated!
+        assert!(translate_box_args(
+            &s(&["claude", "--clone", "--mount", r"C:\:/x"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .is_err());
+
+        //    c) Explicit --mount / --clone / cp refuse %USERPROFILE% and drive roots,
+        //       and cp preserves trailing directory slash (`C:\out\` -> `/mnt/c/out/`).
+        assert!(translate_box_args(
+            &s(&["create", "--mount", r"C:\Users\alice:/x"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .is_err());
+        assert!(translate_box_args(
+            &s(&["cp", "mybox:/work/f", r"C:\"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .is_err());
+        assert!(translate_box_args(
+            &s(&["cp", r"C:\Users", "mybox:/work/"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .is_err());
+        assert!(translate_box_args(
+            &s(&["create", "--copy", r"C:\Users:/work/"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .is_err());
+        let cp_dir = translate_box_args(
+            &s(&["cp", "mybox:/work/f", r"C:\out\"]),
+            r"C:\Users\alice\proj",
+            Some(r"C:\Users\alice"),
+            Some("kiri"),
+        )
+        .unwrap();
+        assert_eq!(cp_dir.args, s(&["cp", "mybox:/work/f", "/mnt/c/out/"]));
+
+        //    d) Strict WSLENV forwards ONLY the first set Claude key (not both).
+        assert_eq!(
+            super::select_box_wslenv(
+                Some("claude"),
+                &s(&["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]),
+                |_| true,
+            ),
+            "ANTHROPIC_API_KEY"
+        );
+        assert_eq!(
+            super::select_box_wslenv(
+                Some("claude"),
+                &s(&["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]),
+                |k| k == "CLAUDE_CODE_OAUTH_TOKEN",
+            ),
+            "CLAUDE_CODE_OAUTH_TOKEN"
+        );
     }
 }

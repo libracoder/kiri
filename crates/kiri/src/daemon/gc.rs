@@ -415,6 +415,11 @@ pub fn collect(engine: &Engine, at_start: bool) -> io::Result<Report> {
         return Ok(Report::default());
     }
     let store = &engine.store;
+    if !matches!(store.index_damage(), Ok(None)) {
+        // The image index is damaged or unreadable: keep all blobs until the
+        // corrupt backup copy is removed so lost images do not lose shared layers.
+        return Ok(Report::default());
+    }
     let now = SystemTime::now();
     let mut report = Report::default();
     let mut keep = docker_closure(engine)?;
@@ -525,7 +530,7 @@ pub fn collect(engine: &Engine, at_start: bool) -> io::Result<Report> {
 }
 
 /// Removes download and load leftovers of processes that are gone
-/// (`<hex>.<pid>.<n>`, `ingest.<pid>.<n>`, `images.json`'s temp file).
+/// (`<hex>.<pid>.<n>`, `ingest.<pid>.<n>`, `images.json`'s temp file, etc.).
 fn clear_tmp(dir: &std::path::Path) -> usize {
     let mut n = 0;
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
@@ -535,10 +540,7 @@ fn clear_tmp(dir: &std::path::Path) -> usize {
         if !m.is_file() {
             continue;
         }
-        let pid: Option<i32> = name.split('.').nth(1).and_then(|p| p.parse().ok());
-        // SAFETY: kill with signal 0 only checks the process exists.
-        let alive = pid.is_some_and(|p| p > 0 && (p as u32 == std::process::id() || unsafe { libc::kill(p, 0) } == 0));
-        if !alive && pid.is_some() && std::fs::remove_file(e.path()).is_ok() {
+        if kiri_image::store::is_leftover_tmp(&name, &e.path()) && std::fs::remove_file(e.path()).is_ok() {
             n += 1;
         }
     }

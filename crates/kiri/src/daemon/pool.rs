@@ -16,17 +16,15 @@
 //! Linux host, and Windows' as kiri-win sends them when the engine runs in
 //! WSL2. New networks skip those as well as the routes a Linux host has.
 
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
 use super::network::{ip_str, parse_ip};
 
 const MAX_FILE_BYTES: u64 = 64 << 10;
-static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Docker's default address pools start here: 172.17-31 and Kiri's 10.89.
 pub const DEFAULT: ([u8; 4], u8) = ([172, 16, 0, 0], 12);
@@ -156,37 +154,22 @@ pub fn current() -> ([u8; 4], u8) {
 /// Saves `pool` to `path` atomically; the default leaves no file behind.
 pub fn save_to(path: &Path, pool: ([u8; 4], u8)) -> io::Result<()> {
     if pool == DEFAULT {
-        return match std::fs::remove_file(path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    kiri_image::jsonfile::sync_dir(parent);
+                }
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
+        }
     }
     let parent = path.parent().ok_or_else(|| io::Error::other("invalid addresses.json path"))?;
     std::fs::create_dir_all(parent)?;
     let mut text = json!({"pool": cidr(pool)}).to_string();
     text.push('\n');
-    let pid = std::process::id();
-    let mut last_err = None;
-    for _ in 0..8 {
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".addresses.{pid}.{seq}.tmp"));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        match opts.open(&tmp) {
-            Ok(mut f) => {
-                let res = f.write_all(text.as_bytes()).and_then(|()| f.flush()).and_then(|()| std::fs::rename(&tmp, path));
-                if res.is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                return res;
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
-            Err(e) => return Err(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| io::Error::other("could not create temp file for addresses.json")))
+    kiri_image::jsonfile::replace(path, text.as_bytes(), kiri_image::jsonfile::Durable::Now)
 }
 
 /// Saves `pool`; the default leaves no file behind.

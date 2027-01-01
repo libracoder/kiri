@@ -130,6 +130,7 @@ pub fn first_launch() {
         }
         if !is_homebrew_service_active() {
             let _ = name_agent();
+            let _ = convert_old_off_agent();
         }
         if !dev() {
             let _ = crate::daemon::socket_path().map(|s| docker_socket_fallback(&s));
@@ -174,7 +175,7 @@ fn first_step(name: &str) -> io::Result<()> {
     match name {
         "context" => crate::daemon::socket_path().map_err(step("finding the engine's socket")).and_then(|s| context(&s).map_err(step("adding the kiri docker context"))),
         "commands" => bundle_contents().map_or(Ok(()), |c| bundled_cli(&c).map_err(step("setting up the kiri and docker commands"))),
-        "login" => agent().map(drop).map_err(step("starting the engine at login")),
+        "login" => agent_with_default(false).map(drop).map_err(step("starting the engine at login")),
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("no setup step {name}"))),
     }
 }
@@ -259,7 +260,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
         if is_homebrew_service_active() && !plist.is_file() {
             println!("kiri daemon is managed by brew services ({HOMEBREW_AGENT})");
         } else {
-            println!("kiri daemon starts at login ({})", plist.display());
+            let off = std::fs::read_to_string(&plist).ok().and_then(|x| plist_run_at_load(&x)) == Some(false);
+            if off {
+                println!("kiri daemon is installed but does not start at sign-in ({})", plist.display());
+            } else {
+                println!("kiri daemon starts at login ({})", plist.display());
+            }
         }
     }
     match builder() {
@@ -756,46 +762,263 @@ fn docker_socket_fallback(ours: &Path) -> String {
             format!("{DOCKER_SOCK} is another engine's ({t}) and stays so; DOCKER_HOST=unix://{} points a tool at Kiri", ours.display())
         }
         Endpoint::Free => match testcontainers(ours, true) {
-            Ok(true) => format!("{DOCKER_SOCK} is not Kiri's yet (`kiri setup --docker-socket` asks for the password); Testcontainers finds Kiri through ~/.testcontainers.properties"),
+            Ok(true) => format!("{DOCKER_SOCK} is not Kiri's yet (`kiri setup --docker-socket` asks for the password); Testcontainers (Java, Go, Node, .NET) finds Kiri through ~/.testcontainers.properties"),
             _ => format!("{DOCKER_SOCK} is not Kiri's yet (`kiri setup --docker-socket` asks for the password); until then DOCKER_HOST=unix://{} points a tool at Kiri", ours.display()),
         },
     }
 }
 
-/// The first line of the `~/.testcontainers.properties` Kiri writes: only a
-/// file that starts with it is Kiri's to change or remove.
+/// The marker comment Kiri writes directly above its `docker.host=` entry in
+/// `~/.testcontainers.properties`. Only that marked entry is managed by Kiri;
+/// any other user or Testcontainers keys in the file are preserved untouched.
 const TESTCONTAINERS_MARK: &str = "# Written by Kiri while /var/run/docker.sock is not Kiri's (kiri setup --uninstall removes it)";
 
-fn testcontainers_text(ours: &Path) -> String {
-    format!("{TESTCONTAINERS_MARK}\ndocker.host=unix://{}\n", ours.display())
+fn testcontainers_host_line(ours: &Path) -> String {
+    format!("docker.host=unix://{}", ours.display())
 }
 
-/// Writes (`on`) or removes Kiri's `~/.testcontainers.properties`. A file
-/// the user (or Testcontainers itself) wrote is never touched. True when
-/// Kiri's file is there afterwards.
+fn testcontainers_text(ours: &Path) -> String {
+    format!("{TESTCONTAINERS_MARK}\n{}\n", testcontainers_host_line(ours))
+}
+
+/// Writes (`on`) or removes Kiri's marked `docker.host=` entry in
+/// `~/.testcontainers.properties` while preserving other user keys. User-owned
+/// `docker.host=` or `tc.host=` settings are never overwritten. True when Kiri's
+/// entry is present afterwards.
 fn testcontainers(ours: &Path, on: bool) -> io::Result<bool> {
     testcontainers_at(&home()?.join(".testcontainers.properties"), ours, on)
 }
 
+/// Unescapes a Java `.properties` key token (handling `\.`, `\=`, `\:`, `\ `,
+/// and `\uXXXX` Unicode escapes) and returns `(unescaped_key, value)`.
+fn parse_java_prop(logical_line: &str) -> Option<(String, &str)> {
+    let trimmed = logical_line.trim_start_matches([' ', '\t', '\x0c']);
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut key = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 < bytes.len() {
+                if bytes[i + 1] == b'u' && i + 6 <= bytes.len() {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6])
+                        && let Ok(code) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        key.push(ch);
+                        i += 6;
+                        continue;
+                    }
+                }
+                key.push(bytes[i + 1] as char);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(b, b'=' | b':' | b' ' | b'\t' | b'\x0c') {
+            break;
+        }
+        key.push(b as char);
+        i += 1;
+    }
+    if key.is_empty() {
+        return None;
+    }
+    let rest = &trimmed[i..];
+    let after_ws = rest.trim_start_matches([' ', '\t', '\x0c']);
+    let after_sep = after_ws
+        .strip_prefix('=')
+        .or_else(|| after_ws.strip_prefix(':'))
+        .unwrap_or(after_ws);
+    Some((key, after_sep.trim_start_matches([' ', '\t', '\x0c']).trim_end()))
+}
+
+fn prop_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    parse_java_prop(line).filter(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn is_prop_key(line: &str, key: &str) -> bool {
+    prop_value(line, key).is_some()
+}
+
+/// True when `line` ends with an odd number of backslashes (Java `.properties`
+/// line continuation into the following physical line).
+fn has_java_line_continuation(line: &str) -> bool {
+    let trailing = line.bytes().rev().take_while(|&b| b == b'\\').count();
+    trailing % 2 == 1
+}
+
+/// True when `line` is a Kiri-owned `docker.host` property value (so a line
+/// that the user edited to point at another engine under Kiri's comment is
+/// treated as user-owned and never overwritten or removed).
+fn is_kiri_managed_host_line(line: &str, ours: &Path) -> bool {
+    let Some(val) = prop_value(line, "docker.host") else {
+        return false;
+    };
+    let Some(path) = val.strip_prefix("unix://") else {
+        return false;
+    };
+    if Path::new(path) == ours {
+        return true;
+    }
+    let flavor_suffix = format!("/{}/run/docker.sock", crate::flavor::STATE);
+    path == "/run/kiri/docker.sock"
+        || path.ends_with("/.kiri/run/docker.sock")
+        || path.ends_with(&flavor_suffix)
+}
+
+fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    // Follow symlinks so a dotfiles symlink is preserved and its target is
+    // updated atomically rather than replaced with a regular file.
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)?,
+        _ => path.to_path_buf(),
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&target).map(|m| m.mode() & 0o7777).unwrap_or(0o600)
+    };
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        target.file_name().and_then(|n| n.to_str()).unwrap_or("kiri"),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    let mut f = opts.open(&tmp)?;
+    use std::io::Write;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.flush()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Apply exact mode regardless of process umask.
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn testcontainers_at(path: &Path, ours: &Path, on: bool) -> io::Result<bool> {
+    let host_line = testcontainers_host_line(ours);
     let ours_text = testcontainers_text(ours);
     match std::fs::read_to_string(path) {
-        // Only exactly what Kiri wrote: Testcontainers adds keys of its own.
-        Ok(text) if text.starts_with(TESTCONTAINERS_MARK) && text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).all(|l| l.starts_with("docker.host=")) => {
-            if on {
-                if text != ours_text {
-                    std::fs::write(path, ours_text)?;
+        Ok(text) => {
+            let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let lines: Vec<&str> = text.lines().collect();
+            let mut found_kiri_block = false;
+            let mut has_user_host = false;
+            // Pass 1: locate Kiri's marked block(s) and check for any user-owned
+            // `docker.host` or `tc.host` anywhere in the file (handling Java
+            // escaped keys and backslash line continuations).
+            let mut i = 0;
+            while i < lines.len() {
+                if lines[i] == TESTCONTAINERS_MARK {
+                    let next_is_kiri_host = lines.get(i + 1).is_some_and(|l| is_kiri_managed_host_line(l, ours));
+                    found_kiri_block = true;
+                    i += if next_is_kiri_host { 2 } else { 1 };
+                    continue;
                 }
-                Ok(true)
-            } else {
-                std::fs::remove_file(path)?;
-                Ok(false)
+                // Join Java backslash-continued physical lines into one logical line.
+                let trimmed = lines[i].trim_start_matches([' ', '\t', '\x0c']);
+                if trimmed.starts_with('#') || trimmed.starts_with('!') || trimmed.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                let mut logical = String::new();
+                loop {
+                    let cur = if logical.is_empty() { lines[i] } else { lines[i].trim_start_matches([' ', '\t', '\x0c']) };
+                    if has_java_line_continuation(cur) {
+                        logical.push_str(&cur[..cur.len() - 1]);
+                        i += 1;
+                        if i >= lines.len() {
+                            break;
+                        }
+                    } else {
+                        logical.push_str(cur);
+                        i += 1;
+                        break;
+                    }
+                }
+                if is_prop_key(&logical, "docker.host") || is_prop_key(&logical, "tc.host") {
+                    has_user_host = true;
+                }
             }
+
+            // If the user has their own `docker.host` or `tc.host`, ensure any
+            // previously written Kiri block is removed so Kiri never overrides
+            // the user's setting (Java Properties is last-value-wins).
+            let keep_kiri = on && !has_user_host;
+            let mut out: Vec<String> = Vec::with_capacity(lines.len() + 2);
+            let mut emitted_kiri_block = false;
+            let mut i = 0;
+            while i < lines.len() {
+                if lines[i] == TESTCONTAINERS_MARK {
+                    let next_is_kiri_host = lines.get(i + 1).is_some_and(|l| is_kiri_managed_host_line(l, ours));
+                    if keep_kiri && !emitted_kiri_block {
+                        out.push(TESTCONTAINERS_MARK.to_owned());
+                        out.push(host_line.clone());
+                        emitted_kiri_block = true;
+                    }
+                    i += if next_is_kiri_host { 2 } else { 1 };
+                    continue;
+                }
+                out.push(lines[i].to_owned());
+                i += 1;
+            }
+            if keep_kiri && !emitted_kiri_block {
+                out.push(TESTCONTAINERS_MARK.to_owned());
+                out.push(host_line);
+                emitted_kiri_block = true;
+            }
+            if !found_kiri_block && !emitted_kiri_block {
+                return Ok(false);
+            }
+            if !emitted_kiri_block && out.iter().all(|l| l.trim().is_empty()) {
+                if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    write_atomic(path, "")?;
+                } else {
+                    std::fs::remove_file(path)?;
+                }
+                return Ok(false);
+            }
+            let mut next = out.join(eol);
+            if !next.is_empty() {
+                next.push_str(eol);
+            }
+            if next != text {
+                write_atomic(path, &next)?;
+            }
+            Ok(emitted_kiri_block)
         }
-        Ok(_) => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if on {
-                std::fs::write(path, ours_text)?;
+                write_atomic(path, &ours_text)?;
             }
             Ok(on)
         }
@@ -993,15 +1216,22 @@ pub fn use_context(name: &str) -> io::Result<()> {
     crate::dockerctx::switch(&dir, &context_dir(name)?, name, CONTEXT.get(), crate::flavor::APP.get(), &host)
 }
 
+fn is_kiri_app_bundle_path(target: &Path) -> bool {
+    target.components().any(|c| {
+        let Some(name) = c.as_os_str().to_str() else {
+            return false;
+        };
+        name == "Kiri.app" || (name.starts_with("Kiri ") && name.ends_with(".app"))
+    })
+}
+
 fn is_kiri_forge_target(target: &Path, state_dir: Option<&Path>) -> bool {
-    let s = target.to_string_lossy();
-    s.ends_with("/MacOS/kiri")
-        || s.contains("Kiri.app")
-        || s.contains("Kiri Dev.app")
-        || state_dir.is_some_and(|st| target.starts_with(st))
+    is_kiri_app_bundle_path(target) || state_dir.is_some_and(|st| target.starts_with(st))
 }
 
 const FORGE_CLI_NAMES: &[&str] = &["kiri-forge", "kfg"];
+const BOX_CLI_NAMES: &[&str] = &["kbx"];
+const CRED_HELPER_NAMES: &[&str] = &["docker-credential-osxkeychain"];
 
 fn ensure_forge_cli_link_one(ours: &Path, name: &str, app_kiri: &Path, state_dir: Option<&Path>) {
     let forge_link = ours.join(name);
@@ -1030,6 +1260,53 @@ fn ensure_forge_cli_link(ours: &Path, app_kiri: &Path, state_dir: Option<&Path>)
     }
 }
 
+fn ensure_box_cli_link(ours: &Path, app_kiri: &Path, state_dir: Option<&Path>) {
+    for &name in BOX_CLI_NAMES {
+        ensure_forge_cli_link_one(ours, name, app_kiri, state_dir);
+    }
+}
+
+fn ensure_cred_helper_link(ours: &Path, app_kiri: &Path, state_dir: Option<&Path>) {
+    for &name in CRED_HELPER_NAMES {
+        ensure_forge_cli_link_one(ours, name, app_kiri, state_dir);
+    }
+}
+
+fn ensure_cred_helper_installed_in(ours: &Path, exe: &Path, state_dir: Option<&Path>) {
+    if !ours.is_absolute() || !exe.is_absolute() {
+        return;
+    }
+    let link = ours.join("docker-credential-osxkeychain");
+    if link.metadata().is_ok() {
+        return;
+    }
+    if std::fs::create_dir_all(ours).is_err() {
+        return;
+    }
+    ensure_cred_helper_link(ours, exe, state_dir);
+}
+
+/// Self-heals `~/.kiri/bin/docker-credential-osxkeychain` when missing or
+/// dangling (for example after a headless `brew services start kiri` install
+/// or a moved `Kiri.app`), without ever touching an existing working helper or
+/// running from non-bundle source/test binaries (#1450, #1702).
+pub(crate) fn ensure_cred_helper_installed() {
+    let Ok(ours) = bin_dir() else { return };
+    if !ours.is_absolute() || ours.join("docker-credential-osxkeychain").metadata().is_ok() {
+        return;
+    }
+    let Some(contents) = bundle_contents() else { return };
+    let exe = contents.join("MacOS/kiri");
+    if !exe.is_absolute() || !exe.is_file() {
+        return;
+    }
+    let state = home()
+        .ok()
+        .filter(|h| h.is_absolute())
+        .map(|h| h.join(crate::flavor::STATE.get()));
+    ensure_cred_helper_installed_in(&ours, &exe, state.as_deref());
+}
+
 /// Links `kiri` and the app's `docker` into `~/.kiri/bin`, puts that
 /// directory on PATH, links Kiri's Compose and buildx plugins into
 /// `~/.docker/cli-plugins` only where no plugin of that name is already found,
@@ -1048,6 +1325,8 @@ fn bundled_cli(contents: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(&app_kiri, &kiri)?;
     let state = home().ok().map(|h| h.join(crate::flavor::STATE.get()));
     ensure_forge_cli_link(&ours, &app_kiri, state.as_deref());
+    ensure_box_cli_link(&ours, &app_kiri, state.as_deref());
+    ensure_cred_helper_link(&ours, &app_kiri, state.as_deref());
     let brew_linked = !dev() && homebrew_links_this_app(&app_kiri);
     // Kiri Dev's commands are run by path: ~/.kiri-dev/bin/kiri.
     // When Homebrew's cask `binary` stanza already links `kiri` on PATH to
@@ -1056,6 +1335,14 @@ fn bundled_cli(contents: &Path) -> io::Result<()> {
         let h = home()?;
         shell_path_once(&h, &zdotdir(&h))?;
         system_link(&kiri, &app_kiri);
+    }
+    // Link `/usr/local/bin/docker-credential-osxkeychain` when `/usr/local/bin`
+    // is writable and not Homebrew's own prefix for this app, so already-open
+    // terminals and non-login IDE/agent shells find the helper immediately
+    // without touching any existing helper (#1450, #1702).
+    if !dev() && !homebrew_links_app_in(&[PathBuf::from(SYSTEM_LINK)], &app_kiri) {
+        system_link_cred_helper(&ours.join("docker-credential-osxkeychain"), &app_kiri);
+        system_link_box(&ours.join("kbx"), &app_kiri);
     }
     let mut bin = contents.join("Resources/bin");
     if !bin.join("docker").is_file() {
@@ -1251,10 +1538,21 @@ fn clean_kiri_plugin_dirs_in_config(config_path: &Path, our_plugins: Option<&Pat
     Ok(remaining)
 }
 
+/// True only when `path` is a symbolic link whose target is confirmed missing
+/// (`NotFound`). Permission errors, symlink loops (`ELOOP`), regular files,
+/// directories, and live symlinks all return false so Kiri never replaces an
+/// ambiguous or live external plugin.
+fn is_confirmed_dangling_symlink(path: &Path, meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink() && matches!(path.try_exists(), Ok(false))
+}
+
 /// Removes any Kiri entry left in `cliPluginsExtraDirs` by an earlier setup,
 /// then links each plugin Kiri ships into `docker_dir/cli-plugins` only when
-/// the Docker CLI would find no plugin of that name. An existing non-Kiri
-/// plugin is left untouched and reported in one plain line.
+/// the Docker CLI would find no live plugin of that name. A confirmed dangling
+/// symlink (e.g. left behind after uninstalling OrbStack or Docker Desktop) is
+/// replaced or removed to yield to a live external plugin, while any live
+/// external plugin, regular file, or ambiguous entry is left untouched and
+/// reported in one plain line.
 fn setup_cli_plugins_in(
     docker_dir: &Path,
     plugins_src: &Path,
@@ -1273,20 +1571,22 @@ fn setup_cli_plugins_in(
         }
         let dst = user_plugins_dir.join(name);
 
-        let existing_kiri_target = match std::fs::symlink_metadata(&dst) {
+        let (existing_kiri_target, existing_dangling) = match std::fs::symlink_metadata(&dst) {
             Ok(meta) => {
                 if meta.file_type().is_symlink()
                     && let Ok(target) = std::fs::read_link(&dst)
                     && is_kiri_plugin_target(&dst, &target, Some(plugins_src), extra_kiri_dirs)
                 {
-                    Some(target)
+                    (Some(target), false)
+                } else if is_confirmed_dangling_symlink(&dst, &meta) {
+                    (None, true)
                 } else {
                     let origin = plugin_origin(&dst);
                     writeln!(out, "{name}: keeping existing plugin ({})", origin.display())?;
                     continue;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, false),
             Err(e) => return Err(e),
         };
 
@@ -1307,7 +1607,7 @@ fn setup_cli_plugins_in(
                 true
             });
         if let Some(existing) = found_elsewhere {
-            if existing_kiri_target.is_some() {
+            if existing_kiri_target.is_some() || existing_dangling {
                 std::fs::remove_file(&dst)?;
             }
             let origin = plugin_origin(&existing);
@@ -1422,6 +1722,79 @@ fn kiri_link(target: &Path) -> bool {
 /// Whether `/usr/local/bin/kiri` is the link system_link() makes.
 fn system_link_is_ours() -> bool {
     bin_dir().is_ok_and(|b| std::fs::read_link(SYSTEM_LINK).is_ok_and(|t| t == b.join("kiri")))
+}
+
+/// `/usr/local/bin/docker-credential-osxkeychain`, linked best-effort when
+/// `/usr/local/bin` is writable and no non-Kiri helper is already there, so
+/// already-open terminals and non-login shells find Kiri's built-in helper
+/// before a new shell loads `~/.kiri/bin` (#1450, #1702).
+const SYSTEM_CRED_HELPER_LINK: &str = "/usr/local/bin/docker-credential-osxkeychain";
+
+fn system_link_cred_helper(helper: &Path, app_kiri: &Path) {
+    system_link_cred_helper_at(Path::new(SYSTEM_CRED_HELPER_LINK), helper, app_kiri);
+}
+
+fn system_link_cred_helper_at(link: &Path, helper: &Path, app_kiri: &Path) {
+    if homebrew_links_app_in(&[link.to_path_buf()], app_kiri) {
+        return;
+    }
+    // Only install when absent or replace a stale Kiri-owned symlink; preserve
+    // external symlinks (even if dangling, e.g. temporarily unavailable Homebrew)
+    // and regular files.
+    let replace = match std::fs::read_link(link) {
+        Ok(target) => target != helper && kiri_cred_helper_target(&target),
+        Err(_) => link.symlink_metadata().is_err(),
+    };
+    if replace {
+        let _ = std::fs::remove_file(link);
+        let _ = std::os::unix::fs::symlink(helper, link);
+    }
+}
+
+fn kiri_cred_helper_target(target: &Path) -> bool {
+    let t = target.to_string_lossy();
+    let state_bin = format!("/{}/bin/", crate::flavor::STATE.get());
+    is_kiri_app_bundle_path(target)
+        || (t.ends_with("/docker-credential-osxkeychain")
+            && (t.contains("/.kiri/bin/") || t.contains(&state_bin)))
+}
+
+fn system_cred_helper_link_is_ours() -> bool {
+    bin_dir().is_ok_and(|b| {
+        std::fs::read_link(SYSTEM_CRED_HELPER_LINK)
+            .is_ok_and(|t| t == b.join("docker-credential-osxkeychain"))
+    })
+}
+
+const SYSTEM_BOX_LINK: &str = "/usr/local/bin/kbx";
+
+fn system_link_box(kbx: &Path, app_kiri: &Path) {
+    system_link_box_at(Path::new(SYSTEM_BOX_LINK), kbx, app_kiri);
+}
+
+fn system_link_box_at(link: &Path, kbx: &Path, app_kiri: &Path) {
+    if homebrew_links_app_in(&[link.to_path_buf()], app_kiri) {
+        return;
+    }
+    let replace = match std::fs::read_link(link) {
+        Ok(target) => target != kbx && kiri_box_target(&target),
+        Err(_) => link.symlink_metadata().is_err(),
+    };
+    if replace {
+        let _ = std::fs::remove_file(link);
+        let _ = std::os::unix::fs::symlink(kbx, link);
+    }
+}
+
+fn kiri_box_target(target: &Path) -> bool {
+    let t = target.to_string_lossy();
+    let state_bin = format!("/{}/bin/", crate::flavor::STATE.get());
+    is_kiri_app_bundle_path(target)
+        || (t.ends_with("/kbx") && (t.contains("/.kiri/bin/") || t.contains(&state_bin)))
+}
+
+fn system_box_link_is_ours() -> bool {
+    bin_dir().is_ok_and(|b| std::fs::read_link(SYSTEM_BOX_LINK).is_ok_and(|t| t == b.join("kbx")))
 }
 
 /// Every other process running this app's `kiri` binary, asked to quit,
@@ -1726,11 +2099,22 @@ fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// KeepAlive for a LaunchAgent that starts at sign-in: restarted after a crash,
+/// never after a clean exit. launchd.plist(5): `SuccessfulExit` implies
+/// RunAtLoad true, so this must not be used while RunAtLoad is false.
+const KEEP_ALIVE_ON: &str = "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>";
+/// KeepAlive for a LaunchAgent that must not start at sign-in (Off): restarted
+/// after a crash only, and RunAtLoad false is honoured.
+const KEEP_ALIVE_OFF: &str = "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>";
+
 /// A LaunchAgent for `kiri daemon`: started at login when `run_at_load` is
-/// true, restarted if it crashes, never restarted after a clean exit.
+/// true, restarted if it crashes, never restarted after a clean exit. When
+/// `run_at_load` is false the job is not started at load (KeepAlive then only
+/// covers crashes, as `SuccessfulExit` would force RunAtLoad on).
 pub(crate) fn agent_plist_xml(exe: &Path, log: &Path, run_at_load: bool) -> String {
     let esc = |p: &Path| p.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;");
     let run = if run_at_load { "true" } else { "false" };
+    let keep = if run_at_load { KEEP_ALIVE_ON } else { KEEP_ALIVE_OFF };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1740,7 +2124,7 @@ pub(crate) fn agent_plist_xml(exe: &Path, log: &Path, run_at_load: bool) -> Stri
   <key>AssociatedBundleIdentifiers</key><array><string>{APP_ID}</string></array>
   <key>ProgramArguments</key><array><string>{}</string><string>daemon</string></array>
   <key>RunAtLoad</key><{run}/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  {keep}
   <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>{}</string>
   <key>StandardErrorPath</key><string>{}</string>
@@ -1753,6 +2137,16 @@ pub(crate) fn agent_plist_xml(exe: &Path, log: &Path, run_at_load: bool) -> Stri
     )
 }
 
+/// The LaunchAgent plist to write for `exe`: it keeps `RunAtLoad` from the
+/// plist already on disk (`existing`), so setting the login step up again does
+/// not undo a person's choice, and uses `default_run_at_load` when there is no
+/// readable plist yet (`false` on first launch so closing before the welcome
+/// choice never enables sign-in startup, `true` for explicit `kiri setup`).
+pub(crate) fn agent_plist_for(exe: &Path, log: &Path, existing: Option<&str>, default_run_at_load: bool) -> String {
+    let run_at_load = existing.and_then(plist_run_at_load).unwrap_or(default_run_at_load);
+    agent_plist_xml(exe, log, run_at_load)
+}
+
 /// Reads `<key>RunAtLoad</key>` from a LaunchAgent plist.
 pub(crate) fn plist_run_at_load(xml: &str) -> Option<bool> {
     let rest = xml.split_once("<key>RunAtLoad</key>")?.1.trim_start();
@@ -1763,6 +2157,31 @@ pub(crate) fn plist_run_at_load(xml: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Flips RunAtLoad in Kiri's own LaunchAgent plist and rewrites its KeepAlive
+/// dict to match (`SuccessfulExit false` when on, `Crashed true` when off), so
+/// an Off is honoured at load, including for plists older versions wrote with
+/// `SuccessfulExit false` beside RunAtLoad false. A KeepAlive that is neither
+/// of those dicts is left alone.
+pub(crate) fn set_agent_plist_run_at_load(xml: &str, on: bool) -> Option<String> {
+    let flipped = set_plist_run_at_load(xml, on)?;
+    let key = "<key>KeepAlive</key>";
+    let Some(k) = flipped.find(key) else { return Some(flipped) };
+    let start = k + key.len();
+    let rest = &flipped[start..];
+    let dict_at = start + (rest.len() - rest.trim_start().len());
+    if !flipped[dict_at..].starts_with("<dict>") {
+        return Some(flipped);
+    }
+    let Some(len) = flipped[dict_at..].find("</dict>") else { return Some(flipped) };
+    let end = dict_at + len + "</dict>".len();
+    let body = &flipped[dict_at..end];
+    if !body.contains("<key>SuccessfulExit</key>") && !body.contains("<key>Crashed</key>") {
+        return Some(flipped);
+    }
+    let keep = if on { KEEP_ALIVE_ON } else { KEEP_ALIVE_OFF };
+    Some(format!("{}{}{}", &flipped[..k], keep, &flipped[end..]))
 }
 
 /// Flips `<key>RunAtLoad</key>` in a LaunchAgent plist between `<true/>` and `<false/>`.
@@ -1861,7 +2280,7 @@ pub fn start_at_login() -> bool {
 /// Updates `RunAtLoad` in `path` (or writes a valid LaunchAgent plist when missing).
 pub(crate) fn set_start_at_login_at(path: &Path, exe: &Path, log: &Path, on: bool) -> io::Result<()> {
     if let Ok(xml) = std::fs::read_to_string(path)
-        && let Some(updated) = set_plist_run_at_load(&xml, on)
+        && let Some(updated) = set_agent_plist_run_at_load(&xml, on)
     {
         return std::fs::write(path, updated);
     }
@@ -1928,8 +2347,10 @@ fn kickstart_or_bootstrap(job: &str, plist_path: &Path) -> io::Result<bool> {
     if !plist_path.is_file() {
         return Ok(false);
     }
-    // Not loaded: bootstrap it, then kickstart it (when RunAtLoad is false,
-    // bootstrap loads the job without starting it).
+    // Not loaded: bootstrap it, then kickstart it. Bootstrap starts the job
+    // when RunAtLoad is true; with RunAtLoad false (and a KeepAlive that does
+    // not imply it, see KEEP_ALIVE_OFF) it only loads it, so the kickstart is
+    // what starts it.
     let loaded = Command::new("/bin/launchctl")
         .args(["bootstrap", &format!("gui/{}", uid())])
         .arg(plist_path)
@@ -1950,7 +2371,15 @@ fn kickstart_or_bootstrap(job: &str, plist_path: &Path) -> io::Result<bool> {
 
 /// A LaunchAgent for `kiri daemon`: started at login, restarted if it
 /// crashes, never restarted after a clean exit.
+fn agent_plist_from_disk(exe: &Path, log: &Path, path: &Path, default_run_at_load: bool) -> String {
+    agent_plist_for(exe, log, std::fs::read_to_string(path).ok().as_deref(), default_run_at_load)
+}
+
 fn agent() -> io::Result<PathBuf> {
+    agent_with_default(true)
+}
+
+fn agent_with_default(default_run_at_load: bool) -> io::Result<PathBuf> {
     let h = home()?;
     let exe = persisted_exe()?;
     if let AgentSelection::Homebrew(brew_plist) = select_login_agent(&h, &exe, dev(), launchctl_job_loaded) {
@@ -1969,8 +2398,9 @@ fn agent() -> io::Result<PathBuf> {
         return Ok(brew_plist);
     }
     let log = h.join(crate::flavor::STATE.get()).join("daemon.log");
-    let plist = agent_plist_xml(&exe, &log, true);
     let path = agent_plist()?;
+    // Keep a person's choice: an existing plist's RunAtLoad survives this rewrite.
+    let plist = agent_plist_from_disk(&exe, &log, &path, default_run_at_load);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -1993,7 +2423,23 @@ fn agent() -> io::Result<PathBuf> {
     if !ok {
         return Err(io::Error::other(format!("launchctl could not load {}", path.display())));
     }
+    // With RunAtLoad false (Off) bootstrap only loads the job, so start it:
+    // a running engine stopped by the bootout above must come back. Without
+    // -k, kickstart leaves a job that RunAtLoad already started alone.
+    kickstart_agent("/bin/launchctl", &format!("gui/{}/{AGENT}", uid()))?;
     Ok(path)
+}
+
+fn kickstart_agent(launchctl: &str, job: &str) -> io::Result<()> {
+    let status = Command::new(launchctl)
+        .args(["kickstart", job])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("launchctl could not start {job}: {status}")));
+    }
+    Ok(())
 }
 
 /// Starts the engine through the LaunchAgent, loading it first if launchd
@@ -2047,6 +2493,32 @@ fn agent_runs_this() -> io::Result<bool> {
     let exe = std::env::current_exe().map(|e| e.canonicalize().unwrap_or(e))?;
     let xml = std::fs::read_to_string(agent_plist()?)?;
     Ok(plist_runs_exe(&xml, &exe))
+}
+
+/// An Off plist an older Kiri wrote has RunAtLoad false beside KeepAlive
+/// `SuccessfulExit false`, which launchd reads as RunAtLoad true. Returns the
+/// plist with the KeepAlive that honours the Off, or None when there is
+/// nothing to change (On, no readable RunAtLoad, or already converted).
+pub(crate) fn converted_old_off_plist(xml: &str) -> Option<String> {
+    if plist_run_at_load(xml) != Some(false) {
+        return None;
+    }
+    set_agent_plist_run_at_load(xml, false).filter(|new| new != xml)
+}
+
+/// Rewrites an old-style Off plist on disk (see `converted_old_off_plist`).
+/// launchd reads it at the next sign-in, so the running daemon is left alone.
+fn convert_old_off_agent() -> io::Result<()> {
+    let path = agent_plist()?;
+    let xml = match std::fs::read_to_string(&path) {
+        Ok(x) => x,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match converted_old_off_plist(&xml) {
+        Some(new) => std::fs::write(&path, new),
+        None => Ok(()),
+    }
 }
 
 /// Adds the app's name to a LaunchAgent written by an older Kiri. launchd
@@ -2119,10 +2591,16 @@ fn uninstall() -> io::Result<()> {
     if !dev() && system_link_is_ours() {
         let _ = std::fs::remove_file(SYSTEM_LINK);
     }
+    if !dev() && system_cred_helper_link_is_ours() {
+        let _ = std::fs::remove_file(SYSTEM_CRED_HELPER_LINK);
+    }
+    if !dev() && system_box_link_is_ours() {
+        let _ = std::fs::remove_file(SYSTEM_BOX_LINK);
+    }
     let _ = std::fs::remove_file(bin_dir()?.join("docker"));
     let _ = std::fs::remove_file(bin_dir()?.join("kiri"));
     let state = home().ok().map(|h| h.join(crate::flavor::STATE.get()));
-    for &name in FORGE_CLI_NAMES {
+    for &name in FORGE_CLI_NAMES.iter().chain(BOX_CLI_NAMES.iter()).chain(CRED_HELPER_NAMES.iter()) {
         let forge_link = bin_dir()?.join(name);
         if let Ok(meta) = std::fs::symlink_metadata(&forge_link)
             && meta.file_type().is_symlink()
@@ -2239,18 +2717,90 @@ mod tests {
         let d = scratch("tc");
         let path = d.join(".testcontainers.properties");
         let ours = std::path::Path::new("/Users/me/.kiri/run/docker.sock");
+        let moved = std::path::Path::new("/Users/me/.kiri-alt/run/docker.sock");
         assert!(super::testcontainers_at(&path, ours, true).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), super::testcontainers_text(ours));
         assert!(std::fs::read_to_string(&path).unwrap().contains("docker.host=unix:///Users/me/.kiri/run/docker.sock\n"));
         assert!(!super::testcontainers_at(&path, ours, false).unwrap());
         assert!(!path.exists());
-        // The user's own file, or one Testcontainers has added to, stays.
-        for text in ["docker.host=tcp://remote:2375\n", &format!("{}testcontainers.reuse.enable=true\n", super::testcontainers_text(ours))] {
+
+        // Existing user keys (without docker.host/tc.host) are preserved when adding, updating, and removing Kiri's block.
+        std::fs::write(&path, "testcontainers.reuse.enable=true\nryuk.container.timeout=30\n").unwrap();
+        assert!(super::testcontainers_at(&path, ours, true).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("testcontainers.reuse.enable=true\nryuk.container.timeout=30\n{}", super::testcontainers_text(ours))
+        );
+        assert!(super::testcontainers_at(&path, moved, true).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("testcontainers.reuse.enable=true\nryuk.container.timeout=30\n{}", super::testcontainers_text(moved))
+        );
+        assert!(!super::testcontainers_at(&path, moved, false).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "testcontainers.reuse.enable=true\nryuk.container.timeout=30\n");
+
+        // User-owned docker.host or tc.host settings (including whitespace-separated,
+        // escaped, and backslash-continued Java properties) are never overwritten,
+        // and any stale Kiri block is removed so Kiri never wins Java's last-value-wins rule.
+        for text in [
+            "docker.host=tcp://remote:2375\n",
+            "docker.host = tcp://remote:2375\n",
+            "docker.host tcp://remote:2375\n",
+            "docker\\.host=tcp://remote:2375\n",
+            "docker\\u002ehost=tcp://remote:2375\n",
+            "docker.\\\n  host=tcp://remote:2375\n",
+            "tc.host:tcp://remote:2375\n",
+            "tc.host\ttcp://remote:2375\n",
+        ] {
             std::fs::write(&path, text).unwrap();
-            assert!(!super::testcontainers_at(&path, ours, true).unwrap());
-            assert!(!super::testcontainers_at(&path, ours, false).unwrap());
+            assert!(!super::testcontainers_at(&path, ours, true).unwrap(), "{text}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
+
+        // Unrelated socket path containing `.kiri-` under Kiri's marker is NOT deleted.
+        std::fs::write(&path, format!("{}\ndocker.host=unix:///tmp/.kiri-custom/docker.sock\n", super::TESTCONTAINERS_MARK)).unwrap();
+        assert!(!super::testcontainers_at(&path, ours, true).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "docker.host=unix:///tmp/.kiri-custom/docker.sock\n");
+
+        // Existing file permissions (0600) and symlinks are preserved across updates.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let target = d.join("dotfiles-tc.properties");
+            std::fs::write(&target, "testcontainers.reuse.enable=true\n").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = d.join("link-tc.properties");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(super::testcontainers_at(&link, ours, true).unwrap());
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "symlink must stay a symlink");
+            assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o777, 0o600, "0600 permissions must be preserved");
+            assert!(std::fs::read_to_string(&target).unwrap().contains(&super::testcontainers_host_line(ours)));
+
+            // Disabling when Kiri's block is the only content clears the target
+            // while preserving the symlink itself.
+            std::fs::write(&target, super::testcontainers_text(ours)).unwrap();
+            assert!(!super::testcontainers_at(&link, ours, false).unwrap());
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "symlink must survive uninstall");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "", "symlink target must be cleared");
+        }
+
+        // User line ABOVE Kiri's block causes Kiri's block to be removed so user wins.
+        std::fs::write(&path, format!("docker.host=tcp://mine:2375\n{}", super::testcontainers_text(ours))).unwrap();
+        assert!(!super::testcontainers_at(&path, ours, true).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "docker.host=tcp://mine:2375\n");
+
+        // User-edited non-Kiri endpoint directly under Kiri's marker is preserved (not deleted/overwritten).
+        std::fs::write(&path, format!("{}\ndocker.host=tcp://custom:2375\n", super::TESTCONTAINERS_MARK)).unwrap();
+        assert!(!super::testcontainers_at(&path, ours, true).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "docker.host=tcp://custom:2375\n");
+
+        // CRLF line endings are preserved when editing an existing file.
+        std::fs::write(&path, "testcontainers.reuse.enable=true\r\n").unwrap();
+        assert!(super::testcontainers_at(&path, ours, true).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("testcontainers.reuse.enable=true\r\n{}\r\n{}\r\n", super::TESTCONTAINERS_MARK, super::testcontainers_host_line(ours))
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2475,6 +3025,154 @@ mod tests {
     }
 
     #[test]
+    fn kickstart_reports_failure_after_bootstrap() {
+        let job = "gui/501/dev.kiri.daemon";
+        super::kickstart_agent("/usr/bin/true", job).unwrap();
+        assert!(super::kickstart_agent("/usr/bin/false", job).unwrap_err().to_string().contains(job));
+        assert_eq!(super::kickstart_agent("/does/not/exist", job).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// #1055: setting the login step up again (Try again, `kiri setup`, a moved
+    /// app) rewrote the plist with RunAtLoad true, undoing a person's Off.
+    #[test]
+    fn rewriting_the_launch_agent_keeps_run_at_load_off() {
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let off = super::agent_plist_xml(exe, log, false);
+        let moved = std::path::Path::new("/Users/x/Kiri.app/Contents/MacOS/kiri");
+        let again = super::agent_plist_for(moved, log, Some(&off), true);
+        assert_eq!(super::plist_run_at_load(&again), Some(false), "{again}");
+        assert!(again.contains("/Users/x/Kiri.app/Contents/MacOS/kiri"), "the new path is written: {again}");
+        let on = super::agent_plist_xml(exe, log, true);
+        assert_eq!(super::plist_run_at_load(&super::agent_plist_for(exe, log, Some(&on), false)), Some(true));
+        // First launch (default_run_at_load = false) leaves sign-in Off until chosen.
+        assert_eq!(super::plist_run_at_load(&super::agent_plist_for(exe, log, None, false)), Some(false));
+        assert_eq!(super::plist_run_at_load(&super::agent_plist_for(exe, log, Some("garbage"), false)), Some(false));
+        // Explicit `kiri setup` (default_run_at_load = true) starts at sign-in when no plist exists.
+        assert_eq!(super::plist_run_at_load(&super::agent_plist_for(exe, log, None, true)), Some(true));
+        assert_eq!(super::plist_run_at_load(&super::agent_plist_for(exe, log, Some("garbage"), true)), Some(true));
+    }
+
+    /// #1055: launchd.plist(5) says KeepAlive `SuccessfulExit` implies RunAtLoad
+    /// true, so an Off plist must not carry it or it still starts at sign-in.
+    fn keep_alive(xml: &str) -> String {
+        let at = xml.find("<key>KeepAlive</key>").expect("KeepAlive");
+        let rest = &xml[at..];
+        rest[..rest.find("</dict>").expect("dict end") + 7].to_string()
+    }
+
+    const OLD_OFF_PLIST: &str = "<plist><dict>\n  <key>RunAtLoad</key><false/>\n  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n  <key>ProcessType</key><string>Interactive</string>\n</dict></plist>\n";
+
+    #[test]
+    fn off_launch_agent_plist_has_no_successful_exit_keep_alive() {
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let off = super::agent_plist_xml(exe, log, false);
+        assert_eq!(super::plist_run_at_load(&off), Some(false));
+        assert!(!off.contains("SuccessfulExit"), "{off}");
+        assert_eq!(keep_alive(&off), "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>");
+        let on = super::agent_plist_xml(exe, log, true);
+        assert_eq!(keep_alive(&on), "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>");
+        assert!(!on.contains("Crashed"), "{on}");
+        assert_eq!(super::plist_run_at_load(&on), Some(true));
+    }
+
+    #[test]
+    fn flipping_an_old_style_launch_agent_plist_to_off_converts_keep_alive() {
+        let off = super::set_agent_plist_run_at_load(OLD_OFF_PLIST, false).unwrap();
+        assert_eq!(super::plist_run_at_load(&off), Some(false), "{off}");
+        assert!(!off.contains("SuccessfulExit"), "{off}");
+        assert_eq!(keep_alive(&off), "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>");
+        assert!(off.contains("<key>ProcessType</key><string>Interactive</string>"), "{off}");
+        // On again, and a second Off, are stable.
+        let on = super::set_agent_plist_run_at_load(&off, true).unwrap();
+        assert_eq!(super::plist_run_at_load(&on), Some(true), "{on}");
+        assert_eq!(keep_alive(&on), "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>");
+        assert_eq!(super::set_agent_plist_run_at_load(&off, false).unwrap(), off);
+    }
+
+    #[test]
+    fn launch_agent_plist_on_off_on_round_trips() {
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let on = super::agent_plist_xml(exe, log, true);
+        let off = super::set_agent_plist_run_at_load(&on, false).unwrap();
+        assert_eq!(off, super::agent_plist_xml(exe, log, false));
+        assert_eq!(super::set_agent_plist_run_at_load(&off, true).unwrap(), on);
+    }
+
+    #[test]
+    fn rewriting_the_launch_agent_converts_an_old_off_plist() {
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let again = super::agent_plist_for(exe, log, Some(OLD_OFF_PLIST), true);
+        assert_eq!(super::plist_run_at_load(&again), Some(false), "{again}");
+        assert!(!again.contains("SuccessfulExit"), "{again}");
+        assert!(again.contains("<key>Crashed</key><true/>"), "{again}");
+        let off = super::agent_plist_xml(exe, log, false);
+        let kept = super::agent_plist_for(exe, log, Some(&off), true);
+        assert_eq!(kept, off);
+    }
+
+    #[test]
+    fn set_start_at_login_at_keeps_keep_alive_in_step_on_disk() {
+        let d = scratch("plist-keepalive");
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = d.join(".kiri/daemon.log");
+        let off_ka = "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>";
+        let on_ka = "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>";
+        for (name, old) in [("fresh", None), ("old-style", Some(OLD_OFF_PLIST))] {
+            let path = d.join(name).join("dev.kiri.daemon.plist");
+            if let Some(x) = old {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, x).unwrap();
+            }
+            for (on, ka) in [(false, off_ka), (true, on_ka), (false, off_ka)] {
+                super::set_start_at_login_at(&path, exe, &log, on).unwrap();
+                let saved = std::fs::read_to_string(&path).unwrap();
+                assert_eq!(super::plist_run_at_load(&saved), Some(on), "{name}: {saved}");
+                assert_eq!(keep_alive(&saved), ka, "{name} on={on}: {saved}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn first_launch_converts_only_an_old_style_off_plist() {
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let new = super::converted_old_off_plist(OLD_OFF_PLIST).expect("converted");
+        assert_eq!(super::plist_run_at_load(&new), Some(false), "{new}");
+        assert_eq!(keep_alive(&new), "<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>");
+        assert!(!new.contains("SuccessfulExit"), "{new}");
+        let on = super::agent_plist_xml(exe, log, true);
+        assert_eq!(super::converted_old_off_plist(&on), None);
+        let off = super::agent_plist_xml(exe, log, false);
+        assert_eq!(super::converted_old_off_plist(&off), None);
+        assert_eq!(super::converted_old_off_plist(&new), None);
+        assert_eq!(super::converted_old_off_plist("garbage"), None);
+    }
+
+    #[test]
+    fn agent_builds_its_plist_from_the_one_on_disk() {
+        let d = scratch("agent-plist-disk");
+        let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
+        let log = std::path::Path::new("/tmp/kiri-daemon.log");
+        let path = d.join("dev.kiri.daemon.plist");
+        // No file on first launch: Off until chosen in welcome.
+        let fresh_first = super::agent_plist_from_disk(exe, log, &path, false);
+        assert_eq!(super::plist_run_at_load(&fresh_first), Some(false));
+        // No file under explicit `kiri setup`: On.
+        let fresh_cli = super::agent_plist_from_disk(exe, log, &path, true);
+        assert_eq!(super::plist_run_at_load(&fresh_cli), Some(true));
+        // Old-style Off on disk: stays Off, with the KeepAlive that honours it.
+        std::fs::write(&path, OLD_OFF_PLIST).unwrap();
+        let kept = super::agent_plist_from_disk(exe, log, &path, true);
+        assert_eq!(kept, super::agent_plist_xml(exe, log, false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn launch_agent_plist_run_at_load_generates_parses_and_toggles() {
         let d = scratch("plist");
         let exe = std::path::Path::new("/Applications/Kiri.app/Contents/MacOS/kiri");
@@ -2489,11 +3187,11 @@ mod tests {
         assert_eq!(super::plist_run_at_load(&xml_off), Some(false));
         assert!(xml_off.contains("<key>RunAtLoad</key><false/>"));
 
-        let flipped_off = super::set_plist_run_at_load(&xml_on, false).unwrap();
+        let flipped_off = super::set_agent_plist_run_at_load(&xml_on, false).unwrap();
         assert_eq!(flipped_off, xml_off);
         assert_eq!(super::plist_run_at_load(&flipped_off), Some(false));
 
-        let flipped_on = super::set_plist_run_at_load(&flipped_off, true).unwrap();
+        let flipped_on = super::set_agent_plist_run_at_load(&flipped_off, true).unwrap();
         assert_eq!(flipped_on, xml_on);
         assert_eq!(super::plist_run_at_load(&flipped_on), Some(true));
 
@@ -2635,6 +3333,129 @@ mod tests {
         super::ensure_forge_cli_link(&ours, &app_kiri, Some(&state));
         assert_eq!(std::fs::read_link(&link).unwrap(), ext);
         assert_eq!(std::fs::read_link(&kfg_link).unwrap(), ext_kfg);
+
+        // Box alias `kbx` installs as multicall symlink and preserves external symlinks.
+        super::ensure_box_cli_link(&ours, &app_kiri, Some(&state));
+        let kbx_link = ours.join("kbx");
+        assert_eq!(std::fs::read_link(&kbx_link).unwrap(), app_kiri);
+        let sys_kbx = d.join("usr-local-bin/kbx");
+        std::fs::create_dir_all(sys_kbx.parent().unwrap()).unwrap();
+        super::system_link_box_at(&sys_kbx, &kbx_link, &app_kiri);
+        assert_eq!(std::fs::read_link(&sys_kbx).unwrap(), kbx_link);
+        let ext_kbx = std::path::PathBuf::from("/opt/homebrew/bin/kbx");
+        std::fs::remove_file(&kbx_link).unwrap();
+        std::os::unix::fs::symlink(&ext_kbx, &kbx_link).unwrap();
+        super::ensure_box_cli_link(&ours, &app_kiri, Some(&state));
+        assert_eq!(std::fs::read_link(&kbx_link).unwrap(), ext_kbx);
+        // External /usr/local/bin/kbx is also preserved untouched.
+        std::fs::remove_file(&sys_kbx).unwrap();
+        std::os::unix::fs::symlink(&ext_kbx, &sys_kbx).unwrap();
+        super::system_link_box_at(&sys_kbx, &kbx_link, &app_kiri);
+        assert_eq!(std::fs::read_link(&sys_kbx).unwrap(), ext_kbx);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ensure_cred_helper_link_installs_multicall_and_preserves_external() {
+        let d = scratch("cred-helper-link");
+        let ours = d.join("bin");
+        let state = d.join(".kiri");
+        let app_kiri = d.join("Applications/Kiri.app/Contents/MacOS/kiri");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(app_kiri.parent().unwrap()).unwrap();
+        std::fs::write(&app_kiri, "").unwrap();
+
+        super::ensure_cred_helper_link(&ours, &app_kiri, Some(&state));
+        let link = ours.join("docker-credential-osxkeychain");
+        assert_eq!(std::fs::read_link(&link).unwrap(), app_kiri);
+
+        // External standalone credential helper symlink (e.g. Homebrew) is preserved.
+        let ext = std::path::PathBuf::from("/opt/homebrew/bin/docker-credential-osxkeychain");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&ext, &link).unwrap();
+        super::ensure_cred_helper_link(&ours, &app_kiri, Some(&state));
+        assert_eq!(std::fs::read_link(&link).unwrap(), ext);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn system_link_cred_helper_installs_heals_and_preserves_external() {
+        let d = scratch("sys-cred-helper");
+        let sys_bin = d.join("usr/local/bin");
+        let ours_bin = d.join(".kiri/bin");
+        let app_kiri = d.join("Applications/Kiri.app/Contents/MacOS/kiri");
+        std::fs::create_dir_all(&sys_bin).unwrap();
+        std::fs::create_dir_all(&ours_bin).unwrap();
+        std::fs::create_dir_all(app_kiri.parent().unwrap()).unwrap();
+        std::fs::write(&app_kiri, "").unwrap();
+
+        // ensure_cred_helper_installed_in creates missing symlink, heals dangling Kiri links,
+        // and preserves external links (even if dangling).
+        super::ensure_cred_helper_installed_in(&ours_bin, &app_kiri, Some(&d.join(".kiri")));
+        let our_helper = ours_bin.join("docker-credential-osxkeychain");
+        assert_eq!(std::fs::read_link(&our_helper).unwrap(), app_kiri);
+
+        std::fs::remove_file(&our_helper).unwrap();
+        std::os::unix::fs::symlink("/Old/Kiri.app/Contents/MacOS/kiri", &our_helper).unwrap();
+        super::ensure_cred_helper_installed_in(&ours_bin, &app_kiri, Some(&d.join(".kiri")));
+        assert_eq!(std::fs::read_link(&our_helper).unwrap(), app_kiri);
+
+        // Dangling symlinks pointing to an unrelated bundle whose name only ends with `Kiri.app`
+        // (even `/MacOS/kiri` inside `OtherKiri.app`) are NOT treated as Kiri-owned and are preserved.
+        for other_app in [
+            std::path::PathBuf::from("/Applications/OtherKiri.app/Contents/MacOS/kiri"),
+            std::path::PathBuf::from("/Applications/OtherKiri.app/Contents/Resources/docker-credential-osxkeychain"),
+        ] {
+            std::fs::remove_file(&our_helper).unwrap();
+            std::os::unix::fs::symlink(&other_app, &our_helper).unwrap();
+            super::ensure_cred_helper_installed_in(&ours_bin, &app_kiri, Some(&d.join(".kiri")));
+            assert_eq!(std::fs::read_link(&our_helper).unwrap(), other_app);
+        }
+        std::fs::remove_file(&our_helper).unwrap();
+        super::ensure_cred_helper_installed_in(&ours_bin, &app_kiri, Some(&d.join(".kiri")));
+        assert_eq!(std::fs::read_link(&our_helper).unwrap(), app_kiri);
+
+        // Relative bin_dir (e.g. from empty/relative HOME) is refused and never written.
+        let rel_bin = std::path::PathBuf::from(".kiri-rel-test-should-not-exist/bin");
+        super::ensure_cred_helper_installed_in(&rel_bin, &app_kiri, None);
+        assert!(!rel_bin.exists());
+
+        // Installs /usr/local/bin/docker-credential-osxkeychain -> ~/.kiri/bin/docker-credential-osxkeychain.
+        let sys_link = sys_bin.join("docker-credential-osxkeychain");
+        super::system_link_cred_helper_at(&sys_link, &our_helper, &app_kiri);
+        assert_eq!(std::fs::read_link(&sys_link).unwrap(), our_helper);
+
+        // Replaces a stale Kiri link (e.g. from an older moved bundle).
+        std::fs::remove_file(&sys_link).unwrap();
+        std::os::unix::fs::symlink("/Old/Kiri.app/Contents/MacOS/kiri", &sys_link).unwrap();
+        super::system_link_cred_helper_at(&sys_link, &our_helper, &app_kiri);
+        assert_eq!(std::fs::read_link(&sys_link).unwrap(), our_helper);
+
+        // Preserves a live external (Docker Desktop / Homebrew) helper.
+        let ext = d.join("docker-desktop-helper");
+        std::fs::write(&ext, "").unwrap();
+        std::fs::remove_file(&sys_link).unwrap();
+        std::os::unix::fs::symlink(&ext, &sys_link).unwrap();
+        super::system_link_cred_helper_at(&sys_link, &our_helper, &app_kiri);
+        assert_eq!(std::fs::read_link(&sys_link).unwrap(), ext);
+
+        // Preserves a dangling external symlink (including Homebrew or `OtherKiri.app/Contents/MacOS/kiri`).
+        for dangling_ext in [
+            d.join("opt/homebrew/Cellar/docker-credential-helper/0.8/bin/docker-credential-osxkeychain"),
+            std::path::PathBuf::from("/Applications/OtherKiri.app/Contents/MacOS/kiri"),
+        ] {
+            std::fs::remove_file(&sys_link).unwrap();
+            std::os::unix::fs::symlink(&dangling_ext, &sys_link).unwrap();
+            super::system_link_cred_helper_at(&sys_link, &our_helper, &app_kiri);
+            assert_eq!(std::fs::read_link(&sys_link).unwrap(), dangling_ext);
+        }
+
+        // Preserves a regular non-symlink binary.
+        std::fs::remove_file(&sys_link).unwrap();
+        std::fs::write(&sys_link, "custom-helper").unwrap();
+        super::system_link_cred_helper_at(&sys_link, &our_helper, &app_kiri);
+        assert_eq!(std::fs::read_to_string(&sys_link).unwrap(), "custom-helper");
+
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2840,41 +3661,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&h);
     }
 
-    // #1042: a dangling link pointing into a removed Kiri install is replaced,
-    // while someone else's link (even dangling) or regular file is never replaced.
+    // #1042, #1475: confirmed dangling plugin symlinks (whether Kiri's or left
+    // behind by a removed engine like OrbStack) are replaced with Kiri's link
+    // (or removed to yield to a live external plugin), while live external
+    // links, regular files, and symlink loops are never replaced.
     #[test]
-    fn replaces_dangling_kiri_link_but_never_someone_elses() {
-        let h = scratch("1042-dangling");
+    fn replaces_dangling_plugin_links_but_preserves_live_files_and_loops() {
+        let h = scratch("1475-dangling");
         let docker_dir = h.join(".docker");
         let cli_plugins = docker_dir.join("cli-plugins");
         let kiri_plugins = h.join("Applications/Kiri.app/Contents/Resources/bin/cli-plugins");
         make_fake_plugins(&kiri_plugins);
         std::fs::create_dir_all(&cli_plugins).unwrap();
 
-        // Dangling Kiri.app and Kiri Lite links -> both replaced with current Kiri.
-        std::os::unix::fs::symlink("/Volumes/Gone/Kiri.app/Contents/Resources/bin/cli-plugins/docker-compose", cli_plugins.join("docker-compose")).unwrap();
-        std::os::unix::fs::symlink("/Users/u/Library/Application Support/Kiri/cli/cli-plugins/docker-buildx", cli_plugins.join("docker-buildx")).unwrap();
+        // (a) Dangling Kiri.app and Kiri Lite links -> both replaced with current Kiri.
+        std::os::unix::fs::symlink(h.join("Gone/Kiri.app/Contents/Resources/bin/cli-plugins/docker-compose"), cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(h.join("Library/Application Support/Kiri/cli/cli-plugins/docker-buildx"), cli_plugins.join("docker-buildx")).unwrap();
         let mut out = Vec::new();
         super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out).unwrap();
         assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), kiri_plugins.join("docker-compose"));
         assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"));
         assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
 
-        // Someone else's dangling link + someone else's regular file -> never replaced.
+        // (b) Foreign dangling symlinks (absolute OrbStack target + relative dangling
+        //     target) -> both replaced with Kiri's links when no live external exists.
         std::fs::remove_file(cli_plugins.join("docker-compose")).unwrap();
         std::fs::remove_file(cli_plugins.join("docker-buildx")).unwrap();
-        let foreign_dangling = std::path::PathBuf::from("/Applications/OrbStack.app/Contents/MacOS/xbin/docker-compose");
-        std::os::unix::fs::symlink(&foreign_dangling, cli_plugins.join("docker-compose")).unwrap();
+        let orb_missing = h.join("Applications/OrbStack.app/Contents/MacOS/xbin/docker-compose");
+        std::os::unix::fs::symlink(&orb_missing, cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink("../missing-engine/docker-buildx", cli_plugins.join("docker-buildx")).unwrap();
+        let mut out_dangling = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out_dangling).unwrap();
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), kiri_plugins.join("docker-compose"));
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-buildx")).unwrap(), kiri_plugins.join("docker-buildx"));
+        assert!(out_dangling.is_empty(), "{:?}", String::from_utf8_lossy(&out_dangling));
+        // Repeat setup is idempotent.
+        let mut out_repeat = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out_repeat).unwrap();
+        assert!(out_repeat.is_empty());
+
+        // (c) Dangling foreign link yields to a live system plugin (removes the broken
+        //     user link instead of shadowing the live system plugin).
+        let sys_dir = h.join("opt/homebrew/lib/docker/cli-plugins");
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::fs::write(sys_dir.join("docker-compose"), b"brew-compose").unwrap();
+        std::fs::remove_file(cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(&orb_missing, cli_plugins.join("docker-compose")).unwrap();
+        let mut out_sys = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[sys_dir.as_path()], &mut out_sys).unwrap();
+        assert!(std::fs::symlink_metadata(cli_plugins.join("docker-compose")).is_err(), "dangling link must be removed when live system plugin exists");
+        assert!(String::from_utf8(out_sys).unwrap().contains("docker-compose"));
+
+        // (d) Live foreign link, regular file, and symlink loop -> never replaced.
+        let live_foreign = h.join("other/docker-compose");
+        std::fs::create_dir_all(live_foreign.parent().unwrap()).unwrap();
+        std::fs::write(&live_foreign, b"live-foreign-compose").unwrap();
+        std::os::unix::fs::symlink(&live_foreign, cli_plugins.join("docker-compose")).unwrap();
+        std::fs::remove_file(cli_plugins.join("docker-buildx")).unwrap();
         std::fs::write(cli_plugins.join("docker-buildx"), b"custom-buildx").unwrap();
 
         let mut out2 = Vec::new();
         super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out2).unwrap();
-        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), foreign_dangling);
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), live_foreign);
         assert_eq!(std::fs::read(cli_plugins.join("docker-buildx")).unwrap(), b"custom-buildx");
         let printed2 = String::from_utf8(out2).unwrap();
         assert_eq!(printed2.lines().count(), 2, "{printed2:?}");
-        assert!(printed2.contains("docker-compose") && printed2.contains("OrbStack.app"), "{printed2:?}");
-        assert!(printed2.contains("docker-buildx") && printed2.contains(&cli_plugins.join("docker-buildx").display().to_string()), "{printed2:?}");
+        assert!(printed2.contains("docker-compose"), "{printed2:?}");
+        assert!(printed2.contains("docker-buildx"), "{printed2:?}");
+
+        // Symlink loop (try_exists -> Err(ELOOP)) must be preserved, not treated as NotFound.
+        let loop_b = h.join("loop-b");
+        std::fs::remove_file(cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(&loop_b, cli_plugins.join("docker-compose")).unwrap();
+        std::os::unix::fs::symlink(cli_plugins.join("docker-compose"), &loop_b).unwrap();
+        let mut out_loop = Vec::new();
+        super::setup_cli_plugins_in(&docker_dir, &kiri_plugins, &[], &[], &mut out_loop).unwrap();
+        assert_eq!(std::fs::read_link(cli_plugins.join("docker-compose")).unwrap(), loop_b);
+        assert!(String::from_utf8(out_loop).unwrap().contains("docker-compose"));
 
         let _ = std::fs::remove_dir_all(&h);
     }

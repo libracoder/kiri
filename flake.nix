@@ -19,7 +19,12 @@
             version = kiriVersion;
             src = self;
 
-            cargoLock.lockFile = ./Cargo.lock;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              outputHashes = {
+                "kiri-node-ctl-0.4.0-alpha.3" = "sha256-u8fMh4R8zgFgF7rV5n31zXU6wBtp4SPTY3aJ2wMi0SU=";
+              };
+            };
             cargoBuildFlags = [ "-p" "kiri" "-p" "kiri-init" ];
             cargoTestFlags = [ "-p" "kiri" "-p" "kiri-init" ];
 
@@ -29,6 +34,7 @@
             postInstall = ''
               ln -sf kiri "$out/bin/kiri-forge"
               ln -sf kiri-forge "$out/bin/kfg"
+              ln -sf kiri "$out/bin/kbx"
               install -Dm644 packaging/linux/dev.kiri.host-access.policy \
                 "$out/share/polkit-1/actions/dev.kiri.host-access.policy"
               substituteInPlace "$out/share/polkit-1/actions/dev.kiri.host-access.policy" \
@@ -70,6 +76,7 @@
             install -m755 "${kiri-lite}/bin/kiri-init" "$out/bin/kiri-init"
             ln -sf kiri "$out/bin/kiri-forge"
             ln -sf kiri-forge "$out/bin/kfg"
+            ln -sf kiri "$out/bin/kbx"
 
             install -m644 "${self}/packaging/linux/dev.kiri.host-access.policy" \
               "$out/share/polkit-1/actions/dev.kiri.host-access.policy"

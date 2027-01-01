@@ -2,8 +2,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="brand/logo/kiri-horizontal-dark.svg">
-    <img src="brand/logo/kiri-horizontal-light.svg" alt="Kiri" width="300">
+    <source media="(prefers-color-scheme: dark)" srcset="brand/logo/kiri-logo-on-dark.svg">
+    <img src="brand/logo/kiri-logo-on-light.svg" alt="Kiri" width="260">
   </picture>
 </p>
 
@@ -16,7 +16,8 @@
   <a href="https://github.com/libracoder/kiri/releases/latest"><img src="https://img.shields.io/github/v/release/libracoder/kiri?style=for-the-badge&label=release&color=2f6feb" alt="最新版本"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg?style=for-the-badge" alt="Apache 2.0 许可证"></a>
   <a href="https://discord.gg/K5A8wuqcC"><img src="https://img.shields.io/badge/Discord-Join%20Us-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
-  <a href="crates/kiri/src/ui/lang"><img src="https://img.shields.io/badge/languages-38-2ea043?style=for-the-badge" alt="38 种语言"></a>
+  <a href="crates/kiri/src/ui/lang"><img src="https://img.shields.io/badge/languages-42-2ea043?style=for-the-badge" alt="42 种语言"></a>
+  <a href="https://www.bestpractices.dev/projects/18872"><img src="https://www.bestpractices.dev/projects/18872/baseline" alt="OpenSSF Baseline 徽章"></a>
 </p>
 
 <p align="center">
@@ -31,12 +32,14 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/kiri-window.png" alt="Kiri 窗口：容器按 Compose 项目分组，显示状态、端口、本地域名和大小" width="900">
+  <img src="docs/images/kiri-window.png" alt="Kiri 0.4.0 窗口：示例容器，显示状态、端口、本地域名和大小" width="900">
 </p>
 
 </div>
 
 ---
+
+> **Kiri 0.4.0 已发布！** 新增完整的 Kiri Machines（桌面界面、挂载、SSH 代理、多编辑器启动、克隆、快照、YAML/`#cloud-config` 配置与可选宿主机浏览器/剪贴板桥接）、Apple Silicon 默认 Hypervisor.framework（`hvf`）后端与 I/O 加速、macOS 按需静态 QEMU 10.2.3 多架构模拟、`kiri box` 智能体沙盒与 Linux KVM microVM、xterm.js 交互终端，以及事务型 `redb` 状态存储。查看 [发布说明](docs/releases/0.4.0.md) 或前往 [GitHub Releases](https://github.com/libracoder/kiri/releases/tag/v0.4.0) 下载。
 
 > 本文档是 [README.md](README.md) 的中文翻译。若两者内容有出入，以英文原版为准。
 
@@ -97,7 +100,7 @@ docker --context kiri run --rm alpine echo hello
 
 Kiri 在一个小型 Linux 虚拟机中运行容器（在 Linux 上则直接运行于内核之上），并实现了 Docker Engine API，因此你现有的工具可以直接使用。名字来源于伊博语单词 *ntakịrị*，意为"小"。
 
-- **快**：通过 Docker API 启动并退出一个容器约需 2.5 毫秒，比 Docker Desktop 快约 80 倍。
+- **快**：在 macOS 上通过 `docker run` 启动容器比 Docker Desktop 快 8 倍（通过 Docker Engine API 启动并退出一个容器约需 2.5 毫秒）。
 - **轻**：虚拟机空闲 60 秒后自动休眠，守护进程常驻内存约 15 MB，唤醒仅需约 0.15 秒。
 - **兼容**：支持 `docker`、Compose、buildx、`docker login`，在 Apple 芯片上可通过 Rosetta 运行 amd64 镜像。
 - **本地域名**：`http://<name>.kiri.local`，并由 Kiri 自带的证书颁发机构提供 HTTPS。
@@ -114,7 +117,7 @@ docker --context kiri run --rm alpine echo hello
 docker --context kiri compose up -d
 kiri k8s start                      # 单节点 Kubernetes，作为 `kiri` kubectl context
 kiri machine create dev --distro ubuntu && kiri machine shell dev
-kiri import                         # 从 OrbStack 或 Docker Desktop 迁移镜像、卷和容器
+kiri import                         # 从 OrbStack 或 Docker Desktop 迁移镜像、卷和容器（macOS 和 Windows）
 ```
 
 Docker 的命令同样可以作为 `kiri` 命令使用（`kiri run`、`kiri ps`、`kiri compose up` 等），并且始终指向 Kiri。
@@ -139,7 +142,7 @@ Docker 的命令同样可以作为 `kiri` 命令使用（`kiri run`、`kiri ps`�
 | **USB 设备（beta）** | 将串口适配器、Zigbee 棒或开发板交给容器使用。 |
 | **内存** | balloon 在运行时归还空闲内存，虚拟机空闲 60 秒后休眠。 |
 | **窗口** | 容器、镜像、卷和网络，每个容器都有实时日志、命令行和文件浏览。菜单栏图标显示运行状态。 |
-| **导入** | `kiri import` 从 OrbStack 或 Docker Desktop 迁移镜像、卷和容器。 |
+| **导入** | `kiri import` 从 OrbStack 或 Docker Desktop 迁移镜像、卷和容器（macOS 和 Windows）。 |
 | **更新** | Kiri 自动更新，更新前校验每个版本的 SHA-256 和签名。 |
 
 所有参数和已知问题见 **[docs/features.md](docs/features.md)**。
@@ -183,7 +186,7 @@ Kiri 自有命令：
 | `kiri k8s start \| stop \| status [--json] \| delete` | 单节点 Kubernetes 集群 |
 | `kiri machine create NAME [--distro D] \| list [--json] \| shell NAME \| stop \| delete NAME` | Linux 虚拟机 |
 | `kiri share PORT\|CONTAINER [--name N]` | 将本地端口或容器分享到互联网 |
-| `kiri import [orbstack \| desktop-linux]` | 迁移镜像、卷和容器 |
+| `kiri import [orbstack \| desktop-linux]` | 迁移镜像、卷和容器（macOS 和 Windows） |
 | `kiri domains [set --http N --https N \| reset] [--json]` | 本地域名监听的端口 |
 | `kiri usb [list [--json]] \| attach DEVICE \| detach DEVICE` | 容器的 USB 设备（beta） |
 | `kiri build-with [docker \| kiri]` | 选择 `docker build` 使用的构建器 |
@@ -197,70 +200,9 @@ Kiri 自有命令：
 
 ## 基准测试
 
-所有数据均为中位数，在同一台机器的一次会话中，使用相同的 `docker` CLI 和相同的镜像对每个引擎测得。
+在 macOS 上 Kiri 通过 `docker run` 启动容器比 Docker Desktop 快 8 倍。测试结果、测试方法以及可自行运行的测试套件都在 [kiri-bench](https://github.com/libracoder/kiri-bench)。与 Docker Desktop、OrbStack 和 Colima 在相同计算资源下的对比见 [runkiri.com/benchmarks](https://runkiri.com/benchmarks/)。
 
-### macOS
-
-`alpine` 运行 `true` 后删除，30 次运行，Apple 芯片 Mac：
-
-| 引擎 | Docker Engine API, p50 | p99 | `docker` CLI, p50 | p99 |
-|------|----------------------:|----:|------------------:|----:|
-| **Kiri**       | **2.55 ms** | **4.72 ms** | **14.2 ms** | **17.4 ms** |
-| Docker Desktop | 213 ms      | 774 ms      | 243 ms      | 351 ms      |
-| OrbStack       | 380 ms      | 829 ms      | 442 ms      | 2383 ms     |
-
-Kiri 通过 `docker` CLI 的 14 ms 中，大部分是 CLI 自身的启动时间。
-
-引擎运行时的开销：
-
-| 指标 | Kiri |
-|------|-----:|
-| 虚拟机冷启动到就绪 | 112 ms |
-| 客户机内核启动到 PID 1 | 8 ms |
-| 干净关闭虚拟机 | 2.2 ms |
-| 从休眠唤醒 | 约 150 ms |
-| 虚拟机休眠时守护进程内存 | 约 15 MB |
-| 每个容器的 shim 内存 | 0 MB（没有 shim） |
-| 空闲时守护进程 CPU | 0.0 % |
-| 宿主机到客户机往返，p50 / p99 | 31 µs / 62 µs |
-| 客户机内核镜像 | 10 MB |
-| 客户机 agent（PID 1 兼容器运行时） | 小于 1 MB |
-
-### Linux
-
-在一台 16 核 x86-64 Ubuntu 24.04 机器上对比六个引擎：
-
-| 引擎 | `run --rm alpine true` | 200 MB 容器 → 宿主机 | 1 GB 绑定挂载写入 | 1 GB 绑定挂载读取 | `build`，3 层，无缓存 | 发布端口 |
-|------|----:|----:|----:|----:|----:|----:|
-| **Kiri**       | **188 ms** | **209 MB/s** | **1467 MB/s** | **3851 MB/s** | **1113 ms** | 10.3 Gbit/s |
-| Docker Engine  | 697 ms  | 56 MB/s  | 819 MB/s | 1307 MB/s | 1723 ms | **100.7 Gbit/s** |
-| Podman         | 1105 ms | 70 MB/s  | 593 MB/s | 907 MB/s  | 1148 ms | 51.9 Gbit/s |
-| nerdctl        | 631 ms  | 72 MB/s  | 845 MB/s | 1485 MB/s | 1211 ms | 52.4 Gbit/s |
-| Colima         | 635 ms  | 20 MB/s  | 493 MB/s | 1496 MB/s | 2472 ms | 0.8 Gbit/s |
-| Docker Desktop | 714 ms  | 114 MB/s | 826 MB/s | 1283 MB/s | 2008 ms | 87.8 Gbit/s |
-
-Kiri 启动容器比 Docker Engine 快 3.4 倍，读取绑定挂载快 2.9 倍。在通过发布端口的大流量传输上 Kiri 较慢，因为 Kiri 在用户空间中转发流量：对 Web 应用没有影响，大文件传输时较为明显。完整报告见 [`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md)。
-
-### Windows
-
-Windows 11，16 核 x86-64 PC，两个引擎均运行于 WSL 2：
-
-| | Kiri | Docker Desktop |
-|---|----:|----:|
-| `docker run --rm alpine true` | **78 ms** | 491 ms |
-| `docker exec … true` | **57 ms** | 89 ms |
-| 200 MB 容器 → 宿主机 | **255 MB/s** | 40 MB/s |
-
-完整报告见 [`bench/windows-2026-10-25.md`](bench/windows-2026-10-25.md)。
-
-### 自己跑一遍
-
-```bash
-kiri bench --network bridge --runs 30     # 在你的机器上测量容器启动
-bench/suite.sh                            # 完整的 Linux 对比测试
-```
-
-测试方法和所有其他数据见 [`bench/results.json`](bench/results.json)。
+在 Linux 上，通过发布端口的回环传输比 Docker Engine 慢，见 [`bench/ubuntu-2026-10-26.md`](bench/ubuntu-2026-10-26.md)。
 
 ---
 
@@ -280,35 +222,54 @@ bench/suite.sh                            # 完整的 Linux 对比测试
 | 带 HTTPS 的本地域名 | ✅ | ❌ | ✅ | ❌ |
 | 虚拟机空闲休眠 | ✅ | ✅ | ❌ | ❌ |
 | 从其他引擎导入 | ✅ | ❌ | ✅ | ❌ |
-| macOS 容器启动（Docker API, p50） | **2.55 ms** | 213 ms | 380 ms | 未测量 |
 
 ---
 
 ## Kiri 工作原理
 
 ```
-docker CLI ─┐
-compose ────┼─ Docker Engine API ─► kiri daemon ── vsock ──► guest agent (PID 1)
-buildx ─────┤                         管理虚拟机              clone3 → 容器
-kiri UI ────┘
+kiri CLI ─────────┐
+kiri UI ──────────┼─ Docker Engine API ─► kiri daemon ── vsock ──► guest agent (PID 1)
+docker, compose ──┘                       管理虚拟机               clone3 → 容器
+                                               │
+                                          Kiri Forge (kiri build)
 ```
 
-虚拟机使用定制的 10 MB 内核，其 PID 1 是一个约 900 KB 的 Rust agent。该 agent 通过一次 `clone3` 进入命名空间和 cgroup 来启动容器。没有 runc、没有 shim、也没有 dockerd。更多细节见 [docs/development.md](docs/development.md#architecture)。
+虚拟机使用定制的 10 MB 内核，其 PID 1 是一个约 900 KB 的 Rust agent。该 agent 通过一次 `clone3` 进入命名空间和 cgroup 来启动容器。没有 runc、没有 shim、也没有 dockerd。`kiri build` 由守护进程通过 Kiri 自己的构建引擎 [Kiri Forge](https://github.com/libracoder/kiri-forge) 执行；Forge 不支持的构建，以及 `docker build` 和 `docker buildx build`，使用 BuildKit。更多细节见 [docs/development.md](docs/development.md#architecture)。
 
 ---
 
 ## 文档
 
 - [docs.runkiri.com](https://docs.runkiri.com)：每个功能的使用指南
+- [docs.runkiri.com/llms.txt](https://docs.runkiri.com/llms.txt)：供 AI 智能体读取的纯文本版指南，另有[单文件完整版](https://docs.runkiri.com/llms-full.txt)
 - [功能特性](docs/features.md)：当前支持的全部能力、发布文件和已知问题
 - [开发指南](docs/development.md)：构建、从源码运行、架构和仓库结构
 - [发布说明](docs/releases)
 
 ---
 
+## 代码仓库
+
+Kiri 项目由以下仓库组成：
+
+| 仓库 | 用途 | 状态 | 是否包含在 Kiri 发行版中 |
+|------|------|------|--------------------------|
+| [kiri](https://github.com/libracoder/kiri) | 运行时、CLI 和桌面应用（本仓库） | 活跃 | 是 |
+| [kiri-forge](https://github.com/libracoder/kiri-forge) | Dockerfile 构建引擎，也单独发布 | 活跃 | 是，使用固定版本 |
+| [kiri-plugins](https://github.com/libracoder/kiri-plugins) | 官方插件 | 活跃。Cloudflare Tunnel 已发布，其余仍在开发中 | 否，需单独安装 |
+| [homebrew-kiri](https://github.com/libracoder/homebrew-kiri) | 用于安装 Kiri 的 Homebrew tap | 活跃 | 否 |
+| [kiri-forge-action](https://github.com/libracoder/kiri-forge-action) | 使用 Kiri Forge 构建镜像的 GitHub Action | 活跃 | 否 |
+| [kiri-linux](https://github.com/libracoder/kiri-linux) | 不可变 Linux 操作系统和集群管理控制台 | Alpha | 否，单独发布 |
+| [kiri-bench](https://github.com/libracoder/kiri-bench) | 容器运行时的正确性与性能测试套件 | 活跃 | 否 |
+| [kiri-forge-bench](https://github.com/libracoder/kiri-forge-bench) | Kiri Forge 的构建基准测试 | 仅用于基准测试 | 否 |
+| [docker-vmm-vs-kiri](https://github.com/libracoder/docker-vmm-vs-kiri) | Kiri 与 Docker VMM 在 macOS 上的基准对比 | 仅用于基准测试 | 否 |
+
+---
+
 ## 路线图
 
-接下来是更多分享方式（Tailscale 和 Cloudflare Tunnel，0.3.0）以及 Coolify 支持（0.4.0）。每个版本的计划见 [ROADMAP.md](ROADMAP.md)。
+接下来的 0.5.0 里程碑包括更完整的 Kiri Machines cloud-init 支持、单机本地 HTTPS 域名、可复用机器模板以及 Coolify 部署集成。每个版本的计划见 [ROADMAP.md](ROADMAP.md)。
 
 ---
 

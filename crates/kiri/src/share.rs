@@ -11,7 +11,8 @@
 //!   `Request { method, path, status, ms, bytes_in, bytes_out, at }`,
 //!   `Notice`, `Reconnecting`, and finally `Ended { reason, error }`.
 //! - Account: [`load`] / [`save`] `~/.kiri/share.json` ([`Config`]),
-//!   [`login_dev`], [`login_start`] + [`login_poll`] (GitHub device flow),
+//!   [`login_dev`], [`login_device_start`] + [`login_device_poll`] (Kiri Cloud
+//!   device flow), [`login_start`] + [`login_poll`] (GitHub device flow),
 //!   [`logout`], [`whoami`].
 //!
 //! # How it works
@@ -324,15 +325,18 @@ fn clean_host(s: &str) -> String {
 
 /// Reads the config, creating the device id on first use.
 pub fn load() -> io::Result<Config> {
-    let path = config_path()?;
-    let mut cfg: Config = match std::fs::read(&path) {
+    load_from(&config_path()?)
+}
+
+fn load_from(path: &std::path::Path) -> io::Result<Config> {
+    let mut cfg: Config = match std::fs::read(path) {
         Ok(b) => serde_json::from_slice(&b).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
         Err(e) => return Err(e),
     };
     if cfg.device.is_empty() {
         cfg.device = random_hex(16);
-        save(&cfg)?;
+        save_to(path, &cfg)?;
     }
     // For CI: a token from the dashboard, without signing in.
     if let Ok(t) = std::env::var("KIRI_SHARE_TOKEN")
@@ -428,12 +432,15 @@ fn write_private_atomic_with(
 
 /// Writes the config atomically, readable only by this user (it holds the token).
 pub fn save(cfg: &Config) -> io::Result<()> {
-    let path = config_path()?;
+    save_to(&config_path()?, cfg)
+}
+
+fn save_to(path: &std::path::Path, cfg: &Config) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let data = serde_json::to_string_pretty(cfg).map_err(io::Error::other)?;
-    write_private_atomic(&path, data.as_bytes(), true)
+    write_private_atomic(path, data.as_bytes(), true)
 }
 
 // ---------------------------------------------------------------- the edge
@@ -627,56 +634,182 @@ pub fn login_dev(login: &str) -> io::Result<String> {
 }
 
 fn finish_login(cfg: &mut Config, status: u16, v: &Value) -> io::Result<String> {
+    finish_login_to(&config_path()?, cfg, status, v)
+}
+
+fn finish_login_to(path: &std::path::Path, cfg: &mut Config, status: u16, v: &Value) -> io::Result<String> {
     let (Some(token), Some(login)) = (v["token"].as_str(), v["login"].as_str()) else {
         return Err(api_error(v, status));
     };
     cfg.token = Some(token.to_owned());
     cfg.login = Some(login.to_owned());
-    save(cfg)?;
+    save_to(path, cfg)?;
     Ok(login.to_owned())
 }
 
-/// GitHub device flow, step one: the code the person types at `verification_uri`.
+/// Strip ASCII/C1 control characters and Unicode bidi override characters
+/// before printing untrusted server values to a terminal.
+fn sanitize_terminal_text(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn device_label(host: &str) -> String {
+    let h = clean_host(host);
+    if h.is_empty() {
+        "Kiri".to_owned()
+    } else {
+        clean_host(&format!("Kiri on {h}"))
+    }
+}
+
+fn device_start_body(host: &str, team: Option<&str>) -> Value {
+    let mut body = json!({ "device": device_label(host) });
+    if let Some(t) = team.map(str::trim).filter(|s| !s.is_empty()) {
+        body["team"] = json!(t);
+    }
+    body
+}
+
+/// Device flow, step one: the code the person confirms at `verification_uri`.
 #[derive(Debug, Clone)]
 pub struct DeviceCode {
     pub user_code: String,
     pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
     pub interval: Duration,
     pub expires: Instant,
     device_code: String,
 }
 
-pub fn login_start() -> io::Result<DeviceCode> {
-    let cfg = load()?;
-    let (status, v) = api(&server(&cfg), "POST", "/v1/login/start", Some(&json!({})), None)?;
-    let (Some(device_code), Some(user_code), Some(uri)) = (v["device_code"].as_str(), v["user_code"].as_str(), v["verification_uri"].as_str()) else {
-        return Err(api_error(&v, status));
+fn parse_device_code(status: u16, v: &Value, default_expires: u64) -> io::Result<DeviceCode> {
+    if !(200..300).contains(&status) {
+        return Err(api_error(v, status));
+    }
+    let Some(device_code) = v["device_code"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(api_error(v, status));
     };
+    let Some(raw_user_code) = v["user_code"].as_str() else {
+        return Err(api_error(v, status));
+    };
+    let user_code = sanitize_terminal_text(raw_user_code, 64);
+    let Some(raw_uri) = v["verification_uri"].as_str() else {
+        return Err(api_error(v, status));
+    };
+    let uri = raw_uri.trim();
+    if user_code.is_empty() || !safe_browser_url(uri) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the Kiri Share server sent an invalid sign-in response"));
+    }
+    let complete = v["verification_uri_complete"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| safe_browser_url(s))
+        .map(str::to_owned);
     Ok(DeviceCode {
         device_code: device_code.to_owned(),
-        user_code: user_code.to_owned(),
+        user_code,
         verification_uri: uri.to_owned(),
-        interval: Duration::from_secs(v["interval"].as_u64().unwrap_or(5).clamp(1, MAX_DEVICE_CODE_SECS)),
-        expires: device_code_deadline(Instant::now(), v["expires_in"].as_u64().unwrap_or(900)),
+        verification_uri_complete: complete,
+        interval: Duration::from_secs(v["interval"].as_u64().unwrap_or(5).clamp(1, MAX_POLL_INTERVAL_SECS)),
+        expires: device_code_deadline(Instant::now(), v["expires_in"].as_u64().unwrap_or(default_expires)),
     })
 }
 
-/// The longest a sign-in code is waited on, and the longest wait between
-/// polls, whatever the edge says: its numbers are untrusted, and
-/// `u64::MAX` seconds overflowed `Instant + Duration` (a panic).
+pub fn login_start() -> io::Result<DeviceCode> {
+    let cfg = load()?;
+    let (status, v) = api(&server(&cfg), "POST", "/v1/login/start", Some(&json!({})), None)?;
+    parse_device_code(status, &v, 900)
+}
+
+/// Kiri Cloud device flow, step one: starts a CLI sign-in that the person
+/// approves on the dashboard's `/cli` page (works with GitHub, Google,
+/// Microsoft, email, and Team SSO).
+pub fn login_device_start(team: Option<&str>) -> io::Result<DeviceCode> {
+    let cfg = load()?;
+    let body = device_start_body(&host_name(), team);
+    let (status, v) = api(&server(&cfg), "POST", "/v1/login/device/start", Some(&body), None)?;
+    parse_device_code(status, &v, 600)
+}
+
+/// The longest a sign-in code is waited on, whatever the edge says: its
+/// numbers are untrusted, and `u64::MAX` seconds overflowed `Instant + Duration`
+/// (a panic).
 const MAX_DEVICE_CODE_SECS: u64 = 3600;
+/// The longest single pause between device-flow polls.
+const MAX_POLL_INTERVAL_SECS: u64 = 60;
 
 fn device_code_deadline(now: Instant, expires_in: u64) -> Instant {
     let ttl = Duration::from_secs(expires_in.min(MAX_DEVICE_CODE_SECS));
     now.checked_add(ttl).unwrap_or(now)
 }
 
+fn poll_sleep_duration(wait: Duration, now: Instant, expires: Instant) -> Option<Duration> {
+    let remaining = expires.checked_duration_since(now)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(wait.min(remaining))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginPoll {
     /// Not approved yet; ask again after this long.
     Pending(Duration),
-    /// Signed in as this GitHub login; the token is saved.
+    /// Signed in as this login; the token is saved.
     Done(String),
+}
+
+/// The account (and optional team name) returned when Kiri Cloud's device flow finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginAccount {
+    pub login: String,
+    pub team: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceLoginPoll {
+    /// Not approved yet; `slow_down` is true when the server asked to back off.
+    Pending { slow_down: bool },
+    Done(LoginAccount),
+}
+
+fn next_poll_wait(current: Duration, slow_down: bool) -> Duration {
+    let extra = if slow_down { Duration::from_secs(5) } else { Duration::ZERO };
+    (current + extra).min(Duration::from_secs(MAX_POLL_INTERVAL_SECS))
+}
+
+fn device_poll_team(v: &Value, login: &str) -> Option<String> {
+    let org = v.get("org")?;
+    let name = org["name"].as_str().map(|s| sanitize_terminal_text(s, 80)).filter(|s| !s.is_empty());
+    let slug = org["slug"].as_str().map(|s| sanitize_terminal_text(s, 64)).filter(|s| !s.is_empty());
+    // Personal teams echo the user's own login as both name and slug.
+    if name.as_deref() == Some(login) && slug.as_deref() == Some(login) {
+        return None;
+    }
+    name.or(slug)
+}
+
+fn handle_device_poll_response(cfg: &mut Config, status: u16, v: &Value) -> io::Result<DeviceLoginPoll> {
+    handle_device_poll_response_to(&config_path()?, cfg, status, v)
+}
+
+fn handle_device_poll_response_to(path: &std::path::Path, cfg: &mut Config, status: u16, v: &Value) -> io::Result<DeviceLoginPoll> {
+    if status == 202 {
+        return Ok(DeviceLoginPoll::Pending { slow_down: v["slow_down"].as_bool() == Some(true) });
+    }
+    let login = sanitize_terminal_text(&finish_login_to(path, cfg, status, v)?, 80);
+    let team = device_poll_team(v, &login);
+    Ok(DeviceLoginPoll::Done(LoginAccount { login, team }))
 }
 
 /// GitHub device flow, step two. Call every `interval` until `Done`.
@@ -688,9 +821,19 @@ pub fn login_poll(code: &DeviceCode) -> io::Result<LoginPoll> {
     let (status, v) = api(&server(&cfg), "POST", "/v1/login/poll", Some(&json!({ "device_code": code.device_code, "device": cfg.device })), None)?;
     if status == 202 {
         let extra = if v["slow_down"].as_bool() == Some(true) { Duration::from_secs(5) } else { Duration::ZERO };
-        return Ok(LoginPoll::Pending(code.interval + extra));
+        return Ok(LoginPoll::Pending((code.interval + extra).min(Duration::from_secs(MAX_POLL_INTERVAL_SECS))));
     }
     finish_login(&mut cfg, status, &v).map(LoginPoll::Done)
+}
+
+/// Kiri Cloud device flow, step two. Polls `/v1/login/device/poll` until approved.
+pub fn login_device_poll(code: &DeviceCode) -> io::Result<DeviceLoginPoll> {
+    if Instant::now() >= code.expires {
+        return Err(io::Error::other("the sign-in code expired; run `kiri share login` again"));
+    }
+    let mut cfg = load()?;
+    let (status, v) = api(&server(&cfg), "POST", "/v1/login/device/poll", Some(&json!({ "device_code": code.device_code })), None)?;
+    handle_device_poll_response(&mut cfg, status, &v)
 }
 
 pub fn logout() -> io::Result<()> {
@@ -1628,7 +1771,7 @@ struct Lanes {
 /// One connection's queue of `Chunk` frames, written by its own thread.
 struct Lane {
     tx: mpsc::SyncSender<Vec<u8>>,
-    queued: AtomicUsize,
+    queued: Arc<AtomicUsize>,
 }
 
 /// Frames a lane's queue holds before a sender waits.
@@ -1652,10 +1795,41 @@ impl Lanes {
         (0..list.len()).map(|i| &list[(start + i) % list.len()]).min_by_key(|l| l.queued.load(Ordering::Relaxed)).cloned()
     }
 
+    /// Starts a writer thread for a lane and registers it unless `end()` has
+    /// already run. The writer thread holds only `queued` (never `Arc<Lane>`,
+    /// which owns `tx`), so `end()` drops the sole sender and lets every writer
+    /// thread and its captured socket exit immediately instead of leaking.
+    fn add(&self, write: impl Fn(&[u8]) -> io::Result<()> + Send + 'static, on_error: impl Fn() + Send + 'static) {
+        if self.over.load(Ordering::Acquire) {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(LANE_QUEUE);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let lane = Arc::new(Lane { tx, queued: queued.clone() });
+        let spawned = std::thread::Builder::new().name("share-lane-out".into()).spawn(move || {
+            while let Ok(f) = rx.recv() {
+                let r = write(&f);
+                queued.fetch_sub(f.len(), Ordering::Relaxed);
+                if r.is_err() {
+                    on_error();
+                    break;
+                }
+            }
+        });
+        if spawned.is_ok() {
+            let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.over.load(Ordering::Acquire) {
+                list.push(lane);
+            }
+        }
+    }
+
     fn end(&self) {
+        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut socks = self.socks.lock().unwrap_or_else(PoisonError::into_inner);
         self.over.store(true, Ordering::Release);
-        self.list.lock().unwrap_or_else(PoisonError::into_inner).clear();
-        for s in self.socks.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+        list.clear();
+        for s in socks.drain(..) {
             let _ = s.shutdown(Shutdown::Both);
         }
     }
@@ -1763,20 +1937,20 @@ enum ChunkState {
     Done,
 }
 
-struct ChunkTracker {
+pub(crate) struct ChunkTracker {
     state: ChunkState,
     line: Vec<u8>,
 }
 
 impl ChunkTracker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { state: ChunkState::SizeLine, line: Vec::new() }
     }
 
     /// Consumes bytes from `input` belonging to a single HTTP/1.1 chunked body.
     /// Returns `(forward_len, finished)` where `forward_len <= input.len()` and
     /// `finished` is true once the terminating `0\r\n[trailers]\r\n` completes.
-    fn scan(&mut self, input: &[u8]) -> Result<(usize, bool), ()> {
+    pub(crate) fn scan(&mut self, input: &[u8]) -> Result<(usize, bool), ()> {
         let mut i = 0;
         while i < input.len() {
             match self.state {
@@ -2072,22 +2246,12 @@ impl Session {
 
     /// Starts a writer thread for a lane that writes with `write`, and adds it.
     fn add_lane(self: &Arc<Self>, write: impl Fn(&[u8]) -> io::Result<()> + Send + 'static) {
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(LANE_QUEUE);
-        let lane = Arc::new(Lane { tx, queued: AtomicUsize::new(0) });
-        let (sess, me) = (self.clone(), lane.clone());
-        let spawned = std::thread::Builder::new().name("share-lane-out".into()).spawn(move || {
-            while let Ok(f) = rx.recv() {
-                let r = write(&f);
-                me.queued.fetch_sub(f.len(), Ordering::Relaxed);
-                if r.is_err() {
-                    sess.lost_lane();
-                    break;
-                }
+        let sess = Arc::downgrade(self);
+        self.lanes.add(write, move || {
+            if let Some(s) = sess.upgrade() {
+                s.lost_lane();
             }
         });
-        if spawned.is_ok() && !self.lanes.over.load(Ordering::Acquire) {
-            self.lanes.list.lock().unwrap_or_else(PoisonError::into_inner).push(lane);
-        }
     }
 
     /// After a `Welcome` that allows lanes: the first connection becomes a
@@ -2109,10 +2273,13 @@ impl Session {
     fn run_lane(self: Arc<Self>, key: &str) {
         let Ok((sock, conn)) = dial(&self.srv, proto::ALPN) else { return };
         let (Ok(mut reader), Ok(keep)) = (sock.try_clone(), sock.try_clone()) else { return };
-        if self.lanes.over.load(Ordering::Acquire) {
-            return;
+        {
+            let mut socks = self.lanes.socks.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.lanes.over.load(Ordering::Acquire) {
+                return;
+            }
+            socks.push(keep);
         }
-        self.lanes.socks.lock().unwrap_or_else(PoisonError::into_inner).push(keep);
         let _ = reader.set_read_timeout(Some(IDLE));
         let conn = Arc::new((Mutex::new(conn), sock));
         let mut join = Vec::new();
@@ -2972,7 +3139,22 @@ impl Session {
 
 /// The tunnel name in a Welcome URL: the first label of its host.
 fn issued_name(url: &str) -> String {
-    url.trim_start_matches("https://").split(['.', ':', '/']).next().unwrap_or("").to_owned()
+    let rest = match url.split_once("://") {
+        Some((scheme, after)) if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") => after,
+        _ => url,
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    host.split('.').next().unwrap_or("").to_owned()
+}
+
+/// Whether the CLI should print the "reserved names are in use, so this address
+/// gets a random ending" note when a tunnel goes live at `url` for `--name wanted`.
+/// Suppresses the warning when the edge actually granted `wanted` (e.g. a reclaimed
+/// recent random link), and shows it whenever the granted subdomain differs.
+fn should_warn_full_quota(wanted: &str, url: &str) -> bool {
+    let got = issued_name(url);
+    got.is_empty() || !got.eq_ignore_ascii_case(wanted)
 }
 
 /// One connection to the edge, until it ends. Returns how it ended and,
@@ -3090,7 +3272,8 @@ usage: kiri share PORT | HOST:PORT | CONTAINER [NAME | --name NAME] [--auth USER
        kiri share reserve NAME     ask to keep NAME.runkiri.cloud for yourself
        kiri share names            your reserved names, and requests waiting for review
        kiri share release NAME     give a reserved name up, or withdraw a request
-       kiri share login [--dev LOGIN]
+       kiri share login [--team TEAM]
+       kiri share login --dev [LOGIN]
        kiri share logout
        kiri share status [--json]
 
@@ -3149,8 +3332,8 @@ pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
     let mut i = 0;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
+    while v >= 1000.0 && i < UNITS.len() - 1 {
+        v /= 1000.0;
         i += 1;
     }
     if i == 0 { format!("{n} B") } else if v >= 100.0 { format!("{v:.0} {}", UNITS[i]) } else { format!("{v:.1} {}", UNITS[i]) }
@@ -3191,7 +3374,7 @@ fn shorten(path: &str, max: usize) -> String {
 }
 
 /// Prints events the way `kiri share` shows them.
-fn printer(target: String, protected: bool) -> impl Fn(Event) + Send + Sync + 'static {
+fn printer(target: String, protected: bool, full_warning: Option<(String, u64)>) -> impl Fn(Event) + Send + Sync + 'static {
     let p = Paint::new();
     let shown_url = Mutex::new(None::<String>);
     let header_done = AtomicBool::new(false);
@@ -3213,6 +3396,15 @@ fn printer(target: String, protected: bool) -> impl Fn(Event) + Send + Sync + 's
             if !first {
                 println!("  {}  {} {}", p.accent("●"), p.dim("new address:"), p.bold(&url));
                 return;
+            }
+            if let Some((ref wanted, limit)) = full_warning
+                && should_warn_full_quota(wanted, &url)
+            {
+                println!(
+                    "  {}  {}",
+                    p.dim("·"),
+                    p.dim(&format!("Your plan's {limit} reserved name{} in use, so this address gets a random ending. See `kiri share names`.", if limit == 1 { " is" } else { "s are" }))
+                );
             }
             println!("  {}  {:<9}{}", p.accent("●"), "linked", target);
             println!("  {}  {:<9}{}", p.accent("●"), "live", p.accent(&p.bold(&url)));
@@ -3377,6 +3569,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 Err(e) => return Err(e),
             };
             let name = parsed.name;
+            let mut full_warning: Option<(String, u64)> = None;
             if let Some(n) = name.as_ref().filter(|_| !parsed.no_reserve) {
                 let p = Paint::new();
                 match auto_reserve(n) {
@@ -3395,19 +3588,14 @@ pub fn run(args: &[String]) -> io::Result<()> {
                         println!("  {}  {}", p.accent("◌"), p.dim(&format!("{n} is waiting for review, so this share gets a random address for now.")));
                     }
                     Ok(AutoReserve::Full(limit)) => {
-                        println!();
-                        println!(
-                            "  {}  {}",
-                            p.dim("·"),
-                            p.dim(&format!("Your plan's {limit} reserved name{} in use, so this address gets a random ending. See `kiri share names`.", if limit == 1 { " is" } else { "s are" }))
-                        );
+                        full_warning = Some((n.clone(), limit));
                     }
                     Ok(AutoReserve::Mine | AutoReserve::Unavailable) | Err(_) => {}
                 }
             }
             let failed = Arc::new(Mutex::new(None::<String>));
             let protected = parsed.auth.is_some();
-            let print: Box<dyn Fn(Event) + Send + Sync> = if parsed.json { Box::new(|e| println!("{}", event_json(&e))) } else { Box::new(printer(target.display.clone(), protected)) };
+            let print: Box<dyn Fn(Event) + Send + Sync> = if parsed.json { Box::new(|e| println!("{}", event_json(&e))) } else { Box::new(printer(target.display.clone(), protected, full_warning)) };
             let f = failed.clone();
             let traffic = TrafficFile::start();
             let handle = start(Options { target, name, app: false, auth: parsed.auth }, move |e| {
@@ -3436,33 +3624,182 @@ pub fn run(args: &[String]) -> io::Result<()> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoginCliArgs {
+    Dev(String),
+    Device { team: Option<String> },
+}
+
+fn parse_login_cli_args(args: &[String]) -> io::Result<LoginCliArgs> {
+    let mut dev: Option<String> = None;
+    let mut team: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--dev" {
+            let next = args.get(i + 1).filter(|s| !s.starts_with('-'));
+            let login = next.map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("dev");
+            dev = Some(login.to_owned());
+            if next.is_some() {
+                i += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("--dev=") {
+            let v = v.trim();
+            dev = Some(if v.is_empty() { "dev".to_owned() } else { v.to_owned() });
+        } else if a == "--team" {
+            let Some(v) = args.get(i + 1).map(|s| s.trim()).filter(|s| !s.is_empty() && !s.starts_with('-')) else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: kiri share login [--team TEAM]"));
+            };
+            team = Some(v.to_owned());
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--team=") {
+            let v = v.trim();
+            if v.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: kiri share login [--team TEAM]"));
+            }
+            team = Some(v.to_owned());
+        } else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown option for `kiri share login`: {a}")));
+        }
+        i += 1;
+    }
+    if dev.is_some() && team.is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "`--team` cannot be combined with `--dev`"));
+    }
+    if let Some(login) = dev {
+        return Ok(LoginCliArgs::Dev(login));
+    }
+    Ok(LoginCliArgs::Device { team })
+}
+
+fn valid_port_suffix(after: &str) -> bool {
+    if after.is_empty() {
+        return true;
+    }
+    let Some(port) = after.strip_prefix(':') else {
+        return false;
+    };
+    !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Only open `https://` URLs (or local loopback `http://` for dev edges) with
+/// an RFC 3986 safe subset, no userinfo (`@`), and no shell/terminal control characters.
+fn safe_browser_url(url: &str) -> bool {
+    if url.is_empty() || url.len() > 2048 {
+        return false;
+    }
+    if !url.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~' | b':' | b'/' | b'?' | b'#' | b'[' | b']' | b'&' | b'=' | b'+' | b'%' | b',')
+    }) {
+        return false;
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') || authority.starts_with(':') || authority.starts_with('.') {
+            return false;
+        }
+        let host = if let Some(after) = authority.strip_prefix('[') {
+            let Some((h, port)) = after.split_once(']') else { return false };
+            if h.is_empty() || !valid_port_suffix(port) {
+                return false;
+            }
+            h
+        } else if let Some((h, port)) = authority.rsplit_once(':') {
+            if h.is_empty() || !valid_port_suffix(&format!(":{port}")) {
+                return false;
+            }
+            h
+        } else {
+            authority
+        };
+        return !host.is_empty() && !host.ends_with('.');
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+        if authority.contains('@') {
+            return false;
+        }
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            if let Some(after) = authority.strip_prefix(host)
+                && valid_port_suffix(after)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn open_browser(url: &str) {
+    if !safe_browser_url(url) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()).unwrap_or_else(|| "C:\\Windows".into());
+        let rundll32 = std::path::PathBuf::from(root).join("System32").join("rundll32.exe");
+        let _ = std::process::Command::new(rundll32)
+            .args(["url.dll,FileProtocolHandler", url])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
 fn login_cli(args: &[String]) -> io::Result<()> {
     let p = Paint::new();
-    if let Some(i) = args.iter().position(|a| a == "--dev") {
-        let login = args.get(i + 1).map_or("dev", String::as_str);
-        let who = login_dev(login)?;
-        println!("Signed in to Kiri Share as {} (development edge).", p.bold(&who));
-        return Ok(());
-    }
-    let code = login_start()?;
+    let team = match parse_login_cli_args(args)? {
+        LoginCliArgs::Dev(login) => {
+            let who = sanitize_terminal_text(&login_dev(&login)?, 80);
+            println!("Signed in to Kiri Share as {} (development edge).", p.bold(&who));
+            return Ok(());
+        }
+        LoginCliArgs::Device { team } => team,
+    };
+    let code = login_device_start(team.as_deref())?;
+    let open_url = code.verification_uri_complete.as_deref().unwrap_or(&code.verification_uri);
     println!();
-    println!("  {}  Sign in to Kiri Share with GitHub", p.accent(&p.bold("◆")));
-    println!("     Open {} and enter", p.bold(&code.verification_uri));
+    println!("  {}  Sign in to Kiri Cloud", p.accent(&p.bold("◆")));
+    println!("     Open {} and confirm code", p.bold(open_url));
     println!();
     println!("         {}", p.accent(&p.bold(&code.user_code)));
     println!();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(&code.verification_uri).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-    #[cfg(windows)]
-    let _ = std::process::Command::new("cmd").args(["/c", "start", "", &code.verification_uri]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    open_browser(open_url);
     println!("     {}", p.dim("Waiting for you to approve…"));
     let mut wait = code.interval;
     loop {
-        std::thread::sleep(wait);
-        match login_poll(&code)? {
-            LoginPoll::Pending(next) => wait = next,
-            LoginPoll::Done(who) => {
-                println!("  {}  Signed in as {}.", p.accent("●"), p.bold(&who));
+        let Some(sleep_for) = poll_sleep_duration(wait, Instant::now(), code.expires) else {
+            return Err(io::Error::other("the sign-in code expired; run `kiri share login` again"));
+        };
+        std::thread::sleep(sleep_for);
+        match login_device_poll(&code)? {
+            DeviceLoginPoll::Pending { slow_down } => wait = next_poll_wait(wait, slow_down),
+            DeviceLoginPoll::Done(acc) => {
+                if let Some(team) = acc.team {
+                    println!("  {}  Signed in as {} ({}).", p.accent("●"), p.bold(&acc.login), p.dim(&team));
+                } else {
+                    println!("  {}  Signed in as {}.", p.accent("●"), p.bold(&acc.login));
+                }
                 return Ok(());
             }
         }
@@ -3810,10 +4147,25 @@ mod tests {
     #[test]
     fn sizes_and_limits() {
         assert_eq!(human_bytes(512), "512 B");
-        assert_eq!(human_bytes(1536), "1.5 KB");
-        assert_eq!(human_bytes(512 * 1024), "512 KB");
-        assert_eq!(limits_line(512 * 1024, 10 << 30, true), "512 KB/s · 10.0 GB left this month · browsers see a warning page first");
+        assert_eq!(human_bytes(1500), "1.5 KB");
+        assert_eq!(human_bytes(500_000), "500 KB");
+        assert_eq!(human_bytes(10_000_000_000), "10.0 GB");
+        assert_eq!(human_bytes(250_000_000_000), "250 GB");
+        assert_eq!(limits_line(500_000, 10_000_000_000, true), "500 KB/s · 10.0 GB left this month · browsers see a warning page first");
         assert_eq!(limits_line(0, u64::MAX, false), "no speed limit");
+    }
+
+    #[test]
+    fn full_quota_warning_matches_granted_url() {
+        assert_eq!(issued_name("https://berth-ts7hv4.runkiri.cloud"), "berth-ts7hv4");
+        assert_eq!(issued_name("HTTPS://Staging-k9m2p7.runkiri.cloud:8443/path"), "Staging-k9m2p7");
+        // Reclaimed exact name: do not print a false "gets a random ending" warning.
+        assert!(!should_warn_full_quota("berth-ts7hv4", "https://berth-ts7hv4.runkiri.cloud"));
+        assert!(!should_warn_full_quota("Berth-TS7HV4", "https://berth-ts7hv4.runkiri.cloud"));
+        // Random ending added (ordinary name or expired random name): warn.
+        assert!(should_warn_full_quota("my-server", "https://my-server-k9m2p7.runkiri.cloud"));
+        assert!(should_warn_full_quota("berth-ts7hv4", "https://berth-x9k2p4.runkiri.cloud"));
+        assert!(should_warn_full_quota("my-server", ""));
     }
 
     #[test]
@@ -3854,21 +4206,20 @@ mod tests {
 
     #[test]
     fn config_round_trip() {
-        let dir = std::env::temp_dir().join(format!("kiri-share-test-{}", std::process::id()));
-        let path = dir.join("share.json");
-        // SAFETY: this is the only test that reads KIRI_SHARE_CONFIG.
-        unsafe { std::env::set_var("KIRI_SHARE_CONFIG", &path) };
-        let cfg = load().unwrap();
+        let path = test_config_path();
+        let _ = std::fs::remove_file(&path);
+        let cfg = load_from(&path).unwrap();
         assert_eq!(cfg.device.len(), 32, "a device id is made on first load");
         let saved = Config { server: Some("edge.example:8443".into()), token: Some("ks_x".into()), login: Some("ada".into()), device: cfg.device.clone() };
-        save(&saved).unwrap();
-        assert_eq!(load().unwrap(), saved);
+        save_to(&path, &saved).unwrap();
+        let persisted: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted, saved);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -3897,6 +4248,108 @@ mod tests {
         assert_eq!(device_code_deadline(now, 900), now + Duration::from_secs(900));
         // A hostile expires_in neither panics nor waits more than an hour.
         assert_eq!(device_code_deadline(now, u64::MAX), now + Duration::from_secs(MAX_DEVICE_CODE_SECS));
+    }
+
+    #[test]
+    fn device_login_parsing_and_browser_url_safety() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_login_cli_args(&s(&[])).unwrap(), LoginCliArgs::Device { team: None });
+        assert_eq!(parse_login_cli_args(&s(&["--team", "acme"])).unwrap(), LoginCliArgs::Device { team: Some("acme".into()) });
+        assert_eq!(parse_login_cli_args(&s(&["--team=kiri-qa"])).unwrap(), LoginCliArgs::Device { team: Some("kiri-qa".into()) });
+        assert_eq!(parse_login_cli_args(&s(&["--dev"])).unwrap(), LoginCliArgs::Dev("dev".into()));
+        assert_eq!(parse_login_cli_args(&s(&["--dev", ""])).unwrap(), LoginCliArgs::Dev("dev".into()));
+        assert_eq!(parse_login_cli_args(&s(&["--dev="])).unwrap(), LoginCliArgs::Dev("dev".into()));
+        assert_eq!(parse_login_cli_args(&s(&["--dev", "alice"])).unwrap(), LoginCliArgs::Dev("alice".into()));
+        assert!(parse_login_cli_args(&s(&["--team"])).is_err());
+        assert!(parse_login_cli_args(&s(&["--team", "   "])).is_err());
+        assert!(parse_login_cli_args(&s(&["--team=   "])).is_err());
+        assert!(parse_login_cli_args(&s(&["--team", "acme", "--dev", "alice"])).is_err());
+        assert!(parse_login_cli_args(&s(&["--bogus"])).is_err());
+
+        // Device label uses human-readable "Kiri on <host>" instead of random hex install ID.
+        assert_eq!(device_start_body("MacBook Pro", Some("acme")), json!({"device": "Kiri on MacBook Pro", "team": "acme"}));
+        assert_eq!(device_start_body("", None), json!({"device": "Kiri"}));
+
+        // parse_device_code validates HTTP 2xx, non-empty fields, safe URLs, clamps interval to 60s, and strips terminal controls.
+        let v = json!({
+            "device_code": "kdc_abc",
+            "user_code": "QGJZ\x1b[31m-DZGK\u{202E}",
+            "verification_uri": "https://app.runkiri.com/cli",
+            "verification_uri_complete": "https://app.runkiri.com/cli?code=QGJZ-DZGK&team=acme",
+            "expires_in": 600,
+            "interval": 3600
+        });
+        let dc = parse_device_code(200, &v, 600).unwrap();
+        assert_eq!(dc.user_code, "QGJZ[31m-DZGK");
+        assert_eq!(dc.verification_uri, "https://app.runkiri.com/cli");
+        assert_eq!(dc.verification_uri_complete.as_deref(), Some("https://app.runkiri.com/cli?code=QGJZ-DZGK&team=acme"));
+        assert_eq!(dc.interval, Duration::from_secs(MAX_POLL_INTERVAL_SECS));
+
+        // Unsafe verification_uri_complete falls back to None (using verification_uri); unsafe verification_uri is rejected.
+        let bad_complete = json!({
+            "device_code": "kdc_abc",
+            "user_code": "QGJZ-DZGK",
+            "verification_uri": "https://app.runkiri.com/cli",
+            "verification_uri_complete": "javascript:alert(1)"
+        });
+        assert_eq!(parse_device_code(200, &bad_complete, 600).unwrap().verification_uri_complete, None);
+        assert!(parse_device_code(200, &json!({"device_code": "kdc_1", "user_code": "AA", "verification_uri": "javascript:alert(1)"}), 600).is_err());
+        assert!(parse_device_code(500, &v, 600).is_err());
+        assert!(parse_device_code(200, &json!({"device_code": "", "user_code": "AA", "verification_uri": "https://app.runkiri.com/cli"}), 600).is_err());
+
+        // Polling sleep caps to remaining expiry lifetime.
+        let now = Instant::now();
+        assert_eq!(poll_sleep_duration(Duration::from_secs(60), now, now + Duration::from_secs(7)), Some(Duration::from_secs(7)));
+        assert_eq!(poll_sleep_duration(Duration::from_secs(5), now, now), None);
+
+        // Polling lifecycle: pending -> slow_down accumulation (preserved across subsequent pending polls, capped at 60s) -> done (persisted) + denied + team fallback.
+        let path = test_config_path();
+        let _ = std::fs::remove_file(&path);
+        let mut cfg = Config { device: "dev123".into(), ..Default::default() };
+        assert_eq!(handle_device_poll_response_to(&path, &mut cfg, 202, &json!({"pending": true})).unwrap(), DeviceLoginPoll::Pending { slow_down: false });
+        assert_eq!(handle_device_poll_response_to(&path, &mut cfg, 202, &json!({"pending": true, "slow_down": true})).unwrap(), DeviceLoginPoll::Pending { slow_down: true });
+        let w1 = next_poll_wait(Duration::from_secs(5), true);
+        let w2 = next_poll_wait(w1, false);
+        let w3 = next_poll_wait(w2, true);
+        let w4 = next_poll_wait(Duration::from_secs(58), true);
+        assert_eq!((w1, w2, w3, w4), (Duration::from_secs(10), Duration::from_secs(10), Duration::from_secs(15), Duration::from_secs(60)));
+        assert!(handle_device_poll_response_to(&path, &mut cfg, 401, &json!({"error": "the sign-in was denied"})).is_err());
+        let done = handle_device_poll_response_to(&path, &mut cfg, 200, &json!({
+            "token": "kiri_tok_xyz",
+            "login": "alice",
+            "org": {"id": "11", "slug": "kiri-qa", "name": "Kiri Staging QA"}
+        })).unwrap();
+        assert_eq!(done, DeviceLoginPoll::Done(LoginAccount { login: "alice".into(), team: Some("Kiri Staging QA".into()) }));
+        assert_eq!(cfg.token.as_deref(), Some("kiri_tok_xyz"));
+        assert_eq!(cfg.login.as_deref(), Some("alice"));
+        let persisted: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted.token.as_deref(), Some("kiri_tok_xyz"));
+        assert_eq!(persisted.login.as_deref(), Some("alice"));
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(device_poll_team(&json!({"org": {"id": "1", "slug": "alice", "name": "alice"}}), "alice"), None);
+        assert_eq!(device_poll_team(&json!({"org": {"id": "11", "slug": "kiri-qa"}}), "alice").as_deref(), Some("kiri-qa"));
+        assert_eq!(device_poll_team(&json!({}), "alice"), None);
+
+        // Browser URL safety: accepts valid https and loopback http; blocks userinfo @, shell chars, non-loopback http.
+        assert!(safe_browser_url("https://app.runkiri.com/cli?code=QGJZ-DZGK&team=acme"));
+        assert!(safe_browser_url("https://app-staging.runkiri.com/cli"));
+        assert!(safe_browser_url("http://127.0.0.1:8080/cli?code=ABCD-EFGH"));
+        assert!(safe_browser_url("http://localhost:5173/cli"));
+        assert!(safe_browser_url("http://[::1]:5173/cli"));
+        assert!(!safe_browser_url("http://localhost:pass@evil.example/cli"));
+        assert!(!safe_browser_url("http://127.0.0.1:80@evil.example/cli"));
+        assert!(!safe_browser_url("http://[::1]:80@evil.example/cli"));
+        assert!(!safe_browser_url("https://app.runkiri.com@evil.example/cli"));
+        assert!(!safe_browser_url("https://?x=1"));
+        assert!(!safe_browser_url("https://#frag"));
+        assert!(!safe_browser_url("http://evil.example/cli"));
+        assert!(!safe_browser_url("http://localhost.evil.example/cli"));
+        assert!(!safe_browser_url("file:///etc/passwd"));
+        assert!(!safe_browser_url("javascript:alert(1)"));
+        assert!(!safe_browser_url("https://app.runkiri.com/cli?x=1\"&calc"));
+        assert!(!safe_browser_url("https://app.runkiri.com/cli?x=$(id)"));
+        assert!(!safe_browser_url("https://app.runkiri.com/cli\nfoo"));
     }
 
     #[test]
@@ -4568,5 +5021,61 @@ mod tests {
         edge.send_msg(Msg::Close { stream: 3 });
         let (r3, _) = edge.read_stream_to_end(3);
         assert!(std::str::from_utf8(&r3).unwrap().starts_with("HTTP/1.1 200 OK"));
+    }
+
+    #[test]
+    fn share_lanes_end_drops_senders_exits_writer_threads_and_releases_resources() {
+        struct DropGuard(Arc<AtomicUsize>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let lanes = Lanes::default();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+
+        // 16 lanes (matching a live multi-lane share session): each closure owns a
+        // DropGuard just like a live lane owns its Arc<(Mutex<ClientConnection>, TcpStream)>.
+        for _ in 0..16 {
+            let guard = DropGuard(dropped.clone());
+            let w = writes.clone();
+            lanes.add(
+                move |_bytes| {
+                    let _keep = &guard;
+                    w.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                },
+                || {},
+            );
+        }
+        for _ in 0..16 {
+            assert!(lanes.pick().unwrap().send(b"hello".to_vec()));
+        }
+
+        lanes.end();
+
+        // Every share-lane-out thread must exit promptly once Lanes::end() clears the
+        // list and drops the sole SyncSenders; previously `Arc<Lane>` inside the
+        // thread kept `tx` alive forever, leaking 16 threads + 16 sockets per reconnect
+        // until the GUI hit macOS's 256-fd limit (os error 24).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dropped.load(Ordering::Acquire) < 16 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(dropped.load(Ordering::Acquire), 16, "all 16 lane writers must exit and drop their resources");
+        assert!(writes.load(Ordering::Acquire) >= 1);
+
+        // Adding a lane after end() must also drop its closure immediately without spawning/leaking.
+        let late_guard = DropGuard(dropped.clone());
+        lanes.add(
+            move |_| {
+                let _keep = &late_guard;
+                Ok(())
+            },
+            || {},
+        );
+        assert_eq!(dropped.load(Ordering::Acquire), 17, "late add after end() must drop immediately");
     }
 }

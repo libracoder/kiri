@@ -47,7 +47,7 @@ const DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
 /// percent-encoded `:authority` pseudo-headers on incoming HTTP/2 `HEADERS`
 /// frames before `h2` parses them.
 #[derive(Debug)]
-pub(super) struct H2AuthStream<S> {
+pub(crate) struct H2AuthStream<S> {
     inner: S,
     state: State,
     /// Bytes ready to hand to the caller (`out_pos..out.len()`).
@@ -68,7 +68,7 @@ enum State {
 }
 
 impl<S> H2AuthStream<S> {
-    pub(super) fn new(inner: S) -> Self {
+    pub(crate) fn new(inner: S) -> Self {
         Self {
             inner,
             state: State::Preface,
@@ -169,6 +169,14 @@ impl<S> H2AuthStream<S> {
             self.out_pos = 0;
         }
         true
+    }
+}
+
+impl<S: tonic::transport::server::Connected> tonic::transport::server::Connected for H2AuthStream<S> {
+    type ConnectInfo = S::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
     }
 }
 

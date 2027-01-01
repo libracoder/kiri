@@ -31,7 +31,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// WSL → Windows: a connection to the proxy or host-gateway on the port in the data (u16 BE).
+/// WSL → Windows: a connection to an explicitly requested proxy (u16 BE).
 pub const OPEN: u8 = 1;
 pub const DATA: u8 = 2;
 /// No more data from this side (a half-close).
@@ -45,10 +45,26 @@ pub const LISTEN: u8 = 6;
 pub const LISTENING: u8 = 7;
 /// Windows → WSL: start the dynamic `192.168.65.254` catch-all host-gateway
 /// listener (empty data, or 4-byte IPv4 override).
-pub const LISTEN_HOST: u8 = 8;
+/// Kind 8 used unqualified OPEN frames. A mixed-version pair must leave
+/// dynamic forwarding off, even if the target is also a configured proxy.
+pub const LISTEN_HOST: u8 = 10;
+/// WSL → Windows: target port and a fresh daemon policy for this connection.
+const OPEN_HOST: u8 = 11;
 /// WSL → Windows: the distro's catch-all host-gateway port (u16 BE), or 0
 /// when it could not listen or configure nftables.
 pub const LISTENING_HOST: u8 = 9;
+/// Windows → WSL: start the root-only `/run/kiri-hostbridge.sock` listener
+/// for opt-in machine host-bridge HTTP requests (browser open and clipboard).
+pub const LISTEN_BRIDGE: u8 = 12;
+/// WSL → Windows: 1-byte status for `LISTEN_BRIDGE` (1 = listening, 0 = failed).
+pub const LISTENING_BRIDGE: u8 = 13;
+/// WSL → Windows: open one host-bridge HTTP stream over DATA/EOF/CLOSE frames.
+pub const OPEN_BRIDGE: u8 = 14;
+
+/// Root-only Unix socket inside WSL where `kiri hostrelay` accepts host-bridge
+/// connections from `kiri daemon` (never exposed to containers or WSL interop).
+#[cfg(unix)]
+pub const HOST_BRIDGE_RELAY_SOCK: &str = "/run/kiri-hostbridge.sock";
 
 /// What `host.docker.internal`, `host.kiri.internal`, and `host-gateway`
 /// resolve to inside WSL 2 containers when the Windows host relay is active,
@@ -152,7 +168,12 @@ pub fn wsl_host_active() -> bool {
 /// Neither end sends more data than this in a frame; a longer one is refused
 /// before it is allocated.
 const CHUNK: usize = 64 * 1024;
-const MAX_FRAME: usize = 1 << 20;
+pub const MAX_FRAME: usize = 1 << 20;
+/// Cap on unexpected non-protocol output read when a peer (such as `wsl.exe`)
+/// writes an error message to stdout instead of binary frames. Even so
+/// truncation aligns on UTF-16 code-unit boundaries.
+const MAX_UNEXPECTED_BYTES: usize = 1024;
+const MAX_UNEXPECTED_CHARS: usize = 240;
 /// Frames waiting for one connection's writer. When it is full the reader
 /// waits, which slows the other connections too; a proxy relay has a few
 /// connections that all keep reading, and nothing grows without bound.
@@ -171,21 +192,176 @@ pub fn send(out: &Out, kind: u8, id: u32, data: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
+/// Reader that can expose already-buffered trailing bytes without issuing a
+/// blocking read syscall.
+pub trait FrameRead: Read {
+    fn buffered_tail(&self) -> &[u8] {
+        &[]
+    }
+}
+
+impl<R: Read> FrameRead for BufReader<R> {
+    fn buffered_tail(&self) -> &[u8] {
+        self.buffer()
+    }
+}
+
+impl FrameRead for &[u8] {
+    fn buffered_tail(&self) -> &[u8] {
+        self
+    }
+}
+
+impl FrameRead for io::PipeReader {}
+
+fn read_fill(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+fn is_text_char(c: char) -> bool {
+    let u = c as u32;
+    if matches!(c, '\t' | '\r' | '\n') {
+        return true;
+    }
+    if c.is_control() || c == '\u{FFFD}' {
+        return false;
+    }
+    // Reject Unicode Private Use Areas and noncharacters so arbitrary binary
+    // bytes decoded as UTF-16LE are not mistaken for readable text.
+    !matches!(u, 0xE000..=0xF8FF | 0xFDD0..=0xFDEF | 0xF0000..=0x10FFFF) && (u & 0xFFFE) != 0xFFFE
+}
+
+fn decode_utf8_checked(bytes: &[u8], allow_trailing_incomplete: bool) -> Option<&str> {
+    let s = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) if allow_trailing_incomplete && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    s.chars().all(is_text_char).then_some(s)
+}
+
+fn decode_utf16le_checked(bytes: &[u8], allow_trailing_incomplete: bool) -> Option<String> {
+    let (body, bom) = bytes.strip_prefix(&[0xFF, 0xFE]).map_or((bytes, false), |rest| (rest, true));
+    let (chunks, rem) = body.as_chunks::<2>();
+    if chunks.is_empty() || (!allow_trailing_incomplete && !rem.is_empty()) {
+        return None;
+    }
+    let mut iter = char::decode_utf16(chunks.iter().map(|&p| u16::from_le_bytes(p))).peekable();
+    let mut out = String::with_capacity(chunks.len());
+    while let Some(res) = iter.next() {
+        match res {
+            Ok(c) if is_text_char(c) => out.push(c),
+            Err(e)
+                if allow_trailing_incomplete
+                    && iter.peek().is_none()
+                    && (0xD800..=0xDBFF).contains(&e.unpaired_surrogate()) =>
+            {
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if !bom {
+        // Without a BOM, require mostly alphanumeric, whitespace, or ASCII
+        // punctuation so random high-byte pairs are not mistaken for text.
+        let total = out.chars().count();
+        let plausible = out
+            .chars()
+            .filter(|c| c.is_alphanumeric() || c.is_whitespace() || c.is_ascii_punctuation())
+            .count();
+        if total < 2 || plausible * 2 < total {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn looks_like_text_prefix(h: &[u8; 9]) -> bool {
+    decode_utf8_checked(h, true).is_some() || decode_utf16le_checked(h, true).is_some()
+}
+
+/// Decodes unexpected UTF-16LE (as written by `wsl.exe`) or UTF-8 text from a
+/// failed frame read, collapsing whitespace into one concise log line.
+/// Returns `None` for binary protocol errors so callers keep the raw frame error.
+fn decode_unexpected_text(bytes: &[u8], truncated: bool) -> Option<String> {
+    let raw = if bytes.starts_with(&[0xFF, 0xFE]) {
+        decode_utf16le_checked(bytes, truncated)?
+    } else if let Some(s) = decode_utf8_checked(bytes, truncated) {
+        s.to_owned()
+    } else if bytes.len() >= 4 {
+        decode_utf16le_checked(bytes, truncated)?
+    } else {
+        return None;
+    };
+    let collapsed = raw
+        .trim_start_matches('\u{feff}')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let char_count = collapsed.chars().count();
+    if char_count < 3 {
+        return None;
+    }
+    if char_count <= MAX_UNEXPECTED_CHARS {
+        Some(collapsed)
+    } else {
+        let mut cut: String = collapsed.chars().take(MAX_UNEXPECTED_CHARS).collect();
+        cut.push_str("...");
+        Some(cut)
+    }
+}
+
 /// The next frame, or None when the other end has gone.
-pub fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, u32, Vec<u8>)>> {
+pub fn read_frame(r: &mut impl FrameRead) -> io::Result<Option<(u8, u32, Vec<u8>)>> {
     let mut h = [0u8; 9];
-    match r.read_exact(&mut h) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let got = read_fill(r, &mut h)?;
+    if got == 0 {
+        return Ok(None);
+    }
+    if got < h.len() {
+        if let Some(text) = decode_unexpected_text(&h[..got], false) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected output: {text}")));
+        }
+        return Ok(None);
     }
     let id = u32::from_be_bytes([h[1], h[2], h[3], h[4]]);
     let len = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) as usize;
     if len > MAX_FRAME {
+        if looks_like_text_prefix(&h) {
+            let tail = r.buffered_tail();
+            let cap = tail.len().min(MAX_UNEXPECTED_BYTES - h.len());
+            let mut sample = Vec::with_capacity(h.len() + cap);
+            sample.extend_from_slice(&h);
+            sample.extend_from_slice(&tail[..cap]);
+            if let Some(text) = decode_unexpected_text(&sample, true) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected output: {text}")));
+            }
+        }
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {len} bytes")));
     }
     let mut data = vec![0u8; len];
-    r.read_exact(&mut data)?;
+    let n = read_fill(r, &mut data)?;
+    if n < len {
+        let cap = n.min(MAX_UNEXPECTED_BYTES - h.len());
+        let mut sample = Vec::with_capacity(h.len() + cap);
+        sample.extend_from_slice(&h);
+        sample.extend_from_slice(&data[..cap]);
+        if let Some(text) = decode_unexpected_text(&sample, n > cap) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected output: {text}")));
+        }
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+    }
     Ok(Some((h[0], id, data)))
 }
 
@@ -193,15 +369,35 @@ fn port_of(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
 }
 
-enum Op {
+pub enum Op {
     Data(Vec<u8>),
     Eof,
+}
+
+enum RelayStream {
+    Tcp(Arc<TcpStream>),
+    #[cfg(unix)]
+    Unix(Arc<std::os::unix::net::UnixStream>),
+}
+
+impl RelayStream {
+    fn shutdown(&self, how: Shutdown) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.shutdown(how);
+            }
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.shutdown(how);
+            }
+        }
+    }
 }
 
 struct Entry {
     tx: SyncSender<Op>,
     /// Set once the connection is made; a CLOSE before then just forgets it.
-    stream: Option<TcpStream>,
+    stream: Option<RelayStream>,
 }
 
 #[derive(Default)]
@@ -240,15 +436,15 @@ impl Conns {
         if let Some(prev) = prev
             && let Some(stream) = prev.stream
         {
-            let _ = stream.shutdown(Shutdown::Both);
+            stream.shutdown(Shutdown::Both);
         }
         Some(rx)
     }
 
-    fn close(&self, id: u32) -> bool {
+    pub fn close(&self, id: u32) -> bool {
         let Some(e) = self.state().entries.remove(&id) else { return false };
         if let Some(s) = e.stream {
-            let _ = s.shutdown(Shutdown::Both);
+            s.shutdown(Shutdown::Both);
         }
         true
     }
@@ -261,7 +457,7 @@ impl Conns {
         };
         for (_, e) in entries {
             if let Some(s) = e.stream {
-                let _ = s.shutdown(Shutdown::Both);
+                s.shutdown(Shutdown::Both);
             }
         }
     }
@@ -289,21 +485,20 @@ impl Conns {
 /// as DATA, then EOF; what arrives for it (`rx`) is written to it.
 fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
-    let (Ok(reader), Ok(writer)) = (stream.try_clone(), stream.try_clone()) else {
-        conns.close(id);
-        let _ = send(out, CLOSE, id, &[]);
-        return;
-    };
+    // Shared, not `try_clone`d: on Windows `shutdown` on a duplicate of a socket from
+    // `connect_timeout` can fail with `WSAENOTCONN`, losing the end of stream.
+    let stream = Arc::new(stream);
+    let (reader, writer) = (stream.clone(), stream.clone());
     let (attached, to_shutdown) = {
         let mut s = conns.state();
         match s.entries.get_mut(&id) {
-            Some(e) => (true, e.stream.replace(stream)),
+            Some(e) => (true, e.stream.replace(RelayStream::Tcp(stream))),
             // Closed while it was being made.
-            None => (false, Some(stream)),
+            None => (false, Some(RelayStream::Tcp(stream))),
         }
     };
     if let Some(s) = to_shutdown {
-        let _ = s.shutdown(Shutdown::Both);
+        s.shutdown(Shutdown::Both);
     }
     if !attached {
         return;
@@ -321,8 +516,10 @@ fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpS
     };
     let done2 = done.clone();
     let (c, o) = (conns.clone(), out.clone());
-    std::thread::spawn(move || {
-        let mut writer = writer;
+    // Not `thread::spawn`, which panics when out of threads and so ends the
+    // relay: only this connection closes, and the other end is told.
+    let wrote = std::thread::Builder::new().spawn(move || {
+        let mut writer = &*writer;
         for op in rx {
             match op {
                 Op::Data(d) => {
@@ -343,8 +540,8 @@ fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpS
     });
     let o = out.clone();
     let c = conns.clone();
-    std::thread::spawn(move || {
-        let mut reader = reader;
+    let read = std::thread::Builder::new().spawn(move || {
+        let mut reader = &*reader;
         let mut buf = vec![0u8; CHUNK];
         loop {
             match reader.read(&mut buf) {
@@ -372,15 +569,213 @@ fn attach(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: TcpS
         }
         done();
     });
+    if (wrote.is_err() || read.is_err()) && conns.close(id) {
+        let _ = send(out, CLOSE, id, &[]);
+    }
+}
+
+/// Joins a Unix socket stream to connection `id` on the WSL side (used by
+/// the root-only `/run/kiri-hostbridge.sock` relay).
+#[cfg(unix)]
+fn attach_unix(conns: &Arc<Conns>, out: &Out, id: u32, rx: Receiver<Op>, stream: std::os::unix::net::UnixStream) {
+    let stream = Arc::new(stream);
+    let (reader, writer) = (stream.clone(), stream.clone());
+    let (attached, to_shutdown) = {
+        let mut s = conns.state();
+        match s.entries.get_mut(&id) {
+            Some(e) => (true, e.stream.replace(RelayStream::Unix(stream))),
+            None => (false, Some(RelayStream::Unix(stream))),
+        }
+    };
+    if let Some(s) = to_shutdown {
+        s.shutdown(Shutdown::Both);
+    }
+    if !attached {
+        return;
+    }
+    let halves = Arc::new(AtomicU8::new(0));
+    let done = {
+        let conns = conns.clone();
+        let halves = halves.clone();
+        move || {
+            if halves.fetch_add(1, Ordering::SeqCst) == 1 {
+                conns.close(id);
+            }
+        }
+    };
+    let done2 = done.clone();
+    let (c, o) = (conns.clone(), out.clone());
+    let wrote = std::thread::Builder::new().spawn(move || {
+        let mut writer = &*writer;
+        for op in rx {
+            match op {
+                Op::Data(d) => {
+                    if writer.write_all(&d).is_err() {
+                        let _ = writer.shutdown(Shutdown::Both);
+                        c.close(id);
+                        let _ = send(&o, CLOSE, id, &[]);
+                        return;
+                    }
+                }
+                Op::Eof => {
+                    let _ = writer.shutdown(Shutdown::Write);
+                    break;
+                }
+            }
+        }
+        done2();
+    });
+    let o = out.clone();
+    let c = conns.clone();
+    let read = std::thread::Builder::new().spawn(move || {
+        let mut reader = &*reader;
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    if send(&o, EOF, id, &[]).is_err() {
+                        c.close(id);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    if send(&o, DATA, id, &buf[..n]).is_err() {
+                        c.close(id);
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    if c.close(id) {
+                        let _ = send(&o, CLOSE, id, &[]);
+                    }
+                    break;
+                }
+            }
+        }
+        done();
+    });
+    if (wrote.is_err() || read.is_err()) && conns.close(id) {
+        let _ = send(out, CLOSE, id, &[]);
+    }
+}
+
+#[cfg(unix)]
+struct BridgeListenerGuard {
+    path: std::path::PathBuf,
+    lock_path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl Drop for BridgeListenerGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        // Serialize teardown with `start_bridge_listener` and remove the socket
+        // ONLY if the lock is acquired and the path still matches our bound
+        // `(dev, ino)` inode, so an exiting relay never unlinks its replacement.
+        let Ok(_lock) = lock_host_gateway(&self.lock_path) else { return };
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn start_bridge_listener(path: &std::path::Path, conns: &Arc<Conns>, out: &Out, next: &Arc<AtomicU32>) -> io::Result<BridgeListenerGuard> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
+    let _lock = lock_host_gateway(&lock_path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_dir() {
+            return Err(io::Error::other("host bridge socket path is a directory"));
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let meta = std::fs::symlink_metadata(path)?;
+    let (dev, ino) = (meta.dev(), meta.ino());
+    drop(_lock);
+    let expected_uid = unsafe { libc::geteuid() };
+    let (conns, out, next) = (conns.clone(), out.clone(), next.clone());
+    std::thread::Builder::new().name("kiri-hostrelay-bridge".into()).spawn(move || {
+        for s in listener.incoming() {
+            let s = match s {
+                Ok(s) => s,
+                Err(e) => {
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        std::thread::sleep(ACCEPT_ERR_BACKOFF);
+                    }
+                    continue;
+                }
+            };
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+                let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                // SAFETY: `s` is an open AF_UNIX socket descriptor.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        s.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_PEERCRED,
+                        (&raw mut cred).cast(),
+                        &raw mut len,
+                    )
+                };
+                if rc != 0 || cred.uid != expected_uid {
+                    let _ = s.shutdown(Shutdown::Both);
+                    continue;
+                }
+            }
+            let _ = expected_uid;
+            let id = next.fetch_add(1, Ordering::SeqCst);
+            let Some(rx) = conns.open(id) else {
+                let _ = s.shutdown(Shutdown::Both);
+                return;
+            };
+            if send(&out, OPEN_BRIDGE, id, &[]).is_err() {
+                conns.close(id);
+                let _ = s.shutdown(Shutdown::Both);
+                return;
+            }
+            attach_unix(&conns, &out, id, rx, s);
+        }
+    })?;
+    Ok(BridgeListenerGuard { path: path.to_path_buf(), lock_path, dev, ino })
 }
 
 /// The WSL end (`kiri hostrelay`): listens as kiri-win asks and sends each
 /// connection over `out`, until kiri-win goes, and the listeners with it.
 pub fn listen_side(input: impl Read, out: &Out) -> io::Result<()> {
+    listen_side_with_bridge_path(input, out, {
+        #[cfg(unix)]
+        {
+            Some(std::path::Path::new(HOST_BRIDGE_RELAY_SOCK))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    })
+}
+
+fn listen_side_with_bridge_path(input: impl Read, out: &Out, bridge_sock: Option<&std::path::Path>) -> io::Result<()> {
     // Declared before `_close` so open connections drop (freeing FDs) before
     // `HostGateway::drop` acquires the teardown lock.
     #[cfg(target_os = "linux")]
     let mut host_gateway: Option<HostGateway> = None;
+    #[cfg(unix)]
+    let mut bridge_guard: Option<BridgeListenerGuard> = None;
     let conns = Arc::new(Conns::default());
     let _close = CloseAll(conns.clone());
     let next = Arc::new(AtomicU32::new(1));
@@ -424,6 +819,28 @@ pub fn listen_side(input: impl Read, out: &Out) -> io::Result<()> {
                 let port: u16 = 0;
                 send(out, LISTENING_HOST, 0, &port.to_be_bytes())?;
             }
+            LISTEN_BRIDGE => {
+                #[cfg(unix)]
+                let ok = if bridge_guard.is_some() {
+                    true
+                } else if let Some(path) = bridge_sock {
+                    match start_bridge_listener(path, &conns, out, &next) {
+                        Ok(g) => {
+                            bridge_guard = Some(g);
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                };
+                #[cfg(not(unix))]
+                let ok = {
+                    let _ = bridge_sock;
+                    false
+                };
+                send(out, LISTENING_BRIDGE, 0, &[u8::from(ok)])?;
+            }
             _ => conns.dispatch(kind, id, data),
         }
     }
@@ -439,7 +856,7 @@ fn listen(target: u16, conns: &Arc<Conns>, out: &Out, next: &Arc<AtomicU32>) -> 
     let l = TcpListener::bind(("127.0.0.1", 0))?;
     let port = l.local_addr()?.port();
     let (conns, out, next) = (conns.clone(), out.clone(), next.clone());
-    std::thread::spawn(move || {
+    std::thread::Builder::new().spawn(move || {
         for s in l.incoming() {
             let s = match s {
                 Ok(s) => s,
@@ -462,7 +879,7 @@ fn listen(target: u16, conns: &Arc<Conns>, out: &Out, next: &Arc<AtomicU32>) -> 
             }
             attach(&conns, &out, id, rx, s);
         }
-    });
+    })?;
     Ok(port)
 }
 
@@ -542,6 +959,57 @@ impl Drop for HostGateway {
             },
         );
     }
+}
+
+/// The daemon, WSL listener and Windows dialer are separate processes.
+/// Carry the current decision inputs on each dynamic OPEN, so a cached
+/// setting cannot outlive a port move, step-aside, reclaim or daemon exit.
+#[derive(Clone, Copy, Debug)]
+struct HostPolicy {
+    loopback: bool,
+    serving: [u16; 2],
+}
+
+impl HostPolicy {
+    fn from_report(report: &serde_json::Value) -> Option<Self> {
+        let active = |key: &str| {
+            let r = &report[key];
+            let p = u16::try_from(r["port"].as_u64()?).ok().filter(|&p| p != 0)?;
+            Some(if r["serving"].as_bool()? { p } else { 0 })
+        };
+        Some(Self { loopback: report["host_loopback"].as_bool()?, serving: [active("http")?, active("https")?] })
+    }
+
+    fn allows(self, port: u16) -> bool {
+        self.loopback && port != 0 && port != 53 && !self.serving.contains(&port)
+    }
+
+    fn frame(self, port: u16) -> [u8; 7] {
+        let [a, b] = port.to_be_bytes();
+        let [c, d] = self.serving[0].to_be_bytes();
+        let [e, f] = self.serving[1].to_be_bytes();
+        [a, b, u8::from(self.loopback), c, d, e, f]
+    }
+}
+
+fn open_target(kind: u8, data: &[u8], proxy: impl Fn(u16) -> bool, host_listening: bool) -> Option<u16> {
+    let port = port_of(data, 0)?;
+    match kind {
+        OPEN if data.len() == 2 && port != 0 && proxy(port) => Some(port),
+        OPEN_HOST if host_listening && data.len() == 7 => {
+            let policy = HostPolicy { loopback: data[2] == 1, serving: [port_of(data, 3)?, port_of(data, 5)?] };
+            policy.allows(port).then_some(port)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_policy() -> Option<HostPolicy> {
+    // Use the daemon's service socket, never a Docker context supplied by a client.
+    let sock = std::path::Path::new(crate::client::SERVICE_SOCKET);
+    let report = crate::client::get_background_at_timeout(sock, "/kiri/domains", Duration::from_secs(2)).ok()?;
+    HostPolicy::from_report(&report)
 }
 
 /// Checks whether `SO_ORIGINAL_DST` returned a valid host-gateway target port
@@ -627,17 +1095,22 @@ fn start_host_gateway(addr: [u8; 4], conns: &Arc<Conns>, out: &Out, next: &Arc<A
                 let _ = s.shutdown(Shutdown::Both);
                 continue;
             };
-            let id = next.fetch_add(1, Ordering::SeqCst);
-            let Some(rx) = conns.open(id) else {
-                let _ = s.shutdown(Shutdown::Both);
-                return;
-            };
-            if send(&out, OPEN, id, &target.to_be_bytes()).is_err() {
-                conns.close(id);
-                let _ = s.shutdown(Shutdown::Both);
+            if conns.state().closed {
                 return;
             }
-            attach(&conns, &out, id, rx, s);
+            // A busy daemon must not stall accepts. On a failed lookup or
+            // thread spawn, dropping this socket denies only this connection.
+            let (conns, out) = (conns.clone(), out.clone());
+            let id = next.fetch_add(1, Ordering::SeqCst);
+            let _ = std::thread::Builder::new().name("kiri-hostrelay-policy".into()).spawn(move || {
+                let Some(policy) = current_policy().filter(|p| p.allows(target)) else { return };
+                let Some(rx) = conns.open(id) else { return };
+                if send(&out, OPEN_HOST, id, &policy.frame(target)).is_err() {
+                    conns.close(id);
+                    return;
+                }
+                attach(&conns, &out, id, rx, s);
+            });
         }
     }) {
         release_host_gateway(
@@ -999,13 +1472,39 @@ pub fn dial_side_with_host(
     listening: impl Fn(u16, u16),
     listening_host: impl Fn(u16),
 ) -> io::Result<()> {
+    dial_side_with_bridge(
+        input,
+        out,
+        allowed,
+        listening,
+        listening_host,
+        |_| {},
+        |id, _rx, o, c| {
+            c.close(id);
+            let _ = send(&o, CLOSE, id, &[]);
+        },
+    )
+}
+
+/// Like [`dial_side_with_host`], also handling `LISTENING_BRIDGE` and
+/// `OPEN_BRIDGE` frames for the Windows opt-in machine host bridge.
+pub fn dial_side_with_bridge(
+    input: impl Read,
+    out: &Out,
+    allowed: impl Fn(u16) -> bool,
+    listening: impl Fn(u16, u16),
+    listening_host: impl Fn(u16),
+    listening_bridge: impl Fn(bool),
+    mut on_bridge: impl FnMut(u32, Receiver<Op>, Out, Arc<Conns>),
+) -> io::Result<()> {
+    let mut host_listening = false;
     let conns = Arc::new(Conns::default());
     let _close = CloseAll(conns.clone());
     let mut r = BufReader::with_capacity(CHUNK, input);
     while let Some((kind, id, data)) = read_frame(&mut r)? {
         match kind {
-            OPEN => {
-                let target = port_of(&data, 0).filter(|&p| p != 0 && allowed(p));
+            OPEN | OPEN_HOST => {
+                let target = open_target(kind, &data, &allowed, host_listening);
                 let Some(target) = target else {
                     send(out, CLOSE, id, &[])?;
                     continue;
@@ -1013,13 +1512,21 @@ pub fn dial_side_with_host(
                 // Data that arrives while it dials waits in the queue.
                 let Some(rx) = conns.open(id) else { continue };
                 let (c, o) = (conns.clone(), out.clone());
-                std::thread::spawn(move || match dial(target) {
+                let dialling = std::thread::Builder::new().spawn(move || match dial(target) {
                     Ok(s) => attach(&c, &o, id, rx, s),
                     Err(_) => {
                         c.close(id);
                         let _ = send(&o, CLOSE, id, &[]);
                     }
                 });
+                if dialling.is_err() {
+                    conns.close(id);
+                    send(out, CLOSE, id, &[])?;
+                }
+            }
+            OPEN_BRIDGE => {
+                let Some(rx) = conns.open(id) else { continue };
+                on_bridge(id, rx, out.clone(), conns.clone());
             }
             LISTENING => {
                 if let (Some(target), Some(local)) = (port_of(&data, 0), port_of(&data, 2)) {
@@ -1028,8 +1535,12 @@ pub fn dial_side_with_host(
             }
             LISTENING_HOST => {
                 if let Some(local) = port_of(&data, 0) {
+                    host_listening = local != 0;
                     listening_host(local);
                 }
+            }
+            LISTENING_BRIDGE => {
+                listening_bridge(data.first().copied() == Some(1));
             }
             _ => conns.dispatch(kind, id, data),
         }
@@ -1084,6 +1595,60 @@ pub fn run() -> io::Result<()> {
     crate::daemon::raise_open_files();
     let out: Out = Arc::new(Mutex::new(io::stdout()));
     listen_side(io::stdin(), &out)
+}
+
+#[cfg(test)]
+mod end_of_stream {
+    use super::*;
+
+    /// Not in `tests`, which is Unix's: Windows is where a duplicated socket could lose its `shutdown`.
+    #[test]
+    fn every_end_of_stream_reaches_the_host() {
+        const CONNS: u32 = 8;
+        const ROUNDS: u32 = 40;
+        // Echoes as it reads, and closes only when the other end's end of stream arrives.
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = host.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in host.incoming() {
+                let Ok(s) = s else { break };
+                std::thread::spawn(move || io::copy(&mut &s, &mut &s));
+            }
+        });
+        let (from_wsl, to_host) = io::pipe().unwrap();
+        let (mut replies, from_host) = io::pipe().unwrap();
+        let out: Out = Arc::new(Mutex::new(from_host));
+        std::thread::spawn(move || dial_side(from_wsl, &out, |_| true, |_, _| {}));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(Some(f)) = read_frame(&mut replies) {
+                if tx.send(f).is_err() {
+                    break;
+                }
+            }
+        });
+        let to_host: Out = Arc::new(Mutex::new(to_host));
+        let sent = vec![7u8; CHUNK];
+        for round in 0..ROUNDS {
+            let mut open = HashMap::new();
+            for id in round * CONNS..(round + 1) * CONNS {
+                send(&to_host, OPEN, id, &port.to_be_bytes()).unwrap();
+                send(&to_host, DATA, id, &sent).unwrap();
+                send(&to_host, EOF, id, &[]).unwrap();
+                open.insert(id, 0);
+            }
+            while !open.is_empty() {
+                let Ok((kind, id, data)) = rx.recv_timeout(Duration::from_secs(20)) else {
+                    panic!("round {round}: no end of stream, bytes back by connection: {open:?}");
+                };
+                match kind {
+                    DATA => *open.get_mut(&id).unwrap() += data.len(),
+                    EOF => assert_eq!(open.remove(&id), Some(sent.len())),
+                    _ => panic!("round {round}: frame {kind} for connection {id}"),
+                }
+            }
+        }
+    }
 }
 
 // Over unix socket pairs: these run with kiri's tests, not kiri-win's.
@@ -1280,6 +1845,8 @@ mod tests {
 
         send(&in_out, OPEN, 1, &port.to_be_bytes()).unwrap();
         let (mut conn, _) = proxy.accept().unwrap();
+        // Now: a Mac refuses it once the other end has closed.
+        conn.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         conn.write_all(b"x").unwrap();
         assert_eq!(read_frame(&mut out_rx).unwrap(), Some((DATA, 1, b"x".to_vec())));
 
@@ -1293,7 +1860,6 @@ mod tests {
         h.join().unwrap().unwrap();
         drop(dial_out);
         // Drain any kernel-buffered bytes and confirm the socket was shut down.
-        conn.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         let mut buf = vec![0u8; CHUNK * 4];
         loop {
             match conn.read(&mut buf) {
@@ -1337,6 +1903,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Runs again in a process of its own whose threads ask for a stack no
+    /// machine has, so every one fails to start, as when out of threads.
+    #[test]
+    fn out_of_threads_closes_only_that_connection() {
+        if std::env::var_os("KIRI_TEST_NO_THREADS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hostrelay::tests::out_of_threads_closes_only_that_connection", "--test-threads=1"])
+                .env("KIRI_TEST_NO_THREADS", "1")
+                .env("RUST_MIN_STACK", (1u64 << 60).to_string())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the test did not run again");
+            return;
+        }
+        assert!(std::thread::Builder::new().spawn(|| ()).is_err(), "threads still start");
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = l.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conns = Arc::new(Conns::default());
+        let (mut frames, out_tx) = io::pipe().unwrap();
+        let out: Out = Arc::new(Mutex::new(out_tx));
+        let rx = conns.open(7).unwrap();
+        attach(&conns, &out, 7, rx, client);
+        assert!(conns.state().entries.is_empty());
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the connection is closed");
+        let (kind, id, _) = read_frame(&mut frames).unwrap().unwrap();
+        assert_eq!((kind, id), (CLOSE, 7), "the other end is told");
+        assert!(listen(80, &conns, &out, &Arc::new(AtomicU32::new(1))).is_err(), "a listener that can't start is refused");
     }
 
     #[test]
@@ -1420,11 +2018,53 @@ mod tests {
     #[test]
     fn host_gateway_target_validates_ip_and_port() {
         assert_eq!(host_gateway_target(WSL_HOST_ADDR, 17433, WSL_HOST_ADDR), Some(17433));
-        assert_eq!(host_gateway_target(WSL_HOST_ADDR, 80, WSL_HOST_ADDR), Some(80));
         assert_eq!(host_gateway_target(WSL_HOST_ADDR, 0, WSL_HOST_ADDR), None, "port 0 rejected");
         assert_eq!(host_gateway_target(WSL_HOST_ADDR, 53, WSL_HOST_ADDR), None, "DNS port 53 excluded");
         assert_eq!(host_gateway_target([172, 17, 0, 1], 17433, WSL_HOST_ADDR), None, "wrong IP rejected");
         assert_eq!(host_gateway_target([127, 0, 0, 1], 17433, WSL_HOST_ADDR), None, "loopback rejected");
+    }
+
+    #[test]
+    fn hostrelay_policy_lookup_times_out_on_a_silent_daemon() {
+        use std::os::unix::net::UnixListener;
+        let sock = std::env::temp_dir().join(format!("kiri-policy-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let start = std::time::Instant::now();
+        let result = crate::client::get_background_at_timeout(&sock, "/kiri/domains", Duration::from_millis(100));
+        drop(listener);
+        std::fs::remove_file(sock).unwrap();
+        assert!(matches!(result, Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dynamic_host_opens_require_live_policy_independent_of_proxy_ports() {
+        let mut report = serde_json::json!({
+            "http": {"port": 80, "serving": true},
+            "https": {"port": 443, "serving": true},
+            "host_loopback": true,
+        });
+        let dynamic = |v: &serde_json::Value, port| {
+            let p = HostPolicy::from_report(v)?;
+            open_target(OPEN_HOST, &p.frame(port), |_| true, true)
+        };
+        assert_eq!(dynamic(&report, 80), None);
+        assert_eq!(dynamic(&report, 443), None);
+        assert_eq!(dynamic(&report, 17433), Some(17433));
+        report["http"]["port"] = 17433.into();
+        assert_eq!(dynamic(&report, 80), Some(80));
+        assert_eq!(dynamic(&report, 17433), None);
+        report["http"]["serving"] = false.into();
+        assert_eq!(dynamic(&report, 17433), Some(17433));
+        report["http"]["serving"] = true.into();
+        assert_eq!(dynamic(&report, 17433), None);
+        report["host_loopback"] = false.into();
+        assert_eq!(dynamic(&report, 8080), None);
+        report["host_loopback"] = serde_json::Value::Null;
+        assert_eq!(dynamic(&report, 8080), None);
+        assert_eq!(open_target(OPEN_HOST, &8080u16.to_be_bytes(), |_| true, true), None);
+        assert_eq!(open_target(OPEN, &8080u16.to_be_bytes(), |p| p == 8080, false), Some(8080));
+        assert_eq!(open_target(OPEN, &8081u16.to_be_bytes(), |p| p == 8080, true), None);
     }
 
     #[test]
@@ -1453,24 +2093,24 @@ mod tests {
         let got_host = Arc::new(std::sync::atomic::AtomicU16::new(0));
         let gh = got_host.clone();
         let h = std::thread::spawn(move || {
-            dial_side_with_host(in_rx, &o, |_| true, |_, _| {}, move |p| gh.store(p, Ordering::SeqCst))
+            dial_side_with_host(in_rx, &o, |_| false, |_, _| {}, move |p| gh.store(p, Ordering::SeqCst))
         });
 
         // LISTENING_HOST delivers the reported relay port.
         send(&in_out, LISTENING_HOST, 0, &41234u16.to_be_bytes()).unwrap();
-        // Port 0 is always refused even when `allowed` returns true.
-        send(&in_out, OPEN, 1, &0u16.to_be_bytes()).unwrap();
+        let policy = HostPolicy { loopback: true, serving: [80, 443] };
+        send(&in_out, OPEN_HOST, 1, &policy.frame(0)).unwrap();
         assert_eq!(read_frame(&mut out_rx).unwrap(), Some((CLOSE, 1, vec![])));
         assert_eq!(got_host.load(Ordering::SeqCst), 41234);
 
         // IPv4 loopback server reachable dynamically without prior LISTEN.
-        send(&in_out, OPEN, 2, &port4.to_be_bytes()).unwrap();
+        send(&in_out, OPEN_HOST, 2, &policy.frame(port4)).unwrap();
         assert_eq!(read_frame(&mut out_rx).unwrap(), Some((DATA, 2, b"v4-ok".to_vec())));
         assert_eq!(read_frame(&mut out_rx).unwrap(), Some((EOF, 2, vec![])));
 
         // IPv6-only loopback server reachable via ConnectionRefused fallback.
         if let Some(p6) = port6 {
-            send(&in_out, OPEN, 3, &p6.to_be_bytes()).unwrap();
+            send(&in_out, OPEN_HOST, 3, &policy.frame(p6)).unwrap();
             assert_eq!(read_frame(&mut out_rx).unwrap(), Some((DATA, 3, b"v6-ok".to_vec())));
             assert_eq!(read_frame(&mut out_rx).unwrap(), Some((EOF, 3, vec![])));
         }
@@ -1599,5 +2239,202 @@ mod tests {
         let mut lo_full = [0u8; 16];
         lo_full[..2].copy_from_slice(b"lo");
         assert!(has(guard, b"input\0") && has(guard, &WSL_HOST_ADDR) && has(guard, &lo_full));
+    }
+
+    #[test]
+    fn read_frame_decodes_unexpected_wsl_text_and_keeps_binary_frame_errors() {
+        let utf16le = |s: &str, bom: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            if bom {
+                out.extend_from_slice(&[0xFF, 0xFE]);
+            }
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        };
+
+        // 1. Exact #1593 pattern: UTF-16LE wsl.exe error without BOM whose bytes [5..9]
+        //    previously decoded as "frame of 2097267 bytes" (0x0020_0073 = " s").
+        let raw = utf16le("The server threw an exception.\r\nError code: Wsl/Service/E_UNEXPECTED\r\n", false);
+        assert_eq!(u32::from_be_bytes([raw[5], raw[6], raw[7], raw[8]]), 2_097_267);
+        let err = read_frame(&mut &raw[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "unexpected output: The server threw an exception. Error code: Wsl/Service/E_UNEXPECTED"
+        );
+
+        // 2. UTF-16LE with BOM.
+        let with_bom = utf16le("The Windows Subsystem for Linux instance has terminated.\r\n", true);
+        let err = read_frame(&mut &with_bom[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "unexpected output: The Windows Subsystem for Linux instance has terminated."
+        );
+
+        // 3. Localized (non-ASCII) UTF-16LE without BOM.
+        let localized = utf16le("サービスを開始できません。\r\nError code: Wsl/Service/E_UNEXPECTED\r\n", false);
+        let err = read_frame(&mut &localized[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "unexpected output: サービスを開始できません。 Error code: Wsl/Service/E_UNEXPECTED"
+        );
+
+        // 4. UTF-16LE whose bytes [5..9] happen to be <= MAX_FRAME (0x000D_000A = 851978).
+        let short_len_text = utf16le("WSL\r\nThe instance has terminated.\r\n", false);
+        assert!(u32::from_be_bytes([short_len_text[5], short_len_text[6], short_len_text[7], short_len_text[8]]) as usize <= MAX_FRAME);
+        let err = read_frame(&mut &short_len_text[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "unexpected output: WSL The instance has terminated.");
+
+        // 5. Plain UTF-8 error text and short (< 9 byte) error text.
+        let utf8 = b"kiri: command not found\n";
+        let err = read_frame(&mut &utf8[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "unexpected output: kiri: command not found");
+
+        let short_utf8 = b"Error\n";
+        let err = read_frame(&mut &short_utf8[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "unexpected output: Error");
+
+        // 6. Oversized binary frame (including corrupt BOM prefix) must still report the byte length, not text.
+        let huge = [DATA, 0, 0, 0, 7, 0xFF, 0xFF, 0xFF, 0xFF];
+        let err = read_frame(&mut &huge[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "frame of 4294967295 bytes");
+
+        let bad_bom = [0xFF, 0xFE, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
+        let err = read_frame(&mut &bad_bom[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "frame of 4294967295 bytes");
+
+        // 7. Truncated binary payload must keep UnexpectedEof; empty or truncated binary header stays Ok(None).
+        let trunc_payload = [DATA, 0, 0, 0, 7, 0, 0, 0, 100, 0xDE, 0xAD];
+        assert_eq!(read_frame(&mut &trunc_payload[..]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(read_frame(&mut &[][..]).unwrap(), None);
+        assert_eq!(read_frame(&mut &[DATA, 0, 0][..]).unwrap(), None);
+
+        // 8. Message exceeding MAX_UNEXPECTED_BYTES (1024) and MAX_UNEXPECTED_CHARS (240)
+        //    is capped cleanly, including when an earlier surrogate pair precedes a
+        //    trailing split high surrogate right at the 1024-byte cap.
+        let long_msg = "WSL error: ".to_owned() + &"x".repeat(600);
+        let long_raw = utf16le(&long_msg, false);
+        assert!(long_raw.len() > MAX_UNEXPECTED_BYTES);
+        let err = read_frame(&mut &long_raw[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(msg.starts_with("unexpected output: WSL error: xxx"), "{msg}");
+        assert!(msg.ends_with("..."), "{msg}");
+        assert_eq!(msg.strip_prefix("unexpected output: ").unwrap().chars().count(), MAX_UNEXPECTED_CHARS + 3);
+
+        // Earlier surrogate pair (2 u16 units) + 509 BMP chars = 511 u16 units (1022 bytes),
+        // then another surrogate pair split right across byte 1024 (high surrogate at unit 511).
+        let split_surrogate_msg = format!("😀{}😀", "a".repeat(509));
+        let split_raw = utf16le(&split_surrogate_msg, false);
+        assert_eq!(split_raw.len(), MAX_UNEXPECTED_BYTES + 2);
+        let err = read_frame(&mut &split_raw[..]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().starts_with("unexpected output: 😀aaa"), "{err}");
+
+        // 9. Live pipe with writer still open must return immediately without blocking.
+        let (rx, mut tx) = io::pipe().unwrap();
+        tx.write_all(&utf16le("The server threw an exception.\r\n", false)).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let mut br = BufReader::with_capacity(CHUNK, rx);
+            let _ = done_tx.send(read_frame(&mut br));
+        });
+        let err = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("read_frame blocked waiting for EOF on live pipe")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "unexpected output: The server threw an exception.");
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn host_bridge_listener_relays_open_bridge_frames_without_interop() {
+        let dir = std::path::PathBuf::from(format!("/tmp/kiri-hr-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("hostbridge.sock");
+        let sock_for_wsl = sock.clone();
+
+        let (wsl, win) = UnixStream::pair().unwrap();
+        let wsl_out: Out = Arc::new(Mutex::new(wsl.try_clone().unwrap()));
+        let win_out: Out = Arc::new(Mutex::new(win.try_clone().unwrap()));
+        std::thread::spawn(move || listen_side_with_bridge_path(wsl, &wsl_out, Some(&sock_for_wsl)));
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let win_out_c = win_out.clone();
+        std::thread::spawn(move || {
+            let _ = dial_side_with_bridge(
+                win,
+                &win_out_c,
+                |_| false,
+                |_, _| {},
+                |_| {},
+                move |ok| {
+                    let _ = ready_tx.send(ok);
+                },
+                |id, rx, o, c| {
+                    std::thread::spawn(move || {
+                        let mut got = Vec::new();
+                        for op in rx {
+                            match op {
+                                Op::Data(d) => got.extend_from_slice(&d),
+                                Op::Eof => break,
+                            }
+                        }
+                        let mut reply = b"HTTP/1.1 200 OK\r\nContent-Length: ".to_vec();
+                        reply.extend_from_slice(got.len().to_string().as_bytes());
+                        reply.extend_from_slice(b"\r\n\r\n");
+                        reply.extend_from_slice(&got);
+                        let _ = send(&o, DATA, id, &reply);
+                        let _ = send(&o, EOF, id, &[]);
+                        c.close(id);
+                    });
+                },
+            );
+        });
+
+        send(&win_out, LISTEN_BRIDGE, 0, &[]).unwrap();
+        assert_eq!(ready_rx.recv_timeout(Duration::from_secs(5)).unwrap(), true);
+
+        let mut client = UnixStream::connect(&sock).unwrap();
+        client.write_all(b"GET /clipboard HTTP/1.1\r\n\r\n").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.ends_with("GET /clipboard HTTP/1.1\r\n\r\n"), "{resp}");
+
+        // Renewal race regression: if a replacement relay binds the same socket
+        // path BEFORE the old relay exits and drops its BridgeListenerGuard,
+        // the old guard must NOT unlink the replacement socket.
+        let conns1 = Arc::new(Conns::default());
+        let conns2 = Arc::new(Conns::default());
+        let next1 = Arc::new(AtomicU32::new(1));
+        let next2 = Arc::new(AtomicU32::new(1));
+        let (_r1, w1) = UnixStream::pair().unwrap();
+        let (_r2, w2) = UnixStream::pair().unwrap();
+        let out1: Out = Arc::new(Mutex::new(w1));
+        let out2: Out = Arc::new(Mutex::new(w2));
+        let renew_sock = dir.join("renew.sock");
+        let guard_old = start_bridge_listener(&renew_sock, &conns1, &out1, &next1).unwrap();
+        let guard_new = start_bridge_listener(&renew_sock, &conns2, &out2, &next2).unwrap();
+        drop(guard_old);
+        assert!(renew_sock.exists(), "old guard must not unlink replacement socket");
+        assert!(UnixStream::connect(&renew_sock).is_ok(), "replacement socket must remain connectable");
+        drop(guard_new);
+        assert!(!renew_sock.exists(), "active guard must unlink its own socket on drop");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -25,13 +25,24 @@ use super::container::{self, Paths};
 use super::inroot;
 use super::sys;
 
+/// At most two requests per copy child: `h` to hold a running container's
+/// mount, followed by `m` to mount its layers if the container stopped before
+/// the hold arrived (#1515).
+const MAX_ROOT_REQUESTS: u8 = 2;
+
 /// A copy child as the agent sees it: its end of the child's socket pair
 /// and the container root it was given, released when the child exits.
 struct Child {
     pid: libc::pid_t,
     chan: OwnedFd,
-    asked: bool,
+    attempts: u8,
     root: Option<PathBuf>,
+}
+
+impl Child {
+    fn listening(&self) -> bool {
+        self.root.is_none() && self.attempts < MAX_ROOT_REQUESTS
+    }
 }
 
 thread_local! {
@@ -45,14 +56,22 @@ pub fn listen() -> io::Result<OwnedFd> {
 /// Accepts every pending copy and forks a child for each. `running` maps
 /// container ids to their init pids.
 pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths) {
+    let mut rejected = 0usize;
     loop {
-        // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
-        let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
-        if fd < 0 {
-            return;
-        }
-        // SAFETY: a fresh descriptor from accept4.
-        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        let sock = match super::transport::accept_host(listener, libc::SOCK_CLOEXEC) {
+            Ok(Some(sock)) => {
+                rejected = 0;
+                sock
+            }
+            Ok(None) => {
+                rejected += 1;
+                if rejected >= 64 {
+                    return;
+                }
+                continue;
+            }
+            Err(_) => return,
+        };
         let mut pair = [0; 2];
         // SAFETY: socketpair fills two descriptors, owned immediately.
         if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) } != 0 {
@@ -81,17 +100,17 @@ pub fn accept(listener: &OwnedFd, running: &[(&str, libc::pid_t)], paths: &Paths
             // any other and then calls `exited`.
             pid => {
                 drop((sock, theirs));
-                CHILDREN.with_borrow_mut(|c| c.push(Child { pid, chan: ours, asked: false, root: None }));
+                CHILDREN.with_borrow_mut(|c| c.push(Child { pid, chan: ours, attempts: 0, root: None }));
             }
         }
     }
 }
 
-/// The copy children's sockets the agent waits on: those that haven't
-/// asked for a root yet.
+/// The copy children's sockets the agent waits on: those that may still ask
+/// for a root (including the `m` fallback after a failed `h`, #1515).
 pub fn interest(fds: &mut Vec<libc::pollfd>) {
     CHILDREN.with_borrow(|c| {
-        for ch in c.iter().filter(|ch| !ch.asked) {
+        for ch in c.iter().filter(|ch| ch.listening()) {
             fds.push(libc::pollfd { fd: ch.chan.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         }
     });
@@ -111,11 +130,12 @@ pub fn on_readable(fd: i32, paths: &Paths) -> bool {
         if n < 0 && matches!(io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
             return true;
         }
-        ch.asked = true;
         if n <= 0 {
-            // It exited without asking; `exited` tidies up.
+            // It exited without asking (or closed after its first request); `exited` tidies up.
+            ch.attempts = MAX_ROOT_REQUESTS;
             return true;
         }
+        ch.attempts = ch.attempts.saturating_add(1);
         let text = String::from_utf8_lossy(&buf[..n as usize]).into_owned();
         let (kind, rest) = text.split_at(text.chars().next().map_or(0, char::len_utf8));
         let mut lines = rest.split('\n');
@@ -123,9 +143,18 @@ pub fn on_readable(fd: i32, paths: &Paths) -> bool {
         let layers: Vec<&str> = lines.collect();
         let got = match kind {
             "m" => super::roots::acquire(paths, id, &layers, false),
+            "M" => {
+                let storage_bytes = layers.first().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let real_layers = if layers.is_empty() { &[][..] } else { &layers[1..] };
+                super::roots::acquire_opts_userns_storage(paths, id, real_layers, false, false, None, None, storage_bytes)
+            }
             "h" => super::roots::hold(paths, id),
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown request")),
         };
+        if kind != "h" {
+            // Only `h` retries with `m` if the container stopped before the hold arrived.
+            ch.attempts = MAX_ROOT_REQUESTS;
+        }
         let answer = match got {
             Ok(root) => {
                 ch.root = Some(root);
@@ -205,6 +234,7 @@ fn job(sock: OwnedFd, chan: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Pa
         copy_op::LAYER_UNPACK => layer_unpack(&mut conn, &spec, paths),
         copy_op::LAYER_XATTRS => layer_xattrs(&mut conn, &spec, paths),
         copy_op::PACK_LAYER => pack_layer_job(&mut conn, &spec, paths),
+        copy_op::BINFMT => super::binfmt::serve(&mut conn, &spec),
         _ => {
             let mounts = match enter(&spec, running, paths, &chan) {
                 Ok(m) => m,
@@ -375,7 +405,12 @@ fn chroot_into(root: &Path) -> io::Result<()> {
 /// or to hold the mount a running container has (`h`). Either stays until
 /// this child exits.
 fn ask(chan: &OwnedFd, kind: char, spec: &CopySpec<'_>) -> io::Result<()> {
-    let mut ask = format!("{kind}{}", spec.id);
+    let wire_kind = if kind == 'm' && spec.storage_bytes > 0 { 'M' } else { kind };
+    let mut ask = format!("{wire_kind}{}", spec.id);
+    if wire_kind == 'M' {
+        ask.push('\n');
+        ask.push_str(&spec.storage_bytes.to_string());
+    }
     if kind == 'm' {
         for l in spec.layers.iter() {
             ask.push('\n');
@@ -1091,7 +1126,24 @@ fn layer_job(conn: &mut fs::File, spec: &CopySpec<'_>, paths: &Paths) -> io::Res
     // swap a directory for a link to `/` between our look and our read
     // (`docker diff`, `commit --pause=false`). Inside a chroot of the layer
     // that link leads back into the layer, as `enter` does for the others.
-    let layer = paths.containers.join(spec.id).join("upper");
+    let base = paths.containers.join(spec.id);
+    let layer = if base.join(super::volmount::CONTAINER_DISK_IMAGE).is_file() {
+        let disk_mp = base.join(super::volmount::CONTAINER_DISK_DIR);
+        let disk_mp_str = disk_mp.to_string_lossy();
+        if !super::volmount::mounted(&disk_mp_str) {
+            // Unshare the mount namespace in this short-lived child so the
+            // temporary loopback ext4 mount detaches automatically on exit.
+            // SAFETY: single-threaded forked copy child.
+            unsafe {
+                sys::check(libc::unshare(libc::CLONE_NEWNS) as _, "unshare")?;
+            }
+            sys::mount(c"none", c"/", c"", libc::MS_REC | libc::MS_SLAVE, None)?;
+            let _ = super::volmount::mount_existing_container_disk(&base)?;
+        }
+        disk_mp.join("upper")
+    } else {
+        base.join("upper")
+    };
     // A container that never started has no writable layer yet: nothing
     // changed, and there is nothing to enter (the walk below must not run
     // on this process's own root).
@@ -1186,6 +1238,9 @@ fn upper_job(conn: &mut fs::File, spec: &CopySpec<'_>, running: &[(&str, libc::p
         return reply_error(conn, &format!("container {} is in use: its writable layer can only be brought in before it runs", spec.id));
     }
     let base = paths.containers.join(spec.id);
+    if base.join(super::volmount::CONTAINER_DISK_IMAGE).is_file() {
+        return reply_error(conn, &format!("container {} uses a disk image and cannot import a plain upper layer", spec.id));
+    }
     if fs::read_dir(base.join("upper")).is_ok_and(|mut d| d.next().is_some()) {
         return reply_error(conn, &format!("container {} already has a writable layer of its own", spec.id));
     }
@@ -2497,6 +2552,7 @@ mod tests {
             cgroup_root: base.clone(),
             run_dir: base.join("run"),
             record_extra_cgroups: false,
+            cgroup_strict: false,
         };
 
         // Build rich input OCI layer tar using `kiri_proto::layertar`.
@@ -2760,6 +2816,7 @@ mod tests {
                 cgroup_root: paths.cgroup_root.clone(),
                 run_dir: paths.run_dir.clone(),
                 record_extra_cgroups: paths.record_extra_cgroups,
+                cgroup_strict: paths.cgroup_strict,
             };
             let handle = std::thread::spawn(move || {
                 // Isolate this thread's `/` and cwd so `chroot` in `pack_layer_job` does not affect the test process.
@@ -2892,6 +2949,63 @@ mod tests {
         assert_eq!(get_xattr("opaque/kept", c"trusted.overlay.redirect"), None);
         assert_eq!(get_xattr("opaque/kept", c"trusted.overlay.metacopy"), None);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_hold_keeps_listening_for_mount_fallback() {
+        let base = std::env::temp_dir().join(format!("kiri-copy-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let paths = Paths {
+            layers: base.join("layers"),
+            containers: base.join("containers"),
+            cgroup: base.join("cgroup"),
+            cgroup_root: base.join("cgroup"),
+            run_dir: base.join("run"),
+            record_extra_cgroups: false,
+            cgroup_strict: false,
+        };
+        fs::create_dir_all(&paths.layers).unwrap();
+        fs::create_dir_all(&paths.containers).unwrap();
+
+        let mut pair = [0; 2];
+        // SAFETY: socketpair initializes both descriptors, owned immediately.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) }, 0);
+        let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+        let ours_fd = ours.as_raw_fd();
+        let fake_pid = 999_1515;
+        CHILDREN.with_borrow_mut(|c| c.push(Child { pid: fake_pid, chan: ours, attempts: 0, root: None }));
+
+        let is_watched = || {
+            let mut fds = Vec::new();
+            interest(&mut fds);
+            fds.iter().any(|p| p.fd == ours_fd)
+        };
+        assert!(is_watched(), "child socket must be watched before any request");
+
+        // 1. Export child first sends `h<id>` for a container that just stopped.
+        let req1 = b"hstopped-ctr";
+        assert_eq!(unsafe { libc::send(theirs.as_raw_fd(), req1.as_ptr().cast(), req1.len(), 0) }, req1.len() as isize);
+        assert!(on_readable(ours_fd, &paths));
+        let mut reply = [0u8; 256];
+        let n = unsafe { libc::recv(theirs.as_raw_fd(), reply.as_mut_ptr().cast(), reply.len(), libc::MSG_DONTWAIT) };
+        assert!(n > 0 && reply[0] == b'-', "expected error reply to failed hold, got n={n}");
+
+        // The agent must keep polling so the child's `m` fallback does not hang forever (#1515).
+        assert!(is_watched(), "child socket must stay in interest() after a failed hold");
+
+        // 2. Child sends fallback `m<id>\n<layer>` and gets a reply without hanging.
+        let req2 = b"mstopped-ctr\nmissing-layer";
+        assert_eq!(unsafe { libc::send(theirs.as_raw_fd(), req2.as_ptr().cast(), req2.len(), 0) }, req2.len() as isize);
+        assert!(on_readable(ours_fd, &paths));
+        let n = unsafe { libc::recv(theirs.as_raw_fd(), reply.as_mut_ptr().cast(), reply.len(), libc::MSG_DONTWAIT) };
+        assert!(n > 0 && reply[0] == b'-', "expected immediate reply to mount fallback, got n={n}");
+
+        // After the fallback request, the agent stops watching the child socket.
+        assert!(!is_watched(), "child socket must stop being watched after mount fallback");
+
+        exited(fake_pid);
+        drop(theirs);
         let _ = fs::remove_dir_all(&base);
     }
 }

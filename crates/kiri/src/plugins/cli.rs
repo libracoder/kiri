@@ -130,47 +130,29 @@ fn cmd_install(args: &[String]) -> i32 {
         eprintln!("usage: kiri plugin install PATH|NAME [--yes]");
         return 2;
     };
-    let mut temp_bundle: Option<PathBuf> = None;
-    let abs = match fs::canonicalize(raw_path) {
-        Ok(p) => p,
-        Err(_) if manifest::valid_id(raw_path) => {
-            println!("Fetching {raw_path} from official directory...");
-            match bundle::download_catalog_bundle(raw_path) {
-                Ok(p) => {
-                    temp_bundle = Some(p.clone());
-                    p
-                }
-                Err(e) => {
-                    eprintln!("kiri: {e}");
-                    return 1;
-                }
-            }
-        }
+    let target = match install_target(raw_path) {
+        Ok(t) => t,
         Err(e) => {
-            eprintln!("kiri: can't find {raw_path}: {e}");
+            eprintln!("kiri: {e}");
             return 1;
         }
     };
-    let cleanup = |tmp: &Option<PathBuf>| {
-        if let Some(p) = tmp {
-            let _ = fs::remove_file(p);
-        }
-    };
     if let Err(e) = client::check_alive() {
-        cleanup(&temp_bundle);
         eprintln!("kiri: {e}");
         return 1;
     }
-    let body = json!({ "path": abs.to_string_lossy() });
-    let prompt_resp = match client::request("POST", "/kiri/plugins/prompt", Some(&body)) {
+    if matches!(target, InstallTarget::Catalog(_)) {
+        println!("Fetching {raw_path} from official directory...");
+    }
+    let body = target.prompt_body();
+    let wait = target.request_timeout();
+    let prompt_resp = match client::request_within("POST", "/kiri/plugins/prompt", Some(&body), wait) {
         Ok(r) if r.ok() => r.json(),
         Ok(r) => {
-            cleanup(&temp_bundle);
             eprintln!("kiri: {}", r.error());
             return 1;
         }
         Err(e) => {
-            cleanup(&temp_bundle);
             eprintln!("kiri: {e}");
             return 1;
         }
@@ -213,8 +195,8 @@ fn cmd_install(args: &[String]) -> i32 {
         eprintln!("kiri: refused to install plugin without verified digest");
         return 1;
     };
-    let install_body = json!({ "path": abs.to_string_lossy(), "sha256": digest });
-    let rc = match client::request("POST", "/kiri/plugins/install", Some(&install_body)) {
+    let install_body = target.install_body(digest);
+    match client::request_within("POST", "/kiri/plugins/install", Some(&install_body), wait) {
         Ok(r) if r.ok() => {
             let v = r.json();
             println!("Installed {}.", v["plugin"]["id"].as_str().unwrap_or(""));
@@ -228,9 +210,61 @@ fn cmd_install(args: &[String]) -> i32 {
             eprintln!("kiri: {e}");
             1
         }
-    };
-    cleanup(&temp_bundle);
-    rc
+    }
+}
+
+/// What `kiri plugin install ARG` names: a folder or `.kpkg` on disk, or a
+/// plugin id from the official directory. A directory id goes to the engine as
+/// `id`; the engine downloads and stages the bundle under its own state
+/// directory, so the CLI writes no bundle to the shared temporary directory.
+#[derive(Debug, PartialEq, Eq)]
+enum InstallTarget {
+    Path(PathBuf),
+    Catalog(String),
+}
+
+fn install_target(raw_path: &str) -> Result<InstallTarget, String> {
+    install_target_at(Path::new(raw_path), raw_path)
+}
+
+fn install_target_at(path: &Path, raw_path: &str) -> Result<InstallTarget, String> {
+    match fs::canonicalize(path) {
+        Ok(p) => Ok(InstallTarget::Path(p)),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && matches!(fs::symlink_metadata(path), Err(ref se) if se.kind() == io::ErrorKind::NotFound)
+                && manifest::valid_id(raw_path) =>
+        {
+            Ok(InstallTarget::Catalog(raw_path.to_owned()))
+        }
+        Err(e) => Err(format!("can't find {raw_path}: {e}")),
+    }
+}
+
+impl InstallTarget {
+    /// Engine request timeout: catalog installs download the bundle inside the
+    /// engine (up to `bundle::DOWNLOAD_LIMIT`), matching the window's wait
+    /// budget (#1648), while local paths use the normal 2-minute client wait.
+    fn request_timeout(&self) -> std::time::Duration {
+        match self {
+            InstallTarget::Path(_) => std::time::Duration::from_secs(120),
+            InstallTarget::Catalog(_) => super::bundle::DOWNLOAD_LIMIT + std::time::Duration::from_secs(60),
+        }
+    }
+
+    fn prompt_body(&self) -> Value {
+        match self {
+            InstallTarget::Path(p) => json!({ "path": p.to_string_lossy() }),
+            InstallTarget::Catalog(id) => json!({ "id": id }),
+        }
+    }
+
+    fn install_body(&self, digest: &str) -> Value {
+        match self {
+            InstallTarget::Path(p) => json!({ "path": p.to_string_lossy(), "sha256": digest }),
+            InstallTarget::Catalog(id) => json!({ "id": id, "sha256": digest }),
+        }
+    }
 }
 
 fn cmd_simple_id(args: &[String], method: &str, suffix: &str) -> i32 {
@@ -783,5 +817,53 @@ fn cmd_pack(args: &[String]) -> i32 {
             eprintln!("kiri: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `kiri plugin install NAME` must hand the directory id to the engine,
+    /// which downloads and stages the bundle under its own 0700 state dir.
+    /// The CLI itself must not write the `.kpkg` to the shared temp directory
+    /// under a predictable name.
+    #[test]
+    fn a_catalog_install_sends_the_id_not_a_temp_path() {
+        let t = install_target("my-plugin").expect("a valid id with no local file is a catalog install");
+        assert_eq!(t, InstallTarget::Catalog("my-plugin".into()));
+        assert_eq!(t.prompt_body(), json!({ "id": "my-plugin" }));
+        assert_eq!(t.install_body("sha256:abc"), json!({ "id": "my-plugin", "sha256": "sha256:abc" }));
+        assert!(t.prompt_body().get("path").is_none(), "no local path is sent for a catalog install");
+        assert_eq!(
+            t.request_timeout(),
+            super::bundle::DOWNLOAD_LIMIT + std::time::Duration::from_secs(60),
+            "catalog installs must allow the full engine download limit plus headroom"
+        );
+
+        // A local folder or bundle still goes as a path with the standard timeout.
+        let dir = std::env::temp_dir().join(format!("kiri-plugin-cli-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let t = install_target(dir.to_str().unwrap()).unwrap();
+        let canon = fs::canonicalize(&dir).unwrap();
+        assert_eq!(t, InstallTarget::Path(canon.clone()));
+        assert_eq!(t.prompt_body(), json!({ "path": canon.to_string_lossy() }));
+        assert_eq!(
+            t.install_body("sha256:abc"),
+            json!({ "path": canon.to_string_lossy(), "sha256": "sha256:abc" })
+        );
+        assert_eq!(t.request_timeout(), std::time::Duration::from_secs(120));
+
+        // A dangling symlink on disk is not silently treated as a catalog id,
+        // even when its bare name matches `manifest::valid_id`.
+        #[cfg(unix)]
+        {
+            let broken = dir.join("broken-link");
+            std::os::unix::fs::symlink(dir.join("missing-target"), &broken).unwrap();
+            let err = install_target_at(&broken, "broken-link").unwrap_err();
+            assert!(err.contains("can't find"), "{err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

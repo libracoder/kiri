@@ -141,6 +141,57 @@ pub struct Plugin {
     /// What 4b-1's runner executes.
     #[allow(dead_code)]
     pub file: fs::File,
+    /// Device, inode, mtime and size of `file` when opened, so an in-place or
+    /// atomic plugin upgrade (e.g. Cilium replacing `/opt/cni/bin/cilium-cni`)
+    /// reloads the new binary even when the conflist file is unchanged.
+    pub stamp: (u64, u64, i64, i64, u64),
+}
+
+/// The resolved path and metadata stamp of one plugin binary in `bin_dirs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginStamp {
+    pub kind: String,
+    pub path: PathBuf,
+    pub stamp: (u64, u64, i64, i64, u64),
+}
+
+impl Plugin {
+    pub fn plugin_stamp(&self) -> PluginStamp {
+        PluginStamp { kind: self.kind.clone(), path: self.path.clone(), stamp: self.stamp }
+    }
+}
+
+/// Returns true iff every cached plugin binary still resolves to the same
+/// trusted path, device, inode, mtime, and size across `bin_dirs` in search order.
+pub fn plugins_unchanged(cached: &[PluginStamp], bin_dirs: &[PathBuf], trust: &Trust) -> bool {
+    for ps in cached {
+        let mut matched = false;
+        for dir in bin_dirs {
+            let path = match resolve(&dir.join(&ps.kind), trust) {
+                Ok(p) => p,
+                Err(Walk::Missing) => continue,
+                Err(Walk::Refused(_)) => return false,
+            };
+            if path != ps.path {
+                return false;
+            }
+            let Ok(m) = fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if !m.is_file() || trust.check(&path, &m).is_err() {
+                return false;
+            }
+            if (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.size()) != ps.stamp {
+                return false;
+            }
+            matched = true;
+            break;
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 /// The binary of a plugin `type`: the first bin dir that has it, as libcni's
@@ -162,7 +213,8 @@ pub fn find_plugin(kind: &str, bin_dirs: &[PathBuf], trust: &Trust) -> Result<Pl
             Walk::Refused(why) => format!("plugin {kind:?}: {why}"),
             Walk::Missing => format!("plugin {kind:?}: {} is gone", path.display()),
         })?;
-        return Ok(Plugin { kind: kind.to_owned(), path, file });
+        let stamp = (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.size());
+        return Ok(Plugin { kind: kind.to_owned(), path, file, stamp });
     }
     let dirs: Vec<String> = bin_dirs.iter().map(|d| d.display().to_string()).collect();
     Err(format!("plugin {kind:?} is not in {}", dirs.join(":")))

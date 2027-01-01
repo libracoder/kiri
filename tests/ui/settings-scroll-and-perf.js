@@ -11,7 +11,7 @@ document.querySelector('[data-stab="appearance"]').click();
 t("Settings left tab rail stays static while the body scrolls", () => {
   const tabs = document.querySelector(".settings .tabs");
   const body = document.querySelector(".settings-body");
-  const heading = body?.querySelector(".pane h3");
+  const heading = body?.querySelector(".pane h4.apg") || body?.querySelector(".pane h3");
   if (!tabs || !body || !heading) throw new Error("missing .settings .tabs or .settings-body");
   const tabsTop0 = tabs.getBoundingClientRect().top;
   const headTop0 = heading.getBoundingClientRect().top;
@@ -28,7 +28,7 @@ t("Settings preserves body scroll on live redraws and resets on tab switch", () 
   body0.scrollTop = 140;
   const kept = body0.scrollTop;
   // Trigger a live update on the same tab (Appearance).
-  kiri.on({ type: "shellpath", supported: true, enabled: true });
+  kiri.on({ type: "fonts", families: ["Inter"], mono: ["Menlo"] });
   const body1 = document.querySelector(".settings-body");
   if (Math.abs(body1.scrollTop - kept) > 1) throw new Error(`same-tab redraw lost scroll (${kept} -> ${body1.scrollTop})`);
   // Switching tabs resets body scroll to 0.

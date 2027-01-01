@@ -93,23 +93,45 @@ const KNOWN_OS: [&str; 17] = [
     "windows", "zos",
 ];
 
-/// The platform to pull, e.g. `linux/arm64`.
+/// The platform to pull, e.g. `linux/arm64` or `linux/arm/v7`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Platform {
     pub os: String,
     pub architecture: String,
+    pub variant: Option<String>,
 }
 
 impl Platform {
-    /// `linux/amd64`, `linux/arm64/v8`, `amd64`, `linux`: the CLI's
-    /// `--platform`. A lone OS gets this machine's CPU and a lone
+    /// Creates a platform with no explicit variant.
+    pub fn new(os: impl Into<String>, architecture: impl Into<String>) -> Platform {
+        Platform { os: os.into(), architecture: architecture.into(), variant: None }
+    }
+
+    /// Creates a platform with an optional variant (dropping redundant `v8` on
+    /// `arm64`, while preserving explicit `amd64/v1` so strict baseline requests
+    /// do not accidentally match `v2`/`v3`).
+    pub fn with_variant(os: impl Into<String>, architecture: impl Into<String>, variant: Option<&str>) -> Platform {
+        let os = os.into();
+        let arch = architecture.into();
+        let variant = variant.filter(|v| !v.is_empty()).map(str::to_ascii_lowercase);
+        let variant = if arch == "arm64" && variant.as_deref() == Some("v8") { None } else { variant };
+        Platform { os, architecture: arch, variant }
+    }
+
+    /// `linux/amd64`, `linux/arm64/v8`, `linux/arm/v6`, `amd64`, `linux`: the
+    /// CLI's `--platform`. A lone OS gets this machine's CPU and a lone
     /// architecture gets Linux, as containerd's `platforms.Parse` does.
     pub fn parse(s: &str) -> Option<Platform> {
         let mut parts = s.split('/');
         let first = parts.next()?;
         let host;
         let first_lower;
-        let (os, arch) = match parts.next() {
+        let second = parts.next();
+        let third = parts.next();
+        if parts.next().is_some() || third == Some("") {
+            return None;
+        }
+        let (os, arch) = match second {
             Some(arch) => (first, arch),
             None => {
                 first_lower = first.to_ascii_lowercase();
@@ -127,7 +149,13 @@ impl Platform {
             "aarch64" => "arm64",
             a => a,
         };
-        (!os.is_empty() && !arch.is_empty()).then(|| Platform { os: os.to_owned(), architecture: arch.to_owned() })
+        let variant = third.filter(|v| !v.is_empty()).map(str::to_ascii_lowercase);
+        let variant = if arch == "arm64" && variant.as_deref() == Some("v8") { None } else { variant };
+        (!os.is_empty() && !arch.is_empty()).then(|| Platform {
+            os: os.to_owned(),
+            architecture: arch.to_owned(),
+            variant,
+        })
     }
 
     /// Linux on this machine's CPU architecture, which is what the guest runs.
@@ -137,13 +165,133 @@ impl Platform {
             "x86_64" => "amd64",
             other => other,
         };
-        Platform { os: "linux".into(), architecture: architecture.into() }
+        Platform { os: "linux".into(), architecture: architecture.into(), variant: None }
+    }
+
+    /// Parses `os/arch[/variant]`, preserving an optional architecture variant
+    /// normalized according to OCI/containerd rules (`arm64/v8` -> `arm64`,
+    /// bare `arm` -> `arm/v7`).
+    pub fn parse_with_variant(s: &str) -> Option<(String, String, Option<String>)> {
+        let mut parts = s.split('/');
+        let _first = parts.next()?;
+        let _second = parts.next();
+        let third = parts.next();
+        if parts.next().is_some() || third == Some("") {
+            return None;
+        }
+        let base = Platform::parse(s)?;
+        Some(normalize_platform_spec(&base.os, &base.architecture, third))
+    }
+
+    /// Returns whether a stored image platform string (e.g. `linux/arm/v7` or
+    /// `linux/amd64`) matches a normalized `(os, architecture, variant)` tuple.
+    pub fn matches_spec(image_platform: &str, wanted: &(String, String, Option<String>)) -> bool {
+        Self::parse_with_variant(image_platform).is_some_and(|img| &img == wanted)
+    }
+
+    /// Scores how well a stored image platform string (e.g. `linux/amd64/v2` or
+    /// `linux/arm/v6`) satisfies this requested [`Platform`] via
+    /// [`platform_match_rank`] (`None` means incompatible).
+    pub fn match_rank(&self, image_platform: &str) -> Option<u8> {
+        let (os, arch, variant) = Self::parse_with_variant(image_platform)?;
+        platform_match_rank(&os, &arch, variant.as_deref(), self)
+    }
+}
+
+/// Normalizes `(os, architecture, variant)` for platform matching.
+pub fn normalize_platform_spec(os: &str, arch: &str, variant: Option<&str>) -> (String, String, Option<String>) {
+    let os = os.to_ascii_lowercase();
+    let arch = match arch.to_ascii_lowercase().as_str() {
+        "x86_64" | "x86-64" => "amd64".to_owned(),
+        "aarch64" => "arm64".to_owned(),
+        other => other.to_owned(),
+    };
+    let mut variant = variant.filter(|v| !v.is_empty()).map(str::to_ascii_lowercase);
+    if arch == "arm64" && variant.as_deref() == Some("v8") {
+        variant = None;
+    } else if arch == "amd64" && variant.as_deref() == Some("v1") {
+        variant = None;
+    } else if arch == "arm" && variant.is_none() {
+        variant = Some("v7".to_owned());
+    }
+    (os, arch, variant)
+}
+
+/// Scores how well `(cand_os, cand_arch, cand_variant)` satisfies `wanted`
+/// (lower is better; `None` means incompatible).
+///
+/// Exact normalized matches score `0`. Otherwise compatible downgrades are
+/// allowed (e.g. `amd64/v3` accepts `v2` or baseline `amd64`, `arm/v7` or bare
+/// `arm` accepts `v6` then `v5`), and a request with no explicit variant
+/// (`wanted.variant.is_none()`) accepts any variant of the same OS/arch as a
+/// last resort so single-variant indexes (`amd64/v2`, `arm64/v9`, `arm/v6`)
+/// keep working on default pulls across all platforms.
+pub fn platform_match_rank(
+    cand_os: &str,
+    cand_arch: &str,
+    cand_variant: Option<&str>,
+    wanted: &Platform,
+) -> Option<u8> {
+    let (cos, carch, cvar) = normalize_platform_spec(cand_os, cand_arch, cand_variant);
+    let (wos, warch, wvar) = normalize_platform_spec(&wanted.os, &wanted.architecture, wanted.variant.as_deref());
+    if cos != wos || carch != warch {
+        return None;
+    }
+    if cvar == wvar {
+        return Some(0);
+    }
+    let explicit_variant = wanted.variant.as_deref().filter(|v| !v.is_empty()).map(str::to_ascii_lowercase);
+    match warch.as_str() {
+        "amd64" => match (wvar.as_deref(), cvar.as_deref()) {
+            (Some("v4"), Some("v3")) => Some(1),
+            (Some("v4"), Some("v2")) => Some(2),
+            (Some("v4"), None) => Some(3),
+            (Some("v3"), Some("v2")) => Some(1),
+            (Some("v3"), None) => Some(2),
+            (Some("v2"), None) => Some(1),
+            (None, Some("v2")) if explicit_variant.is_none() => Some(1),
+            (None, Some("v3")) if explicit_variant.is_none() => Some(2),
+            (None, Some("v4")) if explicit_variant.is_none() => Some(3),
+            (None, Some(_)) if explicit_variant.is_none() => Some(4),
+            _ => None,
+        },
+        "arm" => match (wvar.as_deref(), cvar.as_deref()) {
+            (Some("v7"), Some("v6")) => Some(1),
+            (Some("v7"), Some("v5")) => Some(2),
+            (Some("v7"), Some(_)) if explicit_variant.is_none() => Some(3),
+            (Some("v6"), Some("v5")) => Some(1),
+            _ => None,
+        },
+        "arm64" => match (wvar.as_deref(), cvar.as_deref()) {
+            (Some("v9"), None) => Some(1),
+            (None, Some("v9")) if explicit_variant.is_none() => Some(1),
+            (None, Some(_)) if explicit_variant.is_none() => Some(2),
+            _ => None,
+        },
+        _ => explicit_variant.is_none().then_some(1),
+    }
+}
+
+/// Formats a normalized stored image platform string (`os/arch` or
+/// `os/arch/variant`), dropping redundant `v8` on `arm64` so loaded/pulled
+/// arm64 images stay `linux/arm64`.
+pub fn format_platform_spec(os: &str, arch: &str, variant: Option<&str>) -> String {
+    if arch.is_empty() {
+        return format!("{}/", os.to_ascii_lowercase());
+    }
+    let (os, arch, variant) = normalize_platform_spec(os, arch, variant);
+    match variant {
+        Some(v) => format!("{os}/{arch}/{v}"),
+        None => format!("{os}/{arch}"),
     }
 }
 
 impl fmt::Display for Platform {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.os, self.architecture)
+        match self.variant.as_deref().filter(|v| !v.is_empty()) {
+            Some(v) => write!(f, "{}/{}/{v}", self.os, self.architecture),
+            None => write!(f, "{}/{}", self.os, self.architecture),
+        }
     }
 }
 
@@ -489,7 +637,7 @@ pub fn ureq_proxy(chosen: ProxyChoice) -> Option<Option<ureq::Proxy>> {
 /// When no [`ProxySource`] is installed (`chosen` is `None`) and `ureq` picks
 /// up `socks5://` / `socks://` from environment variables, rebuilds the proxy
 /// with `resolve_target(false)` so hostnames resolve on the SOCKS5 server.
-fn env_socks_proxy_remote_dns() -> Option<ureq::Proxy> {
+pub fn env_socks_proxy_remote_dns() -> Option<ureq::Proxy> {
     let parsed = ureq::Proxy::try_from_env()?;
     if parsed.protocol() != ureq::ProxyProtocol::Socks5 {
         return None;
@@ -1369,37 +1517,67 @@ impl Client {
         crate::oci::Manifest::parse(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
 
         // An index lists one manifest per platform; pick ours and fetch it.
-        let index_digest = manifest.manifests.is_some().then(|| sha256_digest(&bytes));
-        let (index_bytes, manifest, manifest_bytes, digest) = if let Some(entries) = manifest.manifests {
-            let wanted = entries.iter().find(|m| {
-                m.platform.as_ref().is_some_and(|p| p.os == platform.os && p.architecture == platform.architecture)
-            });
+        // That may be an index again, as when buildx merged images that carry
+        // attestations. The image keeps the outer one, which the tag names.
+        let mut digest = sha256_digest(&bytes);
+        let mut index: Option<(String, Vec<u8>)> = None;
+        let mut extra_indexes: Vec<(String, Vec<u8>)> = Vec::new();
+        let (mut manifest, mut manifest_bytes) = (manifest, bytes);
+        let mut resolved_variant: Option<String> = None;
+        let mut depth = 0;
+        while let Some(entries) = manifest.manifests.take() {
+            depth += 1;
+            if depth > crate::oci::MAX_INDEX_DEPTH {
+                return Err(Error::Manifest("the image's index is nested too deeply".into()));
+            }
+            let wanted = entries
+                .iter()
+                .filter_map(|m| {
+                    let p = m.platform.as_ref()?;
+                    let rank = platform_match_rank(&p.os, &p.architecture, p.variant.as_deref(), platform)?;
+                    Some((rank, m))
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, m)| m);
             let Some(entry) = wanted else {
                 return Err(Error::NoPlatform {
                     wanted: platform.to_string(),
                     available: entries
                         .iter()
                         .filter_map(|m| m.platform.as_ref())
-                        .filter(|p| p.os != "unknown")
-                        .map(|p| format!("{}/{}", p.os, p.architecture))
+                        .filter(|p| p.os != "unknown" && p.architecture != "unknown")
+                        .map(|p| format_platform_spec(&p.os, &p.architecture, p.variant.as_deref()))
                         .collect(),
                 });
             };
+            if let Some(v) = entry.platform.as_ref().and_then(|p| p.variant.as_deref()).filter(|v| !v.is_empty()) {
+                resolved_variant = Some(v.to_owned());
+            }
             let (entry_bytes, _) = self.manifest_with(r, &entry.digest, Some(cancel)).map_err(stopped)?;
             if sha256_digest(&entry_bytes) != entry.digest {
                 return Err(Error::Manifest(format!("manifest {} failed digest check", entry.digest)));
             }
-            let m: Manifest = serde_json::from_slice(&entry_bytes).map_err(|e| Error::Manifest(e.to_string()))?;
+            manifest = serde_json::from_slice(&entry_bytes).map_err(|e| Error::Manifest(e.to_string()))?;
             crate::oci::Manifest::parse(&entry_bytes).map_err(|e| Error::Manifest(e.to_string()))?;
-            (Some(bytes), m, entry_bytes, entry.digest.clone())
-        } else {
-            if r.is_digest() && sha256_digest(&bytes) != r.reference {
-                return Err(Error::Manifest("manifest failed digest check".into()));
+            let parent = (std::mem::replace(&mut digest, entry.digest.clone()), std::mem::replace(&mut manifest_bytes, entry_bytes));
+            if index.is_none() {
+                index = Some(parent);
+            } else {
+                extra_indexes.push(parent);
             }
-            let d = sha256_digest(&bytes);
-            (None, manifest, bytes, d)
-        };
-        Ok(Resolved { target: r.clone(), index_digest, index_bytes, digest, manifest, manifest_bytes, media_type })
+        }
+        let (index_digest, index_bytes) = index.unzip();
+        Ok(Resolved {
+            target: r.clone(),
+            index_digest,
+            index_bytes,
+            extra_indexes,
+            digest,
+            manifest,
+            manifest_bytes,
+            media_type,
+            resolved_variant,
+        })
     }
 
     /// The second half of a pull: the config and layers of `resolved`,
@@ -1418,7 +1596,7 @@ impl Client {
         tee: Option<&dyn LayerTee>,
         record: bool,
     ) -> Result<Image, Error> {
-        let Resolved { target, index_digest, index_bytes, digest, manifest, manifest_bytes, media_type } = resolved;
+        let Resolved { target, index_digest, index_bytes, extra_indexes, digest, manifest, manifest_bytes, media_type, resolved_variant } = resolved;
         let (Some(config), Some(layers)) = (manifest.config.as_ref(), manifest.layers.as_ref()) else {
             return Err(Error::Manifest(format!("{media_type} has no config or layers")));
         };
@@ -1436,7 +1614,7 @@ impl Client {
 
         let mut layers: Vec<Layer> = layers
             .iter()
-            .map(|l| Layer::new(l.digest.clone(), l.size, l.media_type.clone()))
+            .map(|l| Layer { source: Some(name.name()), ..Layer::new(l.digest.clone(), l.size, l.media_type.clone()) })
             .collect();
         // The sizes are the registry's word: a total that overflows is no image.
         let total = layers.iter().try_fold(0u64, |sum, l| sum.checked_add(l.size)).ok_or_else(|| Error::Manifest("the layers' sizes add up to more than any image".into()))?;
@@ -1491,8 +1669,20 @@ impl Client {
             fetch_config().map_err(&cleanup)?;
             let cfg_bytes = store.read_config(&config.digest).map_err(|e| cleanup(e.into()))?;
             let cfg: ImageConfig = serde_json::from_slice(&cfg_bytes).map_err(|e| cleanup(Error::Manifest(e.to_string())))?;
-            if cfg.os.as_deref() != Some(platform.os.as_str()) || cfg.architecture.as_deref() != Some(platform.architecture.as_str()) {
-                return Err(cleanup(Error::NoPlatform { wanted: platform.to_string(), available: vec![format!("{}/{}", cfg.os.as_deref().unwrap_or_default(), cfg.architecture.as_deref().unwrap_or_default())] }));
+            if platform_match_rank(
+                cfg.os.as_deref().unwrap_or_default(),
+                cfg.architecture.as_deref().unwrap_or_default(),
+                cfg.variant.as_deref().or(resolved_variant.as_deref()),
+                platform,
+            )
+            .is_none()
+            {
+                let got_label = format_platform_spec(
+                    cfg.os.as_deref().unwrap_or_default(),
+                    cfg.architecture.as_deref().unwrap_or_default(),
+                    cfg.variant.as_deref().or(resolved_variant.as_deref()),
+                );
+                return Err(cleanup(Error::NoPlatform { wanted: platform.to_string(), available: vec![got_label] }));
             }
         }
         // The layers are announced once the pull will fetch them: a mirror
@@ -1612,6 +1802,15 @@ impl Client {
             }
         });
 
+        let actual_platform = match (
+            cfg.os.as_deref().filter(|s| !s.is_empty()),
+            cfg.architecture.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            (Some(os), Some(arch)) => {
+                format_platform_spec(os, arch, cfg.variant.as_deref().or(resolved_variant.as_deref()))
+            }
+            _ => format_platform_spec(&platform.os, &platform.architecture, platform.variant.as_deref()),
+        };
         let run = cfg.config.unwrap_or_default();
         let mut image = Image {
             name: name.short(),
@@ -1620,7 +1819,7 @@ impl Client {
             config_digest: config.digest.clone(),
             size: total,
             layers,
-            platform: platform.to_string(),
+            platform: actual_platform,
             created: cfg.created.unwrap_or_default(),
             pulled_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
             config: RunConfig {
@@ -1650,6 +1849,9 @@ impl Client {
             };
             save_raw(digest, manifest_bytes)?;
             if let (Some(idx_digest), Some(idx_bytes)) = (index_digest.as_deref(), index_bytes.as_deref()) {
+                save_raw(idx_digest, idx_bytes)?;
+            }
+            for (idx_digest, idx_bytes) in extra_indexes {
                 save_raw(idx_digest, idx_bytes)?;
             }
             if cancel.is_cancelled() {
@@ -1684,6 +1886,82 @@ impl Client {
         crate::oci::Manifest::parse(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
         store.put_blob(&bytes)?;
         Ok(())
+    }
+
+    /// Downloads again, from the registry `image` was pulled from, the
+    /// compressed blobs of its layers that are no longer on this machine
+    /// (Kiri drops them once a layer is unpacked in the guest), each checked
+    /// against its digest. With them a save hands out the layers the registry
+    /// serves, under the config the image ID names. Rebuilt from the guest
+    /// instead, a layer's tar is not byte for byte the original, so its
+    /// diff_id, the config and the image ID all change (#1424).
+    ///
+    /// Returns the digests it put back, held by the pins: the caller drops
+    /// them again with [`Store::evict_unpacked_blob`] once it is done. A layer
+    /// it can't get (offline, a private repository asked anonymously, gone
+    /// from the registry) is left out, for the caller to rebuild as before;
+    /// after one failure a registry is not asked for the rest. A layer no
+    /// registry gave (built, loaded, committed here) gets nothing.
+    pub fn restore_evicted(&self, store: &Store, image: &Image, cancel: &Cancel) -> (Vec<String>, Vec<Pin>) {
+        let (mut restored, mut pins) = (Vec::new(), Vec::new());
+        // Where each missing layer came from: recorded by its pull, or for an
+        // image pulled before that was kept, the repository it is still named
+        // in with its registry digest.
+        let fallback = image.repo_digest().and_then(|_| Reference::parse(image.repo()).ok()).map(|r| r.name());
+        let mut by_repo: Vec<(String, Vec<&Layer>)> = Vec::new();
+        for l in &image.layers {
+            if l.diff_id.is_none() || store.verified_blob_path(&l.digest).is_ok_and(|p| p.is_file()) {
+                continue;
+            }
+            let Some(repo) = l.source.clone().or_else(|| fallback.clone()) else { continue };
+            match by_repo.iter_mut().find(|(r, _)| *r == repo) {
+                Some((_, layers)) => layers.push(l),
+                None => by_repo.push((repo, vec![l])),
+            }
+        }
+        for (repo, layers) in by_repo {
+            let Ok(name) = Reference::parse(&repo) else { continue };
+            let mut left = layers;
+            for (target, scheme) in self.targets(&name) {
+                if left.is_empty() || cancel.is_cancelled() {
+                    break;
+                }
+                // As a pull asks it: a mirror anonymously, the registry itself as this client.
+                let mirror = scheme.is_some() || target.registry != name.registry;
+                let anonymous = mirror.then(|| self.for_mirror(&target, scheme));
+                let client = anonymous.as_ref().unwrap_or(self);
+                // Asked once, unretried: a save on a machine that is offline
+                // must not wait out a pull's retries before it starts.
+                let url = format!("{}/v2/", client.base(target.api_host()));
+                let reachable = match client.agent_for(&url).get(&url).call() {
+                    Ok(_) | Err(ureq::Error::StatusCode(_)) => true,
+                    Err(_) => false,
+                };
+                if !reachable || client.warm_up(&target, "pull").is_err() {
+                    continue;
+                }
+                let mut still = Vec::new();
+                for l in left {
+                    if restored.contains(&l.digest) {
+                        continue;
+                    }
+                    // After one failure this registry is not asked for the rest.
+                    if !still.is_empty() {
+                        still.push(l);
+                        continue;
+                    }
+                    match client.download_with(store, &target, &l.digest, crate::oci::MAX_BLOB, Some(l.size), &|_| {}, cancel) {
+                        Ok((_, pin)) => {
+                            pins.push(pin);
+                            restored.push(l.digest.clone());
+                        }
+                        Err(_) => still.push(l),
+                    }
+                }
+                left = still;
+            }
+        }
+        (restored, pins)
     }
 
     fn manifest(&self, r: &Reference, reference: &str) -> Result<(Vec<u8>, String), Error> {
@@ -2499,10 +2777,12 @@ struct Resolved {
     target: Reference,
     index_digest: Option<String>,
     index_bytes: Option<Vec<u8>>,
+    extra_indexes: Vec<(String, Vec<u8>)>,
     digest: String,
     manifest: Manifest,
     manifest_bytes: Vec<u8>,
     media_type: String,
+    resolved_variant: Option<String>,
 }
 
 /// Either an index (has `manifests`) or an image manifest (has `config` and `layers`).
@@ -2523,6 +2803,7 @@ struct IndexEntry {
 struct PlatformJson {
     os: String,
     architecture: String,
+    variant: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2539,6 +2820,7 @@ struct ImageConfig {
     config: Option<ContainerConfig>,
     os: Option<String>,
     architecture: Option<String>,
+    variant: Option<String>,
 }
 
 /// Handle returned by [`LayerTee::has_unpacked`] holding a live guest-layer pin
@@ -2664,12 +2946,12 @@ mod tests {
         let host = Platform::host_linux();
         assert_eq!(Platform::parse("linux"), Some(host.clone()));
         assert_eq!(Platform::parse("Linux"), Some(host.clone()));
-        assert_eq!(Platform::parse("windows"), Some(Platform { os: "windows".into(), architecture: host.architecture.clone() }));
-        assert_eq!(Platform::parse("WINDOWS"), Some(Platform { os: "windows".into(), architecture: host.architecture.clone() }));
-        assert_eq!(Platform::parse("macos"), Some(Platform { os: "darwin".into(), architecture: host.architecture.clone() }));
-        assert_eq!(Platform::parse("amd64"), Some(Platform { os: "linux".into(), architecture: "amd64".into() }));
-        assert_eq!(Platform::parse("aarch64"), Some(Platform { os: "linux".into(), architecture: "arm64".into() }));
-        assert_eq!(Platform::parse("linux/arm64/v8"), Some(Platform { os: "linux".into(), architecture: "arm64".into() }));
+        assert_eq!(Platform::parse("windows"), Some(Platform { os: "windows".into(), architecture: host.architecture.clone(), variant: None }));
+        assert_eq!(Platform::parse("WINDOWS"), Some(Platform { os: "windows".into(), architecture: host.architecture.clone(), variant: None }));
+        assert_eq!(Platform::parse("macos"), Some(Platform { os: "darwin".into(), architecture: host.architecture.clone(), variant: None }));
+        assert_eq!(Platform::parse("amd64"), Some(Platform { os: "linux".into(), architecture: "amd64".into(), variant: None }));
+        assert_eq!(Platform::parse("aarch64"), Some(Platform { os: "linux".into(), architecture: "arm64".into(), variant: None }));
+        assert_eq!(Platform::parse("linux/arm64/v8"), Some(Platform { os: "linux".into(), architecture: "arm64".into(), variant: None }));
     }
 
     /// docker-java serialises every field of its AuthConfig, the ones it
@@ -3897,7 +4179,7 @@ mod tests {
         let store = Store::open(&root).unwrap();
         let name = Reference::parse("alpine:3.22").unwrap();
         let targets = vec![(name.via(&mirror, None), None), (name.via(&origin, None), None)];
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         let image = test_client().pull_from(&store, &name, &targets, &platform, &|_| {}, &Cancel::new()).unwrap();
         assert_eq!(image.name, "alpine:3.22", "the mirror's name never shows");
         assert_eq!(image.layers.len(), 1);
@@ -3915,7 +4197,7 @@ mod tests {
         let store = Store::open(&root).unwrap();
         let name = Reference::parse("alpine:3.22").unwrap();
         let targets = vec![(name.via(&mirror, None), None), (name.clone(), None)];
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         let signed_in = test_client().with_credentials(Some(Credentials { username: "alice".into(), password: "hub-password".into(), registry_token: "hub-token".into(), ..Default::default() }));
         let image = signed_in.pull_from(&store, &name, &targets, &platform, &|_| {}, &Cancel::new()).unwrap();
         assert_eq!(image.name, "alpine:3.22");
@@ -3935,7 +4217,7 @@ mod tests {
         let store = Store::open(&root).unwrap();
         let name = Reference::parse("alpine:3.22").unwrap();
         let targets = vec![(name.via(&mirror, None), None), (name.via(&origin, None), None)];
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         let image = test_client().pull_from(&store, &name, &targets, &platform, &|_| {}, &Cancel::new()).unwrap();
         assert_eq!(image.name, "alpine:3.22");
         quit(&mirror);
@@ -3953,7 +4235,7 @@ mod tests {
         let store = Store::open(&root).unwrap();
         let name = Reference::parse("alpine:3.22").unwrap();
         let targets = vec![(name.via(&mirror, None), None), (name.via(&origin, None), None)];
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         let cancel = Cancel::new();
         cancel.cancel();
         let result = test_client().pull_from(&store, &name, &targets, &platform, &|_| {}, &cancel);
@@ -3977,7 +4259,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("kiri-insecure-http-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let name = Reference::parse(&format!("{host}/team/app:1")).unwrap();
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         let refused = test_client().pull(&store, &name, &platform, &|_| {});
         assert!(refused.is_err(), "pulled from an unlisted plain-HTTP registry");
         let listed = test_client().with_config(RegistryConfig { insecure: vec![crate::config::Insecure::parse(&host).unwrap()], ..Default::default() });
@@ -4078,7 +4360,7 @@ mod tests {
         let store = Store::open(&root).unwrap();
         remember_scheme(host.clone(), "https", Duration::from_secs(60));
         let r = Reference::parse(&format!("{host}/team/app:1")).unwrap();
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         assert!(c.pull(&store, &r, &platform, &|_| {}).is_err(), "HTTPS pull 401 must refuse a plain-HTTP realm");
         let _ = std::fs::remove_dir_all(&root);
         let plain_reqs: Vec<_> = seen.lock().unwrap().iter().filter(|(s, _)| *s == "http").cloned().collect();
@@ -4206,7 +4488,7 @@ mod tests {
     #[test]
     fn same_host_mirrors_keep_each_mirrors_scheme() {
         let hub = Reference::parse("alpine:3").unwrap();
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         for (first, second, want_first, want_second) in [
             ("http", "https", "http", "https"),
             ("https", "http", "https", "http"),
@@ -4277,7 +4559,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("kiri-mirror-401-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let name = Reference::parse("alpine:3.22").unwrap();
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         let signed_in = test_client().with_credentials(Some(Credentials { username: "alice".into(), password: "hub-password".into(), registry_token: "hub-token".into(), ..Default::default() }));
         assert!(signed_in.pull_from(&store, &name, &[(name.via(&mirror, None), None)], &platform, &|_| {}, &Cancel::new()).is_err());
         let heads = seen.lock().unwrap().join("\n").to_ascii_lowercase();
@@ -4785,6 +5067,77 @@ mod tests {
         host
     }
 
+    /// A registry may list a platform as an index of its own, as buildx does
+    /// when it merges images that carry attestations. The pull follows it to
+    /// the image and keeps the digest of the index the tag names; one nested
+    /// without end is refused.
+    #[test]
+    fn a_pull_follows_an_index_nested_in_an_index() {
+        const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+        let root = std::env::temp_dir().join(format!("kiri-nested-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let platform = Platform { os: "linux".into(), architecture: "arm64".into(), variant: None };
+        let config = serde_json::to_vec(&serde_json::json!({"architecture": "arm64", "os": "linux", "rootfs": {"type": "layers", "diff_ids": []}})).unwrap();
+        let manifest = serde_json::to_vec(&serde_json::json!({"schemaVersion": 2, "mediaType": OCI_MANIFEST,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": sha256_digest(&config), "size": config.len()},
+            "layers": []})).unwrap();
+        let pull = |indexes: usize| {
+            let mut docs = vec![(OCI_MANIFEST, manifest.clone())];
+            for _ in 0..indexes {
+                let (kind, child) = docs.last().unwrap();
+                let index = serde_json::json!({"schemaVersion": 2, "mediaType": INDEX, "manifests": [
+                    {"mediaType": INDEX, "digest": sha256_digest(b"amd64"), "size": 5, "platform": {"architecture": "amd64", "os": "linux"}},
+                    {"mediaType": kind, "digest": sha256_digest(child), "size": child.len(), "platform": {"architecture": "arm64", "os": "linux"}}]});
+                docs.push((INDEX, serde_json::to_vec(&index).unwrap()));
+            }
+            let top = docs.last().unwrap().clone();
+            let top_digest = sha256_digest(&top.1);
+            let all_index_digests: Vec<String> = docs[1..].iter().map(|(_, b)| sha256_digest(b)).collect();
+            let config = config.clone();
+            let (host, _) = path_server(move |path| {
+                if path.ends_with("/manifests/1") {
+                    return (200, top.0, top.1.clone());
+                }
+                if path.ends_with(&sha256_digest(&config)) {
+                    return (200, "application/octet-stream", config.clone());
+                }
+                match docs.iter().find(|(_, b)| path.ends_with(&sha256_digest(b))) {
+                    Some((kind, b)) => (200, *kind, b.clone()),
+                    None => (404, "application/json", b"{}".to_vec()),
+                }
+            });
+            let store = Store::open(root.join(indexes.to_string())).unwrap();
+            store.use_native_checks();
+            let r = Reference::parse(&format!("{host}/nested:1")).unwrap();
+            (test_client().pull(&store, &r, &platform, &|_| {}), store, top_digest, all_index_digests)
+        };
+        for indexes in [1, 2, 3] {
+            let (image, store, top, all_indexes) = pull(indexes);
+            let image = image.unwrap_or_else(|e| panic!("{indexes} indexes: {e}"));
+            assert_eq!(image.digest, sha256_digest(&manifest));
+            assert_eq!(image.index_digest, Some(top));
+            // Every outer and intermediate index blob is stored, pinned by image_referenced_digests,
+            // preserved across prune_blobs, and cleaned up when the image is removed.
+            let refs = store.image_referenced_digests(&image);
+            for d in &all_indexes {
+                assert!(store.blob_size(d).is_some(), "index {d} must be stored (depth={indexes})");
+                assert!(refs.iter().any(|r| r == d), "index {d} must be referenced (depth={indexes})");
+                assert!(store.image_owns_manifest_digest(&image, d), "image must own index {d}");
+            }
+            let _ = store.prune_unreferenced_blobs(&[]).unwrap();
+            for d in &all_indexes {
+                assert!(store.blob_size(d).is_some(), "prune_unreferenced_blobs must retain index {d} while image exists");
+            }
+            store.remove_image(&image.name).unwrap();
+            for d in &all_indexes {
+                assert!(store.blob_size(d).is_none(), "remove_image must delete index {d}");
+            }
+        }
+        let err = pull(crate::oci::MAX_INDEX_DEPTH + 1).0.unwrap_err();
+        assert!(err.to_string().contains("nested too deeply"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Every kind of layer a registry serves pulls, alone, after a layer of
     /// another kind, and behind an index with an attestation manifest; a
     /// config naming another number of layers than the manifest is refused.
@@ -4792,7 +5145,7 @@ mod tests {
     fn a_pull_takes_every_kind_of_layer_and_refuses_a_wrong_layer_count() {
         let root = std::env::temp_dir().join(format!("kiri-layer-kinds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         let base = fixture_tar(false)[..512].to_vec();
         let (base_blob, base_tar) = (gzip(&base), base);
         for (n, (kind, mt, blob, tar)) in layer_kinds().into_iter().enumerate() {
@@ -5117,7 +5470,7 @@ mod tests {
         let store = Store::open(&root).unwrap();
         let name = Reference::parse("alpine:3.22").unwrap();
         let targets = vec![(name.via(mirror, None), None), (name.via(origin, None), None)];
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         let said = Mutex::new(Vec::new());
         let result = test_client().pull_from(&store, &name, &targets, &platform, &|p| said.lock().unwrap().push(p), &Cancel::new());
         let _ = std::fs::remove_dir_all(&root);
@@ -5171,7 +5524,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("kiri-long-layer-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let name = Reference::parse(&format!("{origin}/team/app:1")).unwrap();
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         assert!(test_client().pull(&store, &name, &platform, &|_| {}).is_err());
         assert_eq!(std::fs::read_dir(root.join("tmp")).map(|d| d.count()).unwrap_or(0), 0, "nothing is left of it");
         quit(&origin);
@@ -5453,7 +5806,7 @@ mod tests {
     fn a_wrong_layer_size_fails_its_pull_and_harms_no_image_sharing_the_blob() {
         let root = std::env::temp_dir().join(format!("kiri-lying-size-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         let tar = fixture_tar(false);
         let blob = gzip(&tar);
         let real = blob.len() as u64;
@@ -5559,7 +5912,7 @@ mod tests {
         let store = Store::open(scratch("pull-diffids")).unwrap();
         let (real, other) = (layer_tar("etc/os-release", b"real\n"), layer_tar("etc/os-release", b"other\n"));
         let real_cfg = json!({"architecture": "arm64", "os": "linux", "config": {"Cmd": ["sh"]}, "rootfs": {"type": "layers", "diff_ids": [sha256_digest(&real)]}});
-        let platform = Platform { os: "linux".into(), architecture: "arm64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "arm64".into(), variant: None };
         let do_pull = |cfg_val: &serde_json::Value, layers: &[(Vec<u8>, &str)]| {
             let host = binary_server(cfg_val, layers);
             let res = test_client().pull(&store, &Reference::parse(&format!("{host}/t:1")).unwrap(), &platform, &|_| {});
@@ -5722,14 +6075,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let store = Store::open(&root).unwrap();
         let name = Reference::parse(&format!("{host}/team/app:1")).unwrap();
-        let platform = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let platform = Platform { os: "linux".into(), architecture: "amd64".into(), variant: None };
         let res = test_client().pull_from(&store, &name, &[(name.clone(), None)], &platform, &|_| {}, &Cancel::new());
         assert!(res.is_err(), "{res:?}");
         assert_eq!(std::fs::read_dir(root.join("blobs/sha256")).unwrap().count(), 0, "failed pull left config blob behind");
 
         // Mirror platform mismatch (Error::NoPlatform after fetch_config) cleans up config blob too.
         let canonical = Reference::parse("alpine:3.22").unwrap();
-        let wrong_platform = Platform { os: "linux".into(), architecture: "arm64".into() };
+        let wrong_platform = Platform { os: "linux".into(), architecture: "arm64".into(), variant: None };
         let mirror_res = test_client().pull_from(
             &store,
             &canonical,
@@ -6008,7 +6361,7 @@ mod tests {
         let tee = DedupTee(&store, AtomicBool::new(false));
         let r = Reference::parse(&format!("{host}/app:b")).unwrap();
         let pulled = test_client()
-            .pull_from_tee(&store, &r, &[(r.clone(), None)], &Platform { os: "linux".into(), architecture: "amd64".into() }, &|_| {}, &Cancel::new(), Some(&tee), true)
+            .pull_from_tee(&store, &r, &[(r.clone(), None)], &Platform { os: "linux".into(), architecture: "amd64".into(), variant: None }, &|_| {}, &Cancel::new(), Some(&tee), true)
             .unwrap();
         stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(&host);
@@ -6019,7 +6372,296 @@ mod tests {
         assert!(tee.1.load(Ordering::Relaxed), "finish_pull must be called");
         assert_eq!(pulled.layers[0].diff_id.as_deref(), Some(diff1.as_str()));
         assert_eq!(pulled.layers[0].unpacked_bytes, Some(tar1.len() as u64));
+        // Each layer keeps the repository it was pulled from (#1424).
+        assert!(pulled.layers.iter().all(|l| l.source.as_deref() == Some(format!("{host}/app").as_str())), "{:?}", pulled.layers);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #1424: `docker save` of a pulled image whose layer blob Kiri dropped
+    /// after unpacking it rebuilt the layer from the guest, so the saved
+    /// config (and image ID) differed from the pulled one. The blob now
+    /// comes back from the registry, and the archive keeps the pulled
+    /// config, the registry's manifest and the OCI layout files.
+    #[test]
+    fn a_save_of_a_pulled_image_keeps_its_config_when_a_layer_was_evicted() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!("kiri-save-evicted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        store.use_native_checks();
+
+        let tar1 = crate::diffid::testing::layer_tar("base", b"base-layer");
+        let diff1 = sha256_digest(&tar1);
+        let gz1 = gzip(&tar1);
+        let d1 = sha256_digest(&gz1);
+        let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+            "os": "linux", "architecture": "amd64", "config": {"Cmd": ["sh"]}, "rootfs": {"type": "layers", "diff_ids": [&diff1]}
+        }))
+        .unwrap();
+        let man = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+            "config": {"mediaType": "application/vnd.docker.container.image.v1+json", "digest": sha256_digest(&cfg_bytes), "size": cfg_bytes.len()},
+            "layers": [{"mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip", "digest": d1, "size": gz1.len()}]
+        }))
+        .unwrap();
+
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (f1, st, blob_digest, served) = (fetches.clone(), stop.clone(), d1.clone(), gz1.clone());
+        let srv = std::thread::spawn(move || {
+            for mut c in listener.incoming().flatten() {
+                if st.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut first = [0u8; 1];
+                if c.peek(&mut first).unwrap_or(0) == 1 && first[0] == 0x16 {
+                    let _ = c.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                let body: &[u8] = if path == "/v2/" {
+                    b"{}"
+                } else if path.ends_with(&blob_digest) {
+                    f1.fetch_add(1, Ordering::Relaxed);
+                    &served
+                } else {
+                    let _ = c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
+                let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                let _ = c.write_all(body);
+            }
+        });
+
+        // As a pull leaves it once the layer is unpacked in the guest: the
+        // config and manifest kept, the layer's blob gone, its diff_id known.
+        let cfg_digest = store.put_blob(&cfg_bytes).unwrap();
+        let man_digest = store.put_blob(&man).unwrap();
+        let cfg: serde_json::Value = serde_json::from_slice(&cfg_bytes).unwrap();
+        let mut layer = Layer::new(d1.clone(), gz1.len() as u64, "application/vnd.docker.image.rootfs.diff.tar.gzip".into());
+        layer.diff_id = Some(diff1.clone());
+        layer.unpacked_bytes = Some(tar1.len() as u64);
+        let mut image = crate::archive::from_config(format!("{host}/demo:1"), &cfg_digest, &cfg, vec![layer]);
+        image.digest = man_digest.clone();
+        store.put_image(image.clone()).unwrap();
+        assert!(!store.blob_path(&d1).unwrap().exists());
+
+        let (restored, pins) = test_client().restore_evicted(&store, &image, &Cancel::new());
+        assert_eq!(restored, std::slice::from_ref(&d1));
+        assert_eq!(fetches.load(Ordering::Relaxed), 1);
+
+        // Nothing is rebuilt from the guest: the registry's bytes go out.
+        let pack = |_: &str, _: &mut dyn Write| -> io::Result<u64> { panic!("the layer was rebuilt from the guest") };
+        let mut archive = Vec::new();
+        crate::archive::save_with_pack(&store, std::slice::from_ref(&image), &mut archive, Some(&pack)).unwrap();
+        let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+        for e in tar::Archive::new(archive.as_slice()).entries().unwrap() {
+            let mut e = e.unwrap();
+            let mut bytes = Vec::new();
+            e.read_to_end(&mut bytes).unwrap();
+            files.insert(e.path().unwrap().to_string_lossy().into_owned(), bytes);
+        }
+        let blob = |d: &str| format!("blobs/sha256/{}", &d[7..]);
+        let docker: serde_json::Value = serde_json::from_slice(&files["manifest.json"]).unwrap();
+        assert_eq!(docker[0]["Config"], blob(&cfg_digest), "the saved config is the pulled one");
+        assert_eq!(docker[0]["Layers"][0], blob(&d1));
+        assert_eq!(files[&blob(&d1)], gz1);
+        assert_eq!(files[&blob(&cfg_digest)], cfg_bytes);
+        let index: serde_json::Value = serde_json::from_slice(&files["index.json"]).unwrap();
+        assert_eq!(index["manifests"][0]["digest"], man_digest.as_str(), "the registry's manifest");
+        assert_eq!(index["manifests"][0]["mediaType"], "application/vnd.docker.distribution.manifest.v2+json");
+        assert_eq!(index["manifests"][0]["annotations"]["io.containerd.image.name"], format!("{host}/demo:1"));
+        assert_eq!(index["manifests"][0]["annotations"]["org.opencontainers.image.ref.name"], "1");
+        assert_eq!(files[&blob(&man_digest)], man);
+        assert_eq!(files["oci-layout"], br#"{"imageLayoutVersion":"1.0.0"}"#);
+
+        // The blob is dropped again once the save is done.
+        drop(pins);
+        assert!(store.evict_unpacked_blob(&d1) >= gz1.len() as u64);
+        assert!(!store.blob_path(&d1).unwrap().exists());
+
+        // Tagged into another repository (as `docker tag` does), the image
+        // has no registry digest; the layer still knows where it came from.
+        let mut retagged = image.tagged("kiri-test/retagged:1".into());
+        assert_eq!(retagged.repo_digest(), None);
+        retagged.layers[0].source = Some(format!("{host}/demo"));
+        let (restored, pins) = test_client().restore_evicted(&store, &retagged, &Cancel::new());
+        assert_eq!(restored, std::slice::from_ref(&d1));
+        assert_eq!(fetches.load(Ordering::Relaxed), 2);
+        drop(pins);
+        store.evict_unpacked_blob(&d1);
+        retagged.layers[0].source = None;
+        assert!(test_client().restore_evicted(&store, &retagged, &Cancel::new()).0.is_empty(), "no source, no registry digest: nothing to ask");
+
+        // A registry that no longer answers gives nothing back, and the save
+        // rebuilds the layer from the guest as before.
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(&host);
+        srv.join().unwrap();
+        let (restored, _) = test_client().restore_evicted(&store, &image, &Cancel::new());
+        assert!(restored.is_empty());
+
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_manifest_records_config_platform_and_index_matches_arm_variant() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert_eq!(Platform::parse("linux/arm/v6"), Some(Platform::with_variant("linux", "arm", Some("v6"))));
+        assert_eq!(Platform::parse("linux/arm/v7"), Some(Platform::with_variant("linux", "arm", Some("v7"))));
+        assert_eq!(Platform::parse("linux/arm64/v8"), Some(Platform::new("linux", "arm64")));
+
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(b"hello-layer").unwrap();
+        let layer = enc.finish().unwrap();
+        let layer_d = sha256_digest(&layer);
+
+        let make_img = |os: &str, arch: &str, variant: Option<&str>| -> (Vec<u8>, String, Vec<u8>, String) {
+            let mut cfg_v = serde_json::json!({
+                "os": os,
+                "architecture": arch,
+                "config": {"Cmd": ["true"]},
+                "rootfs": {"type": "layers", "diff_ids": [sha256_digest(b"hello-layer")]},
+            });
+            if let Some(v) = variant {
+                cfg_v["variant"] = serde_json::json!(v);
+            }
+            let cfg_bytes = serde_json::to_vec(&cfg_v).unwrap();
+            let cfg_d = sha256_digest(&cfg_bytes);
+            let man_bytes = serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": cfg_d,
+                    "size": cfg_bytes.len(),
+                },
+                "layers": [{
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": layer_d,
+                    "size": layer.len(),
+                }]
+            }))
+            .unwrap();
+            let man_d = sha256_digest(&man_bytes);
+            (cfg_bytes, cfg_d, man_bytes, man_d)
+        };
+
+        let (amd_cfg, amd_cfg_d, amd_man, _amd_man_d) = make_img("linux", "amd64", None);
+        let (v5_cfg, v5_cfg_d, v5_man, v5_man_d) = make_img("linux", "arm", Some("v5"));
+        let (v6_cfg, v6_cfg_d, v6_man, v6_man_d) = make_img("linux", "arm", Some("v6"));
+        let (v7_cfg, v7_cfg_d, v7_man, v7_man_d) = make_img("linux", "arm", Some("v7"));
+        let index_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": v5_man_d, "size": v5_man.len(), "platform": {"os": "linux", "architecture": "arm", "variant": "v5"}},
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": v6_man_d, "size": v6_man.len(), "platform": {"os": "linux", "architecture": "arm", "variant": "v6"}},
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": v7_man_d, "size": v7_man.len(), "platform": {"os": "linux", "architecture": "arm", "variant": "v7"}}
+            ]
+        }))
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+
+        let mut routes: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+        routes.insert("/v2/single/manifests/latest".into(), ("application/vnd.oci.image.manifest.v1+json".into(), amd_man));
+        routes.insert("/v2/multi/manifests/latest".into(), ("application/vnd.oci.image.index.v1+json".into(), index_bytes));
+        routes.insert(format!("/v2/multi/manifests/{v5_man_d}"), ("application/vnd.oci.image.manifest.v1+json".into(), v5_man));
+        routes.insert(format!("/v2/multi/manifests/{v6_man_d}"), ("application/vnd.oci.image.manifest.v1+json".into(), v6_man));
+        routes.insert(format!("/v2/multi/manifests/{v7_man_d}"), ("application/vnd.oci.image.manifest.v1+json".into(), v7_man));
+        routes.insert(format!("/v2/single/blobs/{amd_cfg_d}"), ("application/octet-stream".into(), amd_cfg));
+        routes.insert(format!("/v2/single/blobs/{layer_d}"), ("application/octet-stream".into(), layer.clone()));
+        routes.insert(format!("/v2/multi/blobs/{v5_cfg_d}"), ("application/octet-stream".into(), v5_cfg));
+        routes.insert(format!("/v2/multi/blobs/{v6_cfg_d}"), ("application/octet-stream".into(), v6_cfg));
+        routes.insert(format!("/v2/multi/blobs/{v7_cfg_d}"), ("application/octet-stream".into(), v7_cfg));
+        routes.insert(format!("/v2/multi/blobs/{layer_d}"), ("application/octet-stream".into(), layer));
+
+        let srv = std::thread::spawn(move || {
+            while let Ok((mut s, _)) = listener.accept() {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut req = [0u8; 4096];
+                let n = s.read(&mut req).unwrap_or(0);
+                let line = String::from_utf8_lossy(&req[..n]);
+                let path = line.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                if let Some((ct, body)) = routes.get(path) {
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(body);
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("kiri-reg-plat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+
+        // 1. Single-manifest amd64 pulled while asking for linux/arm64 must store linux/amd64.
+        let r_single = Reference::parse(&format!("{addr}/single:latest")).unwrap();
+        let img = test_client().pull(&store, &r_single, &Platform::new("linux", "arm64"), &|_| {}).unwrap();
+        assert_eq!(img.platform, "linux/amd64");
+
+        // 2. Multi-variant ARM index picks exact requested variant (v6 vs v7).
+        let r_multi = Reference::parse(&format!("{addr}/multi:latest")).unwrap();
+        let img_v7 = test_client().pull(&store, &r_multi, &Platform::with_variant("linux", "arm", Some("v7")), &|_| {}).unwrap();
+        assert_eq!(img_v7.platform, "linux/arm/v7");
+        let img_v6 = test_client().pull(&store, &r_multi, &Platform::with_variant("linux", "arm", Some("v6")), &|_| {}).unwrap();
+        assert_eq!(img_v6.platform, "linux/arm/v6");
+
+        // 3. Missing platform reports full variants in NoPlatform.available.
+        let err = test_client().pull(&store, &r_multi, &Platform::new("linux", "arm64"), &|_| {}).unwrap_err();
+        match err {
+            Error::NoPlatform { available, .. } => {
+                assert_eq!(available, vec!["linux/arm/v5", "linux/arm/v6", "linux/arm/v7"]);
+            }
+            other => panic!("expected NoPlatform, got {other:?}"),
+        }
+
+        // 4. Compatible variant matching preserves backward-compatible pulls on all OSes.
+        assert_eq!(platform_match_rank("linux", "amd64", Some("v1"), &Platform::new("linux", "amd64")), Some(0));
+        assert!(platform_match_rank("linux", "amd64", Some("v2"), &Platform::new("linux", "amd64")).is_some());
+        assert!(platform_match_rank("linux", "arm64", Some("v9"), &Platform::new("linux", "arm64")).is_some());
+        assert_eq!(platform_match_rank("linux", "amd64", None, &Platform::parse("linux/amd64/v1").unwrap()), Some(0));
+        assert_eq!(platform_match_rank("linux", "amd64", Some("v3"), &Platform::parse("linux/amd64/v1").unwrap()), None);
+        assert!(platform_match_rank("linux", "amd64", None, &Platform::parse("linux/amd64/v3").unwrap()).is_some());
+        assert!(platform_match_rank("linux", "arm", Some("v6"), &Platform::new("linux", "arm")).is_some());
+        assert!(platform_match_rank("linux", "arm", Some("v6"), &Platform::parse("linux/arm/v7").unwrap()).is_some());
+        assert_eq!(platform_match_rank("linux", "arm", Some("v7"), &Platform::parse("linux/arm/v6").unwrap()), None);
+        // Platform::match_rank matches local stored variants consistently with pull ranking.
+        assert!(Platform::parse("linux/amd64").unwrap().match_rank("linux/amd64/v2").is_some());
+        assert!(Platform::parse("linux/arm64").unwrap().match_rank("linux/arm64/v9").is_some());
+        assert!(Platform::parse("linux/arm/v7").unwrap().match_rank("linux/arm/v6").is_some());
+        assert_eq!(Platform::parse("linux/arm/v6").unwrap().match_rank("linux/arm/v7"), None);
+        assert_eq!(Platform::parse("linux/amd64/v1").unwrap().match_rank("linux/amd64/v3"), None);
+        assert_eq!(Platform::parse("linux/amd64/v1").unwrap().match_rank("linux/amd64"), Some(0));
+        // Exact v7 still beats v6 which beats v5.
+        assert!(
+            platform_match_rank("linux", "arm", Some("v7"), &Platform::parse("linux/arm/v7").unwrap()).unwrap()
+                < platform_match_rank("linux", "arm", Some("v6"), &Platform::parse("linux/arm/v7").unwrap()).unwrap()
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

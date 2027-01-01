@@ -1,3 +1,5 @@
 # Items the window may show on some systems and not others, one per line:
 #   <item exactly as parity.js reports it> | <why>
 # Anything not listed here must ship on macOS, Windows and Linux together.
+setting appearance: Liquid Glass | macOS 26+ native Liquid Glass window chrome; macOS only
+setting appearance: Glass strength | controls macOS Liquid Glass sidebar translucency; macOS only
