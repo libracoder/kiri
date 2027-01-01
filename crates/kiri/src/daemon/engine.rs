@@ -1787,6 +1787,29 @@ impl Container {
         &self.id[..12]
     }
 
+    /// Docker lists the container name, this endpoint's aliases, the short
+    /// ID and the hostname. An explicit hostname never replaces the ID.
+    pub(super) fn dns_names(&self, aliases: &[String]) -> Vec<String> {
+        let mut seen = HashSet::new();
+        std::iter::once(self.name.as_str())
+            .chain(aliases.iter().map(String::as_str))
+            .chain([self.short_id(), self.spec.hostname.as_str()])
+            .filter(|n| !n.is_empty() && seen.insert(n.to_ascii_lowercase()))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Only DnsRename has a frame limit. Keep the container's own names
+    /// ahead of aliases if the frame would otherwise drop them.
+    fn rename_names(&self, aliases: &[String]) -> Vec<String> {
+        let mut names = self.dns_names(aliases);
+        if names.len() > kiri_proto::MAX_DNS_NAMES {
+            names[1..].sort_by_key(|n| !n.eq_ignore_ascii_case(self.short_id()) && !n.eq_ignore_ascii_case(&self.spec.hostname));
+            names.truncate(kiri_proto::MAX_DNS_NAMES);
+        }
+        names
+    }
+
     fn has_attached_ip(&self, ip: [u8; 4]) -> bool {
         self.ip == Some(ip) || self.extra_ips.iter().any(|(_, a)| *a == ip)
     }
@@ -3199,14 +3222,6 @@ pub fn stop_wait(secs: i64) -> Duration {
 /// One network's DNS names for a renamed container: (bridge, IPv4 key, IPv6,
 /// whether the network has IPv4 addresses, names).
 type RenamedDns = (String, [u8; 4], Option<[u8; 16]>, bool, Vec<String>);
-
-/// The names a `DnsRename` carries: each once (the guest's DNS names are
-/// lowercase), none empty, in order (the container's name first) and no
-/// more than the frame takes (`kiri_proto::MAX_DNS_NAMES`).
-fn rename_names(names: Vec<String>) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    names.into_iter().filter(|n| !n.is_empty() && seen.insert(n.to_ascii_lowercase())).take(kiri_proto::MAX_DNS_NAMES).collect()
-}
 
 /// An operation's hold on the VM ([`Engine::hold_awake`]). While any hold
 /// exists, the VM does not sleep as idle.
@@ -9034,10 +9049,9 @@ impl Engine {
                 // the default bridge does not.
                 if !n.builtin() {
                     flags |= run_flags::DNS_GATEWAY;
-                    let name = self.lock().containers.get(&id).map(|c| c.name.clone()).unwrap_or_default();
-                    dns_names.push(name);
-                    dns_names.extend(spec.aliases.iter().cloned());
-                    dns_names.push(hostname.clone());
+                    if let Some(c) = self.lock().containers.get(&id) {
+                        dns_names = c.dns_names(&spec.aliases);
+                    }
                 } else {
                     // On the default bridge and connected to a user network
                     // before it started (k3d's load balancer): its other
@@ -9327,7 +9341,7 @@ impl Engine {
                 let n = i as u32 + 1;
                 let sync = self.names_sync(&id);
                 let _order = sync.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                match self.attach_network(Some(agent_vm), &id, n, extra, false) {
+                match self.attach_network(Some(agent_vm), &id, n, extra) {
                     Ok((net, ip, ip6)) => {
                         if let Some(c) = self.lock().containers.get_mut(&id) {
                             c.extra_ips.push((net.name.clone(), ip));
@@ -10877,7 +10891,7 @@ impl Engine {
     /// `eth{n}`. Caller must hold `names_sync` for `id`. Does not mutate
     /// container state; returns `(net, ip, ip6)` so the caller can commit them
     /// or roll back if the container exited or ports could not be bound.
-    fn attach_network(&self, vm: Option<&Arc<VmLink>>, id: &str, n: u32, extra: &ExtraNetwork, is_first: bool) -> Result<AttachedNet, Error> {
+    fn attach_network(&self, vm: Option<&Arc<VmLink>>, id: &str, n: u32, extra: &ExtraNetwork) -> Result<AttachedNet, Error> {
         let net = {
             let mut nets = self.lock_networks();
             nets.settle(&extra.name).map_err(Error::Conflict)?;
@@ -10902,14 +10916,7 @@ impl Engine {
                 return Err(Error::Conflict(format!("Container {} is not running", &id[..12])));
             };
             let off6 = c.spec.ipv6_disabled(&format!("eth{n}"));
-            let names = if net.builtin() {
-                Vec::new()
-            } else {
-                let host = if is_first && !c.spec.hostname.is_empty() { c.spec.hostname.clone() } else { c.short_id().to_owned() };
-                let mut v = vec![c.name.clone(), host];
-                v.extend(extra.aliases.iter().cloned());
-                v
-            };
+            let names = if net.builtin() { Vec::new() } else { c.dns_names(&extra.aliases) };
             (off6, names)
         };
         let ip6 = match if off6 { Ok(None) } else { self.allocate_ip6(&net, &extra.ipv6_address) } {
@@ -11037,7 +11044,7 @@ impl Engine {
             (n, was_left_all, ports)
         };
         let vm = self.container_link_or_test(&id, "network connect")?;
-        let (attached_net, ip, ip6) = self.attach_network(vm.as_ref(), &id, n, &extra, was_left_all)?;
+        let (attached_net, ip, ip6) = self.attach_network(vm.as_ref(), &id, n, &extra)?;
         let fw = if !ports.is_empty() && !attached_net.internal {
             let started = self
                 .default_host_binding(Some(&attached_net), &ports)
@@ -11484,10 +11491,7 @@ impl Engine {
     }
 
     /// The DNS names a running container should answer to after a rename,
-    /// one set per attached user network: (bridge, IPv4, IPv6, names). The
-    /// same names it was given there: at start on its first network (name,
-    /// aliases, hostname), on `attach_extra` for the others (name, short ID,
-    /// aliases). The default bridge has no embedded DNS and is left out.
+    /// one set per attached user network, just as at start and connect.
     fn dns_names_after_rename(&self, id: &str) -> Vec<RenamedDns> {
         let st = self.lock();
         let Some(c) = st.containers.get(id) else { return Vec::new() };
@@ -11500,17 +11504,13 @@ impl Engine {
             && let Some(n) = networks.find(&c.spec.network_mode)
             && !n.builtin()
         {
-            let hostname = if c.spec.hostname.is_empty() { c.short_id() } else { c.spec.hostname.as_str() };
-            let mut names = vec![c.name.clone(), hostname.to_owned()];
-            names.extend(c.spec.aliases.iter().cloned());
-            out.push((n.bridge.clone(), ip, c.ip6, !n.no_ipv4, rename_names(names)));
+            out.push((n.bridge.clone(), ip, c.ip6, !n.no_ipv4, c.rename_names(&c.spec.aliases)));
         }
         for (network, ip) in &c.extra_ips {
             let Some(n) = networks.find(network).filter(|n| !n.builtin()) else { continue };
             let ip6 = c.extra_ip6s.iter().find(|(name, _)| name == network).map(|(_, ip)| *ip);
-            let mut names = vec![c.name.clone(), c.short_id().to_owned()];
-            names.extend(c.spec.extra_networks.iter().find(|x| &x.name == network).into_iter().flat_map(|x| x.aliases.iter().cloned()));
-            out.push((n.bridge.clone(), *ip, ip6, !n.no_ipv4, rename_names(names)));
+            let aliases = c.spec.extra_networks.iter().find(|x| &x.name == network).map_or(&[][..], |x| x.aliases.as_slice());
+            out.push((n.bridge.clone(), *ip, ip6, !n.no_ipv4, c.rename_names(aliases)));
         }
         out
     }
@@ -18062,6 +18062,7 @@ mod leave_first_network_tests {
             c.pid = 4242;
             c.status = Status::Running;
             c.ip = None;
+            c.spec.hostname = "box".into();
             c.extra_ips = vec![("front".to_owned(), [10, 98, 0, 5]), ("back6".to_owned(), [10, 98, 1, 5])];
             c.extra_ip6s = vec![("back6".to_owned(), [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5])];
         }
@@ -18073,14 +18074,14 @@ mod leave_first_network_tests {
         let bridge_of = |n: &str| engine.lock_networks().find(n).unwrap().bridge.clone();
         assert_eq!(sent.len(), 2);
         let front = sent.iter().find(|u| u.0 == bridge_of("front")).unwrap();
-        assert_eq!((front.1, front.3, front.4.clone()), ([10, 98, 0, 5], true, vec!["second".to_owned(), short.clone(), "web".to_owned()]));
+        assert_eq!((front.1, front.3, front.4.clone()), ([10, 98, 0, 5], true, vec!["second".to_owned(), "web".to_owned(), short.clone(), "box".to_owned()]));
         let back = sent.iter().find(|u| u.0 == bridge_of("back6")).unwrap();
-        assert_eq!((back.1, back.2.is_some(), back.3, back.4.clone()), ([10, 98, 1, 5], true, false, vec!["second".to_owned(), short, "api".to_owned()]));
+        assert_eq!((back.1, back.2.is_some(), back.3, back.4.clone()), ([10, 98, 1, 5], true, false, vec!["second".to_owned(), "api".to_owned(), short, "box".to_owned()]));
         done(engine, dir);
     }
 
     /// On its first network a rename names the container as its start did:
-    /// its name, aliases and hostname (its short ID when it has none). The
+    /// its name, aliases, short ID and any custom hostname. The
     /// default bridge has no embedded DNS and gets nothing.
     #[test]
     fn a_rename_names_the_first_network_with_aliases_and_hostname() {
@@ -18097,10 +18098,10 @@ mod leave_first_network_tests {
             c.spec.aliases = vec!["db".into()];
         }
         engine.rename(&id, "first").unwrap();
-        assert_eq!(engine.dns_names_after_rename(&id), [(bridge.clone(), [10, 98, 0, 7], None, true, vec!["first".to_owned(), short, "db".to_owned()])]);
+        assert_eq!(engine.dns_names_after_rename(&id), [(bridge.clone(), [10, 98, 0, 7], None, true, vec!["first".to_owned(), "db".to_owned(), short.clone()])]);
         engine.lock().containers.get_mut(&id).unwrap().spec.hostname = "box".into();
         engine.rename(&id, "second").unwrap();
-        assert_eq!(engine.dns_names_after_rename(&id), [(bridge, [10, 98, 0, 7], None, true, vec!["second".to_owned(), "box".to_owned(), "db".to_owned()])]);
+        assert_eq!(engine.dns_names_after_rename(&id), [(bridge, [10, 98, 0, 7], None, true, vec!["second".to_owned(), "db".to_owned(), short, "box".to_owned()])]);
         engine.lock().containers.get_mut(&id).unwrap().spec.network_mode = "bridge".into();
         assert!(engine.dns_names_after_rename(&id).is_empty(), "nothing for the default bridge");
         done(engine, dir);
@@ -18110,13 +18111,6 @@ mod leave_first_network_tests {
     /// the guest takes in one frame: the container's own name stays first.
     #[test]
     fn a_renames_names_are_deduplicated_and_bounded() {
-        let mut names = vec!["web".to_owned(), "abc123".to_owned(), "WEB".to_owned(), String::new()];
-        names.extend((0..400).map(|i| format!("alias{}", i % 300)));
-        let sent = super::rename_names(names);
-        assert_eq!(sent.len(), kiri_proto::MAX_DNS_NAMES);
-        assert_eq!(sent[..3], ["web", "abc123", "alias0"]);
-        let unique: std::collections::HashSet<_> = sent.iter().map(|n| n.to_ascii_lowercase()).collect();
-        assert_eq!(unique.len(), sent.len());
         let (engine, id, dir) = engine("rename-many", &[("front", false)]);
         {
             let mut st = engine.lock();
@@ -18125,14 +18119,20 @@ mod leave_first_network_tests {
             c.status = Status::Running;
             c.ip = Some([10, 98, 0, 8]);
             c.spec.network_mode = "front".into();
-            c.spec.aliases = (0..300).map(|i| format!("a{i}")).collect();
+            c.spec.hostname = "box".into();
+            c.spec.aliases = vec!["MANY".into(), "Box".into(), String::new()];
+            c.spec.aliases.extend((0..400).map(|i| format!("a{}", i % 300)));
         }
         engine.rename(&id, "many").unwrap();
         let sent = engine.dns_names_after_rename(&id);
         assert_eq!(sent[0].4.len(), kiri_proto::MAX_DNS_NAMES);
         assert_eq!(sent[0].4[0], "many");
         let short = engine.lock().containers[&id].short_id().to_owned();
-        assert_eq!(sent[0].4[1], short, "the hostname survives the cap");
+        assert!(sent[0].4.contains(&short), "the short ID survives the cap");
+        assert!(sent[0].4.contains(&"Box".to_owned()), "the hostname survives the cap");
+        assert!(!sent[0].4.iter().any(String::is_empty));
+        let unique: std::collections::HashSet<_> = sent[0].4.iter().map(|n| n.to_ascii_lowercase()).collect();
+        assert_eq!(unique.len(), sent[0].4.len());
         // The frame the guest gets decodes.
         let mut buf = Vec::new();
         kiri_proto::encode_dns_rename(&mut buf, &id, &sent[0].0, sent[0].1, sent[0].2, sent[0].3, &sent[0].4);

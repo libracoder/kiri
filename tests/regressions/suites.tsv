@@ -100,6 +100,11 @@ dns-and-domainname-control-chars-refused	#1013	Domainname, Dns, DnsSearch, DnsOp
 dns-default-bridge-gateway	#624	on a host whose resolver is one of its own addresses (WSL), the default bridge got a loopback resolver
 dns-default-bridge-no-loopback	#624	on a host whose resolver is one of its own addresses (WSL), the default bridge got 127.0.0.11
 dns-default-bridge-stub	#330	on a Linux host whose /etc/resolv.conf names only 127.0.0.53 (systemd-resolved), default-bridge containers got 1.1.1.1 instead of querying the host stub through the bridge gateway over UDP and TCP
+dns-hostname-extra-net	#1692	A connected network omitted the custom hostname
+dns-short-id-hostname	#1692	Setting a hostname kept Kamal from reaching a container by its short ID
+dns-short-id-inspect	#1692	Inspect reported null DNSNames on a user network
+dns-short-id-renamed	#1692	Renaming a container with a custom hostname lost its short ID
+dns-short-id-renamed-extra-net	#1692	A renamed container needs its short ID on connected networks too
 dns-user-net-all-refused-fails-at-once	#455	when every --dns server of a container on a user network refused, the lookup waited for the client to give up instead of failing
 dns-user-net-next-after-refusal	#455	on a user network a --dns server that refused ended the lookup: the next --dns server was never asked
 dns-user-net-next-after-silence	#455	on a user network a --dns server that never answered ended the lookup: the next --dns server was never asked

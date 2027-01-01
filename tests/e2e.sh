@@ -3052,12 +3052,19 @@ $D rm -f multi >/dev/null; $D network rm na nb >/dev/null
 # container is on (#467), aliases kept. Its own --dns servers stay: 192.0.2.1
 # never answers, so a lookup that does was sent to Kiri's resolver instead.
 $D network create rndns >/dev/null; $D network create rndns2 >/dev/null
-$D run -d --name rndns-old --network rndns --network-alias rndns-alias --dns 192.0.2.1 alpine sleep 300 >/dev/null
+$D run -d --name rndns-old --hostname rndns-host --network rndns --network-alias rndns-alias --dns 192.0.2.1 alpine sleep 300 >/dev/null
 $D network connect --alias rndns2-alias rndns2 rndns-old; sleep 0.2
 RN_IP=$($D inspect -f '{{.NetworkSettings.Networks.rndns.IPAddress}}' rndns-old)
 RN_IP2=$($D inspect -f '{{.NetworkSettings.Networks.rndns2.IPAddress}}' rndns-old)
+# Kamal sets a hostname and reaches the container by its short ID (#1692).
+RN_SHORT=$($D inspect -f '{{.Id}}' rndns-old | cut -c1-12)
+t dns-short-id-hostname "${RN_IP:-no address}" $D run --rm --network rndns alpine getent hosts "$RN_SHORT"
+t dns-short-id-inspect "rndns-old rndns-alias $RN_SHORT rndns-host" $D inspect -f '{{join .NetworkSettings.Networks.rndns.DNSNames " "}}' rndns-old
+t dns-hostname-extra-net "${RN_IP2:-no address}" $D run --rm --network rndns2 alpine getent hosts rndns-host
 t rename-dns-before "${RN_IP:-no address}" $D run --rm --network rndns alpine getent hosts rndns-old
 $D rename rndns-old rndns-new
+t dns-short-id-renamed "${RN_IP:-no address}" $D run --rm --network rndns alpine getent hosts "$RN_SHORT"
+t dns-short-id-renamed-extra-net "${RN_IP2:-no address}" $D run --rm --network rndns2 alpine getent hosts "$RN_SHORT"
 # getent pads the address with spaces: squeeze them before matching.
 t rename-dns-new "$RN_IP rndns-new" $D run --rm --network rndns alpine sh -c 'getent hosts rndns-new | tr -s " "'
 t rename-dns-new-extra-net "$RN_IP2 rndns-new" $D run --rm --network rndns2 alpine sh -c 'getent hosts rndns-new | tr -s " "'
