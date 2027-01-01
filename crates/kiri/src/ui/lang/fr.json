@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Les lignes s'ouvrent en pleine page",
   "Interactive shell in {name}.": "Shell interactif dans {name}.",
   "Shell exited": "Le shell s'est fermé",
-  "Reconnect": "Reconnecter"
+  "Reconnect": "Reconnecter",
+  "Pull newer images and recreate what changed": "Récupérer les images plus récentes et recréer ce qui a changé"
 }

@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Les files s'obren en una pàgina completa",
   "Interactive shell in {name}.": "Intèrpret d'ordres interactiu a {name}.",
   "Shell exited": "La sessió ha acabat",
-  "Reconnect": "Torna a connectar"
+  "Reconnect": "Torna a connectar",
+  "Pull newer images and recreate what changed": "Baixa les imatges més noves i recrea el que ha canviat"
 }

@@ -476,6 +476,8 @@ macOS, Windows and Linux. Build pages show the same results.
 
 - **Commands**: `up` (including `--build` and `--wait`), `down`, `ps`, `logs`,
   `exec` and events.
+- **Pull newer images**: a button beside Apply on a project's page pulls every image again and
+  recreates only the containers whose image changed (`up --pull always`).
 - **File features**: `build:`, `platform:`, health checks, multiple networks, and
   `depends_on` conditions (`service_healthy`, `service_completed_successfully`).
 - **Variables**: a project's Variables tab, disabled by default, defines

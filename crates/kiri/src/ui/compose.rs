@@ -4910,8 +4910,9 @@ fn spawn_up(mut cmd: Command, name: &str) -> io::Result<(Option<std::process::Ch
 /// answer has `conflict` and the file's hash now. When `up` fails the file
 /// stays saved (`saved: true`), so Apply again retries once the cause (a
 /// Dockerfile, a port) is fixed. Cancel, before `up` or during it, answers
-/// `cancelled` with the services `up` had already changed.
-pub fn apply(cli: Cli, store: Store, name: &str, draft: &str, base: Option<&str>, emit: fn(String)) {
+/// `cancelled` with the services `up` had already changed. `pull` has `up`
+/// pull every image first, so a tag that moved on is run at its newest.
+pub fn apply(cli: Cli, store: Store, name: &str, draft: &str, base: Option<&str>, pull: bool, emit: fn(String)) {
     let emit = move |s: String| emit(untoken_event(&s));
     {
         // One Apply per project at a time: a second one is refused, the first goes on.
@@ -4999,7 +5000,7 @@ pub fn apply(cli: Cli, store: Store, name: &str, draft: &str, base: Option<&str>
         Ok(c) => c,
         Err(e) => return done(false, own(&e.to_string()), true, &hidden, Some(&hash)),
     };
-    cmd.args(project_args(&p, None)).args(profile_args(&profs)).args(["--progress", "plain", "up", "-d", "--remove-orphans"]);
+    cmd.args(project_args(&p, None)).args(profile_args(&profs)).args(up_args(pull));
     let (out, err) = match spawn_up(cmd, name) {
         Ok(pipes) => pipes,
         Err(e) => return done(false, own(&format!("couldn't run docker compose: {e}")), true, &hidden, Some(&hash)),
@@ -5063,6 +5064,16 @@ pub fn apply(cli: Cli, store: Store, name: &str, draft: &str, base: Option<&str>
         Some(Err(e)) => done(false, Some(Fault::Said(e.to_string())), true, &hidden, Some(&hash)),
         None => done(false, own("docker compose up stopped"), true, &hidden, Some(&hash)),
     }
+}
+
+/// Apply's `up`. With `--pull always`, Compose recreates only the containers
+/// whose image changed, and goes on when one it can build isn't in a registry.
+fn up_args(pull: bool) -> Vec<&'static str> {
+    let mut a = vec!["--progress", "plain", "up", "-d", "--remove-orphans"];
+    if pull {
+        a.extend(["--pull", "always"]);
+    }
+    a
 }
 
 /// The variable of a service's image with a stand-in in it whose real
@@ -5471,7 +5482,7 @@ pub fn handle(cmd: &str, name: String, value: &Value, cli: Cli, store: Store, em
         "composeprojects" => send(asked(projects_event(cli, store), &value["ask"])),
         "composefile" => emit_file(file_event(&name, store)),
         "composeplan" => send(plan_event(cli, store, &name, value["text"].as_str().unwrap_or_default(), &value["seq"])),
-        "composeapply" => apply(cli, store, &name, value["text"].as_str().unwrap_or_default(), value["base"].as_str(), emit),
+        "composeapply" => apply(cli, store, &name, value["text"].as_str().unwrap_or_default(), value["base"].as_str(), value["pull"] == true, emit),
         "composeaction" => {
             let what = value["action"].as_str().unwrap_or_default();
             match action(cli, &name, what) {
@@ -5774,7 +5785,7 @@ mod live {
             LINES.lock().unwrap().push(s);
         }
         // The draft's base: the hash of the file it was made from, as the page sends it.
-        apply(cli, store, name, &draft, f["hash"].as_str(), em);
+        apply(cli, store, name, &draft, f["hash"].as_str(), false, em);
         let lines = LINES.lock().unwrap().clone();
         keep("apply", &format!("[{}]", lines.join(",")));
         collect(&mut made);
@@ -5865,7 +5876,7 @@ mod live {
             println!("apply: {s}");
             LINES.lock().unwrap().push(s);
         }
-        apply(cli, st, "kiriopen", &text, Some(&hash), em);
+        apply(cli, st, "kiriopen", &text, Some(&hash), false, em);
         let last: Value = serde_json::from_str(LINES.lock().unwrap().last().unwrap()).unwrap();
         assert_eq!(last["ok"], true, "{last}");
         let failed: Vec<&str> = last["failed"].as_array().unwrap().iter().filter_map(|f| f["svc"].as_str()).collect();
@@ -5894,7 +5905,7 @@ mod live {
             assert_eq!((p["readable"].clone(), p["errkey"].clone()), (json!(false), json!("badEnv")), "{p}");
             let pl: Value = serde_json::from_str(&plan_event(cli, st, n, "services: {}\n", &json!(1))).unwrap();
             assert_eq!(pl["error"]["errkey"], "badEnv", "{pl}");
-            apply(cli, st, n, "services: {}\n", None, em);
+            apply(cli, st, n, "services: {}\n", None, false, em);
             let last: Value = serde_json::from_str(LINES.lock().unwrap().last().unwrap()).unwrap();
             assert_eq!((last["ok"].clone(), last["saved"].clone()), (json!(false), json!(false)), "{last}");
             println!("{n}: {:?}", t.elapsed());
@@ -5957,14 +5968,14 @@ mod live {
         // Changed outside Kiri since the draft was made: nothing is saved.
         let outside = format!("{text}# changed outside\n");
         std::fs::write(&file, &outside).unwrap();
-        apply(cli, st, n, &format!("{text}# Kiri's edit\n"), Some(&hash), em);
+        apply(cli, st, n, &format!("{text}# Kiri's edit\n"), Some(&hash), false, em);
         assert_eq!((last()["conflict"].clone(), last()["ok"].clone()), (json!(true), json!(false)), "{}", last());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), outside, "the outside change stays");
 
         // A build that fails: saved, not applied; the plan says so; Discard puts the file back.
         let base = file_hash(outside.as_bytes());
         let bad = format!("{outside}  bad:\n    build: ./bad\n");
-        apply(cli, st, n, &bad, Some(&base), em);
+        apply(cli, st, n, &bad, Some(&base), false, em);
         let l = last();
         assert_eq!((l["ok"].clone(), l["saved"].clone()), (json!(false), json!(true)), "{l}");
         assert!(std::fs::read_to_string(&file).unwrap().contains("build: ./bad"), "saved");
@@ -5977,7 +5988,7 @@ mod live {
 
         // Apply with the profile's service running keeps it.
         let before = id("debug");
-        apply(cli, st, n, &format!("{outside}# again\n"), Some(&base), em);
+        apply(cli, st, n, &format!("{outside}# again\n"), Some(&base), false, em);
         assert_eq!(last()["ok"], true, "{}", last());
         assert_eq!(id("debug"), before, "debug kept running");
 
@@ -5987,7 +5998,7 @@ mod live {
         let base = file_hash(&std::fs::read(&file).unwrap());
         let dies = format!("{outside}# again\n  dies:\n    image: alpine:3.20\n    command: [\"sh\", \"-c\", \"sleep 1; exit 1\"]\n    environment: [\"P=${{DB_PASSWORD}}\"]\n");
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &dies, Some(&base), em);
+        apply(cli, st, n, &dies, Some(&base), false, em);
         let l = last();
         assert_eq!(l["ok"], true, "{l}");
         assert!(l["failed"].as_array().unwrap().iter().any(|f| f["svc"] == "dies"), "the watch named it: {l}");
@@ -6005,7 +6016,7 @@ mod live {
         assert_eq!(pg["image"], "postgres:16-alpine", "{pl}");
         assert!(pl["steps"].as_array().unwrap().iter().any(|s| s["n"] == "pg" && s["to"] == "postgres:16-alpine"), "{pl}");
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &two, Some(&base), em);
+        apply(cli, st, n, &two, Some(&base), false, em);
         let l = last();
         assert_eq!(l["ok"], true, "{l}");
         let named: Vec<&str> = l["failed"].as_array().unwrap().iter().filter_map(|f| f["svc"].as_str()).collect();
@@ -6036,13 +6047,13 @@ mod live {
             std::fs::write(p, format!("{t}# theirs mid-apply\n")).unwrap();
         }
         *BETWEEN.lock().unwrap() = Some((file.clone(), theirs));
-        apply(cli, st, n, &format!("{dies}# mine\n"), Some(&base), em);
+        apply(cli, st, n, &format!("{dies}# mine\n"), Some(&base), false, em);
         *BETWEEN.lock().unwrap() = None;
         assert_eq!(last()["conflict"], true, "{}", last());
         let now = std::fs::read_to_string(&file).unwrap();
         assert!(now.ends_with("# theirs mid-apply\n") && !now.contains("# mine"), "their edit stays: {now}");
         // No base at all: refused too.
-        apply(cli, st, n, &format!("{now}# mine\n"), None, em);
+        apply(cli, st, n, &format!("{now}# mine\n"), None, false, em);
         assert_eq!(last()["conflict"], true, "{}", last());
         let base = file_hash(now.as_bytes());
 
@@ -6056,7 +6067,7 @@ mod live {
             }
             false
         });
-        apply(cli, st, n, &format!("{now}  late:\n    image: alpine:3.20\n    command: [\"sleep\", \"infinity\"]\n"), Some(&base), em);
+        apply(cli, st, n, &format!("{now}  late:\n    image: alpine:3.20\n    command: [\"sleep\", \"infinity\"]\n"), Some(&base), false, em);
         assert!(canceller.join().unwrap());
         let l = last();
         assert_eq!((l["cancelled"].clone(), l["ok"].clone()), (json!(true), json!(false)), "{l}");
@@ -6079,7 +6090,7 @@ mod live {
         println!("network_mode plan {pl}");
         assert_eq!(leak(&pl), None, "{pl}");
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &nm, Some(&base), em);
+        apply(cli, st, n, &nm, Some(&base), false, em);
         assert_eq!(last()["ok"], false, "{}", last());
         for e in LINES.lock().unwrap().iter() {
             assert_eq!(leak(e), None, "{e}");
@@ -6150,7 +6161,7 @@ mod live {
         // A secret in an image: the warning, before Apply.
         assert_eq!(serde_json::from_str::<Value>(&pl).unwrap()["namewarn"]["errargs"]["names"], json!(["${CMT_PASSWORD}"]), "{pl}");
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &tagged, Some(&file_hash(outside.as_bytes())), em);
+        apply(cli, st, n, &tagged, Some(&file_hash(outside.as_bytes())), false, em);
         let l = last();
         println!("tag not there: {l}");
         assert_eq!((l["ok"].clone(), l["saved"].clone()), (json!(false), json!(true)), "{l}");
@@ -6163,7 +6174,7 @@ mod live {
         // The tag on a local image: it runs, and what runs says the variable too.
         assert!(cli().unwrap().args(["tag", "alpine:3.20", "alpine:Cmt-x-77ff"]).status().unwrap().success());
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &tagged, Some(&file_hash(outside.as_bytes())), em);
+        apply(cli, st, n, &tagged, Some(&file_hash(outside.as_bytes())), false, em);
         let l = last();
         assert_eq!(l["ok"], true, "{l}");
         for e in LINES.lock().unwrap().iter() {
@@ -6193,7 +6204,7 @@ mod live {
         // A user that is a secret: Apply's answer and the engine's own lines in Logs.
         let user = format!("{tagged}  who:\n    image: alpine:3.20\n    user: ${{CMT_PASSWORD}}\n    command: [\"true\"]\n");
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &user, l["hash"].as_str(), em);
+        apply(cli, st, n, &user, l["hash"].as_str(), false, em);
         println!("user: {}", last());
         for e in LINES.lock().unwrap().iter() {
             assert_eq!(leak(&ran(e)), None, "{e}");
@@ -6226,7 +6237,7 @@ mod live {
         println!("env file plan {pl}");
         assert!(pl.contains("unterminated quoted value") && leak(&pl).is_none(), "{pl}");
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &envf, Some(&base), em);
+        apply(cli, st, n, &envf, Some(&base), false, em);
         assert_eq!(last()["ok"], false, "{}", last());
         for e in LINES.lock().unwrap().iter() {
             assert_eq!(leak(e), None, "{e}");
@@ -6234,7 +6245,7 @@ mod live {
         // An access key where an image belongs: refused before `up`, by its variable.
         for img in ["alpine:${SL_ACCESS_KEY}", "${SL_ACCESS_KEY}"] {
             LINES.lock().unwrap().clear();
-            apply(cli, st, n, &format!("{outside}  ak:\n    image: \"{img}\"\n"), Some(&base), em);
+            apply(cli, st, n, &format!("{outside}  ak:\n    image: \"{img}\"\n"), Some(&base), false, em);
             let l = last();
             println!("access key image: {l}");
             assert_eq!((l["error"].as_str(), l["errkey"].as_str(), l["saved"].as_bool()), (Some("the image name from ${SL_ACCESS_KEY} isn't valid"), Some("badImage"), Some(false)), "{l}");
@@ -6246,7 +6257,7 @@ mod live {
         // A key over several lines as a user: Logs show no line of it.
         let ml = format!("{outside}  mlu:\n    image: alpine:3.20\n    user: \"${{ML_PRIVATE_KEY}}\"\n    command: [\"true\"]\n");
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &ml, Some(&base), em);
+        apply(cli, st, n, &ml, Some(&base), false, em);
         println!("multi-line user: {}", last());
         for e in LINES.lock().unwrap().iter() {
             assert_eq!(leak(e), None, "{e}");
@@ -6295,7 +6306,7 @@ mod live {
             let pl: Value = serde_json::from_str(&plan_event(cli, st, &loose, &text, &json!(40))).unwrap();
             assert!(pl["byname"] == true && pl["error"].is_null() && pl["steps"].is_null(), "{pl}");
             LINES.lock().unwrap().clear();
-            apply(cli, st, &loose, &format!("{text}# x\n"), f["hash"].as_str(), em);
+            apply(cli, st, &loose, &format!("{text}# x\n"), f["hash"].as_str(), false, em);
             assert!(last()["ok"] == false && last()["errkey"] == "byName" && last()["saved"] == false, "{}", last());
             assert_eq!(std::fs::read_to_string(&lf).unwrap(), text, "nothing saved");
             // Started from a terminal: its services and state come from Docker.
@@ -6321,7 +6332,7 @@ mod live {
             let r = row();
             let f: Value = serde_json::from_str(&file_event(&loose, st)).unwrap();
             let pl = plan_event(cli, st, &loose, f["text"].as_str().unwrap(), &json!(41));
-            apply(cli, st, &loose, f["text"].as_str().unwrap(), f["hash"].as_str(), em);
+            apply(cli, st, &loose, f["text"].as_str().unwrap(), f["hash"].as_str(), false, em);
             let all = format!("{r}{pl}{}", LINES.lock().unwrap().join(""));
             println!("by name, crafted: {all}");
             assert!(r["byname"] == true, "{r}");
@@ -6381,7 +6392,7 @@ mod live {
             if tag == "drive volume" {
                 assert_eq!(serde_json::from_str::<Value>(&pl).unwrap()["byname"], true, "{tag}: {pl}");
                 LINES.lock().unwrap().clear();
-                apply(scli, st, n, &draft, Some(&file_hash(outside.as_bytes())), em);
+                apply(scli, st, n, &draft, Some(&file_hash(outside.as_bytes())), false, em);
                 let l = last();
                 assert!(l["errkey"] == "byName" && l["saved"] == false && leak(&l.to_string()).is_none(), "{tag}: {l}");
                 assert_eq!(std::fs::read_to_string(&file).unwrap(), outside, "{tag}: nothing saved");
@@ -6394,7 +6405,7 @@ mod live {
             // Docker's name for the container is shown as Docker has it; nothing else of the secret.
             let leak = |t: &str| leak(&t.replace("x-Dpl-x-4u4u9", "x-NAME"));
             LINES.lock().unwrap().clear();
-            apply(scli, st, n, &draft, Some(&file_hash(outside.as_bytes())), em);
+            apply(scli, st, n, &draft, Some(&file_hash(outside.as_bytes())), false, em);
             let l = last();
             println!("{tag} apply {l}");
             assert_ne!(l["saved"], false, "{tag}: Apply refused: {l}");
@@ -6447,7 +6458,7 @@ mod live {
         assert_eq!(ileak(&pl), None, "{pl}");
         assert!(pl.contains("/sub/data/${INC_PASSWORD}"), "{pl}");
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &inc, Some(&file_hash(outside.as_bytes())), em);
+        apply(cli, st, n, &inc, Some(&file_hash(outside.as_bytes())), false, em);
         let l = last();
         println!("include apply {l}");
         assert_eq!(l["ok"], true, "{l}");
@@ -6484,7 +6495,7 @@ mod live {
         assert_eq!(dleak(&pl), None, "{pl}");
         assert!(pl.contains("${DEEP_PASSWORD}") && pl.contains("\"deep\""), "{pl}");
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &chain, Some(&file_hash(outside.as_bytes())), em);
+        apply(cli, st, n, &chain, Some(&file_hash(outside.as_bytes())), false, em);
         assert_eq!(last()["ok"], true, "{}", last());
         for e in LINES.lock().unwrap().iter() {
             assert_eq!(dleak(e), None, "{e}");
@@ -6502,7 +6513,7 @@ mod live {
         std::fs::write(dir.join(".env"), format!("{env}ADMIN_PASSWORD=admin\nREDIS_PASSWORD=redis\n")).unwrap();
         let words = format!("{outside}  admin_panel:\n    image: alpine:3.20\n    command: [\"sleep\", \"infinity\"]\n    environment:\n      P: ${{ADMIN_PASSWORD}}\n  redis-cache:\n    image: alpine:3.20\n    command: [\"sleep\", \"infinity\"]\n");
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &words, Some(&file_hash(outside.as_bytes())), em);
+        apply(cli, st, n, &words, Some(&file_hash(outside.as_bytes())), false, em);
         assert_eq!(last()["ok"], true, "{}", last());
         let ev: Value = serde_json::from_str(&projects_event(cli, st)).unwrap();
         let p = ev["projects"].as_array().unwrap().iter().find(|p| p["name"] == n).cloned().unwrap();
@@ -6519,7 +6530,7 @@ mod live {
         assert!(cli().unwrap().args(["run", "-d", "--name", "x-Dpl-x-4u4u9", "alpine:3.20", "sleep", "infinity"]).stdout(Stdio::null()).status().unwrap().success());
         let cn = format!("{outside}  cn:\n    image: alpine:3.20\n    command: [\"sleep\", \"infinity\"]\n    container_name: x-${{DEPLOY_TOKEN}}\n");
         LINES.lock().unwrap().clear();
-        apply(scli, st, n, &cn, Some(&file_hash(outside.as_bytes())), em);
+        apply(scli, st, n, &cn, Some(&file_hash(outside.as_bytes())), false, em);
         let l = last();
         println!("name conflict {l}");
         assert_eq!(l["ok"], false, "{l}");
@@ -6569,7 +6580,7 @@ mod live {
         assert!(sleak(&pl).is_none() && pl.contains("\"byname\":true") && !pl.contains("\"steps\""), "{pl}");
         let fe: Value = serde_json::from_str(&file_event(&format!("{n}a2"), st)).unwrap();
         LINES.lock().unwrap().clear();
-        apply(cli, st, &format!("{n}a2"), &a2top, fe["hash"].as_str(), em);
+        apply(cli, st, &format!("{n}a2"), &a2top, fe["hash"].as_str(), false, em);
         assert!(last()["error"] == BY_NAME && last()["errkey"] == "byName" && last()["saved"] == false, "{}", last());
         for e in LINES.lock().unwrap().iter() {
             assert_eq!(sleak(e), None, "{e}");
@@ -6600,7 +6611,7 @@ mod live {
         let f: Value = serde_json::from_str(&file_event(n, st)).unwrap();
         assert!(f["text"].is_string(), "the file still reads: {f}");
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &format!("{outside}# x\n"), f["hash"].as_str(), em);
+        apply(cli, st, n, &format!("{outside}# x\n"), f["hash"].as_str(), false, em);
         assert!(last()["error"].as_str().unwrap_or_default().starts_with("couldn't read env file "), "{}", last());
         assert!(t.elapsed() < std::time::Duration::from_secs(20), "answered: {:?}", t.elapsed());
         std::fs::remove_file(dir.join(".env")).unwrap();
@@ -6622,7 +6633,7 @@ mod live {
         assert_eq!((pl["error"]["line"].clone(), pl["error"]["errkey"].as_str()), (Value::Null, Some("yamlInc")), "{pl}");
         let f: Value = serde_json::from_str(&file_event(n, st)).unwrap();
         LINES.lock().unwrap().clear();
-        apply(cli, st, n, &format!("{inc}# y\n"), f["hash"].as_str(), em);
+        apply(cli, st, n, &format!("{inc}# y\n"), f["hash"].as_str(), false, em);
         println!("included yaml error, apply: {}", last());
         assert_eq!((last()["errkey"].as_str(), last()["ok"].as_bool()), (Some("yamlInc"), Some(false)), "{}", last());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), inc, "nothing saved");
@@ -7518,13 +7529,19 @@ mod tests {
     }
 
     #[test]
+    fn apply_pulls_every_image_only_when_asked() {
+        assert_eq!(up_args(false), ["--progress", "plain", "up", "-d", "--remove-orphans"]);
+        assert_eq!(up_args(true), ["--progress", "plain", "up", "-d", "--remove-orphans", "--pull", "always"]);
+    }
+
+    #[test]
     fn a_second_apply_of_a_project_is_refused_while_one_runs() {
         static OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
         fn em(s: String) {
             OUT.lock().unwrap().push(s);
         }
         UPS.lock().unwrap().insert("busyproj".into(), Up::default());
-        apply(|| Err(io::Error::other("must not run")), tstore, "busyproj", "services: {}\n", Some("x"), em);
+        apply(|| Err(io::Error::other("must not run")), tstore, "busyproj", "services: {}\n", Some("x"), false, em);
         let ev: Value = serde_json::from_str(&OUT.lock().unwrap()[0]).unwrap();
         assert_eq!((ev["busy"].clone(), ev["ok"].clone(), ev["errkey"].clone()), (json!(true), json!(false), json!("busy")));
         assert!(UPS.lock().unwrap().contains_key("busyproj"), "the first one's Apply stays on the list");

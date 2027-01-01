@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Baris terbuka di halaman penuh",
   "Interactive shell in {name}.": "Shell interaktif di {name}.",
   "Shell exited": "Shell keluar",
-  "Reconnect": "Sambungkan ulang"
+  "Reconnect": "Sambungkan ulang",
+  "Pull newer images and recreate what changed": "Pull image yang lebih baru dan buat ulang yang berubah"
 }

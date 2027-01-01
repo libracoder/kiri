@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Жолдар толық бетте ашылады",
   "Interactive shell in {name}.": "{name} ішіндегі интерактивті қабық.",
   "Shell exited": "Қабық аяқталды",
-  "Reconnect": "Қайта қосылу"
+  "Reconnect": "Қайта қосылу",
+  "Pull newer images and recreate what changed": "Жаңарақ образдарды тартып алып, өзгергенін қайта жасау"
 }

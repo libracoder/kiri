@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Sətirlər tam səhifədə açılır",
   "Interactive shell in {name}.": "{name} daxilində interaktiv qabıq.",
   "Shell exited": "Qabıq bağlandı",
-  "Reconnect": "Yenidən qoşul"
+  "Reconnect": "Yenidən qoşul",
+  "Pull newer images and recreate what changed": "Yeni imicləri endir və dəyişənləri yenidən yarat"
 }

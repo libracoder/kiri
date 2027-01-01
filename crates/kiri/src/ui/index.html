@@ -7870,12 +7870,14 @@ const cmpDirty = () => cmp.file && cmp.draft != null && cmp.draft !== cmp.file.t
 const cmpUnapplied = () => cmp.unapplied?.name === cmp.open ? cmp.unapplied : null;
 const cmpPending = () => !cmp.plan?.error && (cmp.plan?.steps || []).some((s) => s.act !== "same");
 const cmpCanApply = () => !cmpByName() && !!cmp.file && !cmp.gone && !cmp.file.error && !!cmp.file.hash && !cmp.plan?.error && !cmp.conflict && cmp.applying?.name !== cmp.open && (cmpDirty() || cmpFresh() || cmpPending() || !!cmpUnapplied());
+// Pulling applies the saved file, so not while it has edits, nor before its first Apply.
+const cmpCanPull = () => !cmpByName() && !cmpFresh() && !!cmp.file?.hash && !cmp.file.error && !cmp.gone && !cmp.plan?.error && !cmp.conflict && !cmp.applying && !cmpDirty();
 // Apply waits for the file and its plan: busy, and says so, not a silent grey button.
 const cmpPlanning = () => !cmpByName() && !cmp.gone && !cmp.conflict && (!cmp.file || (!cmp.file.error && cmp.plan?.seq !== cmp.seq));
 function cmpActs() {
   if (cmpByName()) return "";
   const d = cmpDirty(), run = cmp.applying?.name === cmp.open, back = !d && cmpUnapplied() && cmp.file?.restore;
-  return `${d && !run ? `<span class="muted">${tr("Not applied")}</span>${btn(tr("Discard"), "data-cmpdiscard")}` : ""}${back && !run ? btn(tr("Discard"), `data-cmprestore title="${tr("Put back the file as it was before Apply saved over it")}"`) : ""}${run && cmpApplyCount() ? `<span class="cmp-apn" id="cmp-apn" title="${tr("Services")}">${cmpApplyCount()}</span>` : ""}${run ? btn(tr("Cancel"), "data-cmpcancel") : ""}${!run && !cmpCanApply() && cmpPlanning() ? `<button class="btn sm primary" data-cmpapply disabled aria-busy="true" title="${tr("Loading…")}"><span class="hspin"></span> ${tr("Apply")}</button>`
+  return `${d && !run ? `<span class="muted">${tr("Not applied")}</span>${btn(tr("Discard"), "data-cmpdiscard")}` : ""}${back && !run ? btn(tr("Discard"), `data-cmprestore title="${tr("Put back the file as it was before Apply saved over it")}"`) : ""}${run && cmpApplyCount() ? `<span class="cmp-apn" id="cmp-apn" title="${tr("Services")}">${cmpApplyCount()}</span>` : ""}${run ? btn(tr("Cancel"), "data-cmpcancel") : ""}${cmpCanPull() ? ibtn("pull", tr("Pull newer images and recreate what changed"), "data-cmppull") : ""}${!run && !cmpCanApply() && cmpPlanning() ? `<button class="btn sm primary" data-cmpapply disabled aria-busy="true" title="${tr("Loading…")}"><span class="hspin"></span> ${tr("Apply")}</button>`
     : `<button class="btn sm primary" data-cmpapply${!cmpCanApply() ? " disabled" : ""}>${run ? `<span class="hspin"></span> ${tr("Applying…")}` : tr("Apply")}</button>`}`;
 }
 function renderComposePage(root = $("content"), inDrawer = false) {
@@ -8355,13 +8357,13 @@ function cmpGoto(line) {
   ta.focus(); ta.setSelectionRange(off, off + (lines[line - 1] || "").length);
   ta.scrollTop = Math.max(0, (line - 4) * (parseFloat(getComputedStyle(ta).lineHeight) || 18)); cmpScroll();
 }
-function cmpApply() {
-  if (!cmpCanApply() || cmp.applying) return;
+function cmpApply(pull = false) {
+  if (!(pull ? cmpCanPull() : cmpCanApply()) || cmp.applying) return;
   cmp.failed = null;
-  cmp.applying = { name: cmp.open, text: cmp.draft, lines: [], svc: Object.create(null), t0: Date.now(), plan: (cmp.plan?.steps || []).filter((s) => s.act !== "same").map((s) => s.n) };
+  cmp.applying = { name: cmp.open, text: cmp.draft, pull, lines: [], svc: Object.create(null), t0: Date.now(), plan: (cmp.plan?.steps || []).filter((s) => s.act !== "same").map((s) => s.n) };
   const tick = setInterval(() => { if (!cmp.applying?.t0) return clearInterval(tick); const n = $("cmp-apn"); if (n) n.textContent = cmpApplyCount(); }, 1000);
   // What the draft was made from: the engine refuses if the file changed since.
-  send("composeapply", { name: cmp.open, value: { text: cmp.draft, base: cmp.file.hash, mtime: cmp.file.mtime } });
+  send("composeapply", { name: cmp.open, value: { text: cmp.draft, base: cmp.file.hash, mtime: cmp.file.mtime, ...(pull && { pull }) } });
   cmpDraw(); render();
 }
 // Kiri's own errors come with a key and its values (errkey, errargs): said in the window's language.
@@ -8547,7 +8549,9 @@ function cmpEvent(e) {
     // The person's own edit (Apply pressed on it) stays theirs once that Apply ends.
     if (e.done && e.busy) { const t = cmp.applying.text; cmp.applying = { name: e.name, text: null, lines: [], svc: Object.create(null), adopted: true, mine: t != null && t !== cmp.file?.text ? t : null }; toast("ok", e.error || ""); if (cmp.tab === "file") cmpDraw(); return render(); }
     if (!e.done) { if (e.state) for (const n of e.svc || []) cmp.applying.svc[n] = e.state; else if (!cmp.applying.lines.includes(e.line)) cmp.applying.lines.push(e.line); cmpApplyDraw(); return cmpPlanDraw(); }
-    const { text, adopted, mine } = cmp.applying; cmp.applying = null;
+    const { text, adopted, mine, pull } = cmp.applying; cmp.applying = null;
+    // A pull saves nothing new: one that failed leaves the file unapplied only if it was before.
+    if (pull && cmp.unapplied?.name !== e.name) e.saved = false;
     // Saved (whatever up did next): the file is the draft now; its new hash comes with the next read.
     // Another window's Apply: what it saved is read afresh, under the person's own edit if they have one.
     if (adopted && cmp.open === e.name) { cmp.file = null; cmp.draft = null; cmp.plan = null; cmp.mine = mine && { name: e.name, text: mine }; send("composefile", { name: e.name }); }
@@ -8602,6 +8606,7 @@ function composeClick(t) {
   else if ((el = t("[data-cmpgo]"))) cmpGoto(+el.dataset.cmpgo);
   else if ((el = t("[data-cmpgoto]"))) { const l = cmpLines($("cmp-ta")?.value || "").get(el.dataset.cmpgoto); if (l) cmpGoto(l); }
   else if (t("[data-cmpapply]")) cmpApply();
+  else if (t("[data-cmppull]")) cmpApply(true);
   else if (t("[data-cmpvarenable]")) setPref("composeVars", true);
   else if (t("[data-cmpvarsave]")) {
     const cur = cmpProject(cmp.open);

@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "ردیف‌ها در صفحهٔ کامل باز می‌شوند",
   "Interactive shell in {name}.": "پوسته تعاملی در {name}.",
   "Shell exited": "پوسته بسته شد",
-  "Reconnect": "اتصال دوباره"
+  "Reconnect": "اتصال دوباره",
+  "Pull newer images and recreate what changed": "pull ایمیج‌های جدیدتر و بازسازی آنچه تغییر کرده"
 }

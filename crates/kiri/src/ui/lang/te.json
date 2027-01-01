@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "వరుసలు పూర్తి పేజీలో తెరుచుకుంటాయి",
   "Interactive shell in {name}.": "{name} లో ఇంటరాక్టివ్ షెల్.",
   "Shell exited": "షెల్ ముగిసింది",
-  "Reconnect": "మళ్లీ కనెక్ట్ చేయండి"
+  "Reconnect": "మళ్లీ కనెక్ట్ చేయండి",
+  "Pull newer images and recreate what changed": "కొత్త ఇమేజ్‌లను పుల్ చేసి, మారినవాటిని మళ్ళీ సృష్టించు"
 }

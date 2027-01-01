@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Οι γραμμές ανοίγουν σε πλήρη σελίδα",
   "Interactive shell in {name}.": "Διαδραστικό κέλυφος στο {name}.",
   "Shell exited": "Το κέλυφος τερματίστηκε",
-  "Reconnect": "Επανασύνδεση"
+  "Reconnect": "Επανασύνδεση",
+  "Pull newer images and recreate what changed": "Λήψη νεότερων εικόνων και αναδημιουργία όσων άλλαξαν"
 }

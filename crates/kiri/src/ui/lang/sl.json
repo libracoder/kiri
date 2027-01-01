@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Vrstice se odprejo na celotni strani",
   "Interactive shell in {name}.": "Interaktivna lupina v {name}.",
   "Shell exited": "Lupina se je končala",
-  "Reconnect": "Znova poveži"
+  "Reconnect": "Znova poveži",
+  "Pull newer images and recreate what changed": "Povleci novejše slike in znova ustvari, kar se je spremenilo"
 }

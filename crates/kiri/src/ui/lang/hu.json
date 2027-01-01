@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "A sorok teljes oldalon nyílnak meg",
   "Interactive shell in {name}.": "Interaktív parancsértelmező itt: {name}.",
   "Shell exited": "A parancsértelmező kilépett",
-  "Reconnect": "Újracsatlakozás"
+  "Reconnect": "Újracsatlakozás",
+  "Pull newer images and recreate what changed": "Újabb image-ek lekérése és a megváltozottak újralétrehozása"
 }

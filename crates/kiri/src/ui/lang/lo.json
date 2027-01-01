@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "ແຖວເປີດໃນໜ້າເຕັມ",
   "Interactive shell in {name}.": "ເຊວໂຕ້ຕອບໃນ {name}.",
   "Shell exited": "ເຊວປິດແລ້ວ",
-  "Reconnect": "ເຊື່ອມຕໍ່ຄືນໃໝ່"
+  "Reconnect": "ເຊື່ອມຕໍ່ຄືນໃໝ່",
+  "Pull newer images and recreate what changed": "Pull ອິມເມຈທີ່ໃໝ່ກວ່າ ແລະ ສ້າງສິ່ງທີ່ປ່ຽນໃໝ່"
 }

@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "पंक्तियाँ पूरे पृष्ठ में खुलती हैं",
   "Interactive shell in {name}.": "{name} में इंटरैक्टिव शेल।",
   "Shell exited": "शेल बंद हो गया",
-  "Reconnect": "पुनः कनेक्ट करें"
+  "Reconnect": "पुनः कनेक्ट करें",
+  "Pull newer images and recreate what changed": "नई इमेज पुल करें और जो बदला है उसे दोबारा बनाएँ"
 }

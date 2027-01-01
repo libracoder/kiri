@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Hàng mở thành trang đầy đủ",
   "Interactive shell in {name}.": "Shell tương tác trong {name}.",
   "Shell exited": "Shell đã thoát",
-  "Reconnect": "Kết nối lại"
+  "Reconnect": "Kết nối lại",
+  "Pull newer images and recreate what changed": "Pull các image mới hơn và tạo lại những gì đã thay đổi"
 }

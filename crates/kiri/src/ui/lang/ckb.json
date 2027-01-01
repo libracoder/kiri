@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "ڕیزەکان لە پەڕەی تەواودا دەکرێنەوە",
   "Interactive shell in {name}.": "شێڵی کارلێککار لە {name}.",
   "Shell exited": "شێڵ داخرا",
-  "Reconnect": "پەیوەندی ببەستەرەوە"
+  "Reconnect": "پەیوەندی ببەستەرەوە",
+  "Pull newer images and recreate what changed": "ڕاکێشانی ئیمەیجە نوێترەکان و دووبارە دروستکردنەوەی ئەوەی گۆڕاوە"
 }

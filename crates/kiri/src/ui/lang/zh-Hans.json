@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "点击行将在完整页面打开",
   "Interactive shell in {name}.": "{name} 中的交互式 Shell。",
   "Shell exited": "Shell 已退出",
-  "Reconnect": "重新连接"
+  "Reconnect": "重新连接",
+  "Pull newer images and recreate what changed": "拉取较新的镜像并重建有变化的服务"
 }

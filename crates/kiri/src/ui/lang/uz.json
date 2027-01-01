@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Qatorlar toʻliq sahifada ochiladi",
   "Interactive shell in {name}.": "{name} ichidagi interaktiv qobiq.",
   "Shell exited": "Qobiq yopildi",
-  "Reconnect": "Qayta ulanish"
+  "Reconnect": "Qayta ulanish",
+  "Pull newer images and recreate what changed": "Yangiroq obrazlarni yuklab olish va o‘zgarganini qayta yaratish"
 }

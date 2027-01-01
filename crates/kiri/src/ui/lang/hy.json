@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Տողերը բացվում են ամբողջ էջով",
   "Interactive shell in {name}.": "Ինտերակտիվ կեղև {name}-ում։",
   "Shell exited": "Կեղևն ավարտվեց",
-  "Reconnect": "Կրկին միանալ"
+  "Reconnect": "Կրկին միանալ",
+  "Pull newer images and recreate what changed": "Ներբեռնել նոր պատկերները և վերաստեղծել փոխվածը"
 }

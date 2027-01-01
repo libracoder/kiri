@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "ረድፎች በሙሉ ገጽ ይከፈታሉ",
   "Interactive shell in {name}.": "በ{name} ውስጥ መስተጋብራዊ ሼል።",
   "Shell exited": "ሼሉ ወጥቷል",
-  "Reconnect": "እንደገና አገናኝ"
+  "Reconnect": "እንደገና አገናኝ",
+  "Pull newer images and recreate what changed": "አዳዲስ ኢሜጆችን ፑል አድርግና የተለወጠውን እንደገና ፍጠር"
 }

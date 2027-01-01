@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Редовете се отварят на цяла страница",
   "Interactive shell in {name}.": "Интерактивна обвивка в {name}.",
   "Shell exited": "Обвивката приключи",
-  "Reconnect": "Свържи отново"
+  "Reconnect": "Свържи отново",
+  "Pull newer images and recreate what changed": "Изтегляне на по-новите образи и пресъздаване на промененото"
 }

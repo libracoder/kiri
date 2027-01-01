@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Rreshtat hapen në një faqe të plotë",
   "Interactive shell in {name}.": "Shell interaktiv në {name}.",
   "Shell exited": "Shell-i u mbyll",
-  "Reconnect": "Rilidhu"
+  "Reconnect": "Rilidhu",
+  "Pull newer images and recreate what changed": "Tërhiq imazhet më të reja dhe rikrijo çfarë ka ndryshuar"
 }

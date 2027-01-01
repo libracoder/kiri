@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Rivit avautuvat koko sivulle",
   "Interactive shell in {name}.": "Vuorovaikutteinen komentotulkki kohteessa {name}.",
   "Shell exited": "Komentotulkki sulkeutui",
-  "Reconnect": "Yhdistä uudelleen"
+  "Reconnect": "Yhdistä uudelleen",
+  "Pull newer images and recreate what changed": "Nouda uudemmat levykuvat ja luo muuttuneet uudelleen"
 }

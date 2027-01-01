@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Строки открываются на отдельной странице",
   "Interactive shell in {name}.": "Интерактивная оболочка в {name}.",
   "Shell exited": "Оболочка завершила работу",
-  "Reconnect": "Переподключить"
+  "Reconnect": "Переподключить",
+  "Pull newer images and recreate what changed": "Загрузить более новые образы и пересоздать изменившееся"
 }

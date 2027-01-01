@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Rândurile se deschid pe o pagină întreagă",
   "Interactive shell in {name}.": "Shell interactiv în {name}.",
   "Shell exited": "Shell-ul s-a închis",
-  "Reconnect": "Reconectare"
+  "Reconnect": "Reconectare",
+  "Pull newer images and recreate what changed": "Descarcă imaginile mai noi și recreează ce s-a schimbat"
 }

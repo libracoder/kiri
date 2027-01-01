@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "Eilutės atveriamos visame puslapyje",
   "Interactive shell in {name}.": "Interaktyvus apvalkalas konteineryje {name}.",
   "Shell exited": "Apvalkalas baigė darbą",
-  "Reconnect": "Prisijungti iš naujo"
+  "Reconnect": "Prisijungti iš naujo",
+  "Pull newer images and recreate what changed": "Traukti naujesnius atvaizdus ir iš naujo sukurti, kas pasikeitė"
 }

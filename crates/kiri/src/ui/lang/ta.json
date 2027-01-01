@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "வரிசைகள் முழுப் பக்கத்தில் திறக்கும்",
   "Interactive shell in {name}.": "{name} இல் ஊடாடும் ஷெல்.",
   "Shell exited": "ஷெல் வெளியேறியது",
-  "Reconnect": "மீண்டும் இணை"
+  "Reconnect": "மீண்டும் இணை",
+  "Pull newer images and recreate what changed": "புதிய இமேஜ்களை புல் செய்து, மாறியதை மீண்டும் உருவாக்கு"
 }

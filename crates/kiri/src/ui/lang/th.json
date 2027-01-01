@@ -2250,5 +2250,6 @@
   "Rows open in a full page": "แถวเปิดแบบเต็มหน้า",
   "Interactive shell in {name}.": "เชลล์แบบโต้ตอบใน {name}",
   "Shell exited": "เชลล์จบการทำงานแล้ว",
-  "Reconnect": "เชื่อมต่อใหม่"
+  "Reconnect": "เชื่อมต่อใหม่",
+  "Pull newer images and recreate what changed": "พูลอิมเมจที่ใหม่กว่าและสร้างสิ่งที่เปลี่ยนใหม่"
 }
