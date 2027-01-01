@@ -22,7 +22,7 @@
             cargoLock = {
               lockFile = ./Cargo.lock;
               outputHashes = {
-                "kiri-node-ctl-0.4.0-alpha.2" = "sha256-p3NBYfPnsv1E/a4crBZMHC1rTUDzI92bzYHzDGxsXjc=";
+                "kiri-node-ctl-0.4.0-alpha.3" = "sha256-u8fMh4R8zgFgF7rV5n31zXU6wBtp4SPTY3aJ2wMi0SU=";
               };
             };
             cargoBuildFlags = [ "-p" "kiri" "-p" "kiri-init" ];

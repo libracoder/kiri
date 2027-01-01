@@ -1235,8 +1235,8 @@ dependencies = [
 
 [[package]]
 name = "kiri-hive-compose"
-version = "0.4.0-alpha.2"
-source = "git+https://github.com/libracoder/kiri-linux?rev=598d6e68180287d304412ee1c4b5f972c159d32b#598d6e68180287d304412ee1c4b5f972c159d32b"
+version = "0.4.0-alpha.3"
+source = "git+https://github.com/libracoder/kiri-linux?rev=33fcf8a997320856ecc2039f3c9f39ac5cbe65ec#33fcf8a997320856ecc2039f3c9f39ac5cbe65ec"
 dependencies = [
  "kiri-hive-proto",
  "serde",
@@ -1246,8 +1246,8 @@ dependencies = [
 
 [[package]]
 name = "kiri-hive-proto"
-version = "0.4.0-alpha.2"
-source = "git+https://github.com/libracoder/kiri-linux?rev=598d6e68180287d304412ee1c4b5f972c159d32b#598d6e68180287d304412ee1c4b5f972c159d32b"
+version = "0.4.0-alpha.3"
+source = "git+https://github.com/libracoder/kiri-linux?rev=33fcf8a997320856ecc2039f3c9f39ac5cbe65ec#33fcf8a997320856ecc2039f3c9f39ac5cbe65ec"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1292,8 +1292,8 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-config"
-version = "0.4.0-alpha.2"
-source = "git+https://github.com/libracoder/kiri-linux?rev=598d6e68180287d304412ee1c4b5f972c159d32b#598d6e68180287d304412ee1c4b5f972c159d32b"
+version = "0.4.0-alpha.3"
+source = "git+https://github.com/libracoder/kiri-linux?rev=33fcf8a997320856ecc2039f3c9f39ac5cbe65ec#33fcf8a997320856ecc2039f3c9f39ac5cbe65ec"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1302,8 +1302,8 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-ctl"
-version = "0.4.0-alpha.2"
-source = "git+https://github.com/libracoder/kiri-linux?rev=598d6e68180287d304412ee1c4b5f972c159d32b#598d6e68180287d304412ee1c4b5f972c159d32b"
+version = "0.4.0-alpha.3"
+source = "git+https://github.com/libracoder/kiri-linux?rev=33fcf8a997320856ecc2039f3c9f39ac5cbe65ec#33fcf8a997320856ecc2039f3c9f39ac5cbe65ec"
 dependencies = [
  "base64 0.22.1",
  "kiri-hive-compose",
@@ -1317,8 +1317,8 @@ dependencies = [
 
 [[package]]
 name = "kiri-node-proto"
-version = "0.4.0-alpha.2"
-source = "git+https://github.com/libracoder/kiri-linux?rev=598d6e68180287d304412ee1c4b5f972c159d32b#598d6e68180287d304412ee1c4b5f972c159d32b"
+version = "0.4.0-alpha.3"
+source = "git+https://github.com/libracoder/kiri-linux?rev=33fcf8a997320856ecc2039f3c9f39ac5cbe65ec#33fcf8a997320856ecc2039f3c9f39ac5cbe65ec"
 dependencies = [
  "kiri-node-config",
  "rcgen 0.13.2",

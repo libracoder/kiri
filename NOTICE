@@ -5452,11 +5452,11 @@ limitations under the License.
 Apache License 2.0
 ----------------------------------------------------------------------
 Used by:
-- kiri-hive-compose 0.4.0-alpha.2
-- kiri-hive-proto 0.4.0-alpha.2
-- kiri-node-config 0.4.0-alpha.2
-- kiri-node-ctl 0.4.0-alpha.2
-- kiri-node-proto 0.4.0-alpha.2
+- kiri-hive-compose 0.4.0-alpha.3
+- kiri-hive-proto 0.4.0-alpha.3
+- kiri-node-config 0.4.0-alpha.3
+- kiri-node-ctl 0.4.0-alpha.3
+- kiri-node-proto 0.4.0-alpha.3
 - kiri 0.0.0
 - kiri-image 0.0.0
 - kiri-init 0.0.0

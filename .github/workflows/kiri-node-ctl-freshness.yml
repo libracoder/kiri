@@ -1,0 +1,49 @@
+# Checks that Kiri's embedded `kiri-node-ctl` pin stays up to date with the
+# latest published `libracoder/kiri-linux` release whenever any of the five
+# embedded client crates (`kiri-node-ctl`, `kiri-node-proto`, `kiri-node-config`,
+# `kiri-hive-compose`, `kiri-hive-proto`) change.
+#
+# Runs daily, on `v*` release tags, and on manual dispatch (not on pull requests,
+# so unrelated `kiri-linux` releases never break contributor PRs).
+name: kiri-node-ctl freshness
+
+on:
+  schedule:
+    - cron: "15 6 * * *"
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      stable_only:
+        description: "Check against stable (non-prerelease) kiri-linux releases only"
+        type: boolean
+        default: false
+
+concurrency:
+  group: kiri-node-ctl-freshness-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  freshness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify embedded kiri-node-ctl freshness
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STABLE_ONLY: ${{ inputs.stable_only || false }}
+        run: |
+          if [ "$STABLE_ONLY" = "true" ]; then
+            python3 scripts/ci/check-kiri-node-ctl.py --stable-only
+          else
+            python3 scripts/ci/check-kiri-node-ctl.py
+          fi
