@@ -138,6 +138,16 @@ fn status_of(e: Error) -> (u16, String) {
 /// Docker's API has nothing that changes the engine's own settings.
 const CONTAINER_MAY: &[(&str, &str)] = &[("POST", "/kiri/wake")];
 
+/// Kiri's own non-read endpoints (`/kiri/…`) that an integrated WSL distro
+/// (`Caller::Wsl`) may call:
+/// - `POST /kiri/wake`: waking the VM (same as `CONTAINER_MAY`).
+/// - `POST /kiri/build`: `nativebuild::build` immediately replies with
+///   `{"fallback": "integrated WSL distro"}` without touching host state so
+///   `kiri build` inside WSL falls back cleanly to BuildKit.
+/// Every other non-GET/HEAD `/kiri` or `/kiri/*` route (including any added
+/// later) is refused by default.
+const WSL_MAY: &[(&str, &str)] = &[("POST", "/kiri/wake"), ("POST", "/kiri/build")];
+
 /// Returns `true` if `id` resolves to an active or labeled Kiri plugin container.
 /// Checked by both the in-memory registry and the immutable host-only `kiri.plugin` label
 /// so renaming a container can never bypass isolation.
@@ -209,7 +219,11 @@ fn targets_protected_plugin_container(req: &Request, engine: &Engine, m: &str, p
 
 /// Whether a container's connection may make this request.
 fn container_may(method: &str, path: &str) -> bool {
-    if path == "/kiri/plugins" || path.starts_with("/kiri/plugins/") || path.starts_with("/kiri/machines/") {
+    if path == "/kiri/plugins"
+        || path.starts_with("/kiri/plugins/")
+        || path == "/kiri/machines"
+        || path.starts_with("/kiri/machines/")
+    {
         return false;
     }
     let kiri = path == "/kiri" || path.starts_with("/kiri/");
@@ -217,33 +231,15 @@ fn container_may(method: &str, path: &str) -> bool {
 }
 
 /// Whether an integrated WSL distro (`Caller::Wsl`) may make this request.
-/// Refuses host-level engine administration, store-migration, machine control, and mutating plugin endpoints.
+/// Default-deny on all non-GET/HEAD `/kiri` and `/kiri/*` endpoints outside
+/// `WSL_MAY`, and on all `/kiri/machines` endpoints, so any host-level
+/// management route added later is refused automatically.
 fn wsl_may(method: &str, path: &str) -> bool {
-    if path.starts_with("/kiri/machines/") {
+    if path == "/kiri/machines" || path.starts_with("/kiri/machines/") {
         return false;
     }
-    if (path == "/kiri/plugins" || path.starts_with("/kiri/plugins/")) && !matches!(method, "GET" | "HEAD") {
-        return false;
-    }
-    !matches!(
-        (method, path),
-        ("POST", "/kiri/storage" | "/kiri/storage/check" | "/kiri/storage/reset" | "/kiri/storage/retry")
-            | ("DELETE", "/kiri/storage/old")
-            | ("POST", "/kiri/proxy")
-            | ("PUT", "/kiri/proxy/system")
-            | ("PUT", "/kiri/addresses")
-            | ("POST", "/kiri/registries")
-            | ("POST" | "DELETE", "/kiri/domains")
-            | ("POST", "/kiri/resources")
-            | ("POST", "/kiri/builder" | "/kiri/builder/update")
-            | ("POST", "/kiri/fs-events")
-            | ("POST", "/kiri/win-ports")
-            | ("PUT", "/kiri/roots/host")
-            | ("POST", "/kiri/wsl")
-            | ("PUT", "/kiri/update-auto")
-            | ("POST" | "DELETE", "/kiri/host-bridge/register")
-            | ("POST", "/kiri/gpu" | "/kiri/gpu/setup" | "/kiri/gpu/detect" | "/kiri/gpu/test")
-    )
+    let kiri = path == "/kiri" || path.starts_with("/kiri/");
+    !kiri || matches!(method, "GET" | "HEAD") || WSL_MAY.contains(&(method, path))
 }
 
 fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
@@ -9159,12 +9155,18 @@ mod tests {
             assert!(routes.iter().any(|(m, p)| (m.as_str(), p.as_str()) == known), "{known:?} not found in route(): {routes:?}");
         }
         for (m, p) in &routes {
-            let host_only = p == "/kiri/plugins" || p.starts_with("/kiri/plugins/") || p.starts_with("/kiri/machines/");
+            let host_only = p == "/kiri/plugins"
+                || p.starts_with("/kiri/plugins/")
+                || p == "/kiri/machines"
+                || p.starts_with("/kiri/machines/");
             let open = !host_only && (matches!(m.as_str(), "GET" | "HEAD") || CONTAINER_MAY.contains(&(m.as_str(), p.as_str())));
             assert_eq!(container_may(m, p), open, "{m} {p}");
         }
         assert!(!container_may("PATCH", "/kiri/anything/new"));
         assert!(!container_may("POST", "/kiri"));
+        assert!(!container_may("GET", "/kiri/machines"));
+        assert!(!container_may("HEAD", "/kiri/machines"));
+        assert!(!container_may("POST", "/kiri/machines"));
         assert!(container_may("POST", "/containers/create") && container_may("GET", "/kiri/registries") && container_may("HEAD", "/kiri/registries"));
         // The reader itself: arms of several methods are read as each, and
         // a /kiri path it cannot read stops the test.
@@ -9173,6 +9175,142 @@ mod tests {
         for unreadable in ["        (m, \"/kiri/z\") => {}", "        (\"POST\",\n            \"/kiri/z\") => {}"] {
             assert!(std::panic::catch_unwind(|| kiri_routes(unreadable)).is_err(), "{unreadable}");
         }
+    }
+
+    /// Every non-read `/kiri` and `/kiri/*` endpoint (unless listed in
+    /// `WSL_MAY`) and every `/kiri/machines` endpoint is refused with 403 for
+    /// `Caller::Wsl`. Scans `route` and `ops::route` so newly added host
+    /// management routes cannot slip past a denylist.
+    #[test]
+    fn wsl_caller_cannot_invoke_host_kiri_management_endpoints() {
+        use std::io::{Read, Write};
+
+        let body_of = |src: &'static str, start: &str| {
+            let body = &src[src.find(start).unwrap()..];
+            &body[..body.find("\n}\n").unwrap()]
+        };
+        let mut routes = kiri_routes(body_of(include_str!("api.rs"), "\nfn route("));
+        routes.extend(kiri_routes(body_of(include_str!("ops.rs"), "\npub fn route(")));
+
+        // Every host-management route that previously slipped through the denylist must be present and denied.
+        for known_denied in [
+            ("POST", "/kiri/stop"),
+            ("POST", "/kiri/sleep"),
+            ("POST", "/kiri/keeper/stop"),
+            ("POST", "/kiri/k8s/forward"),
+            ("DELETE", "/kiri/k8s/forward/1"),
+            ("POST", "/kiri/containers/1/env"),
+            ("POST", "/kiri/containers/1/ports"),
+            ("POST", "/kiri/containers/1/upper"),
+            ("POST", "/kiri/storage/reclaim"),
+            ("POST", "/kiri/build-path"),
+            ("DELETE", "/kiri/builds/1"),
+            ("POST", "/kiri/images/scan"),
+            ("POST", "/kiri/build/ssh"),
+            ("GET", "/kiri/machines/1/ports"),
+            ("POST", "/kiri/machines/1/settings"),
+        ] {
+            assert!(routes.iter().any(|(m, p)| (m.as_str(), p.as_str()) == known_denied), "{known_denied:?} not found in route(): {routes:?}");
+            assert!(!wsl_may(known_denied.0, known_denied.1), "{known_denied:?} must be denied for Caller::Wsl");
+        }
+
+        // Exhaustively verify every /kiri/* route in api.rs and ops.rs matches the default-deny allowlist.
+        for (m, p) in &routes {
+            let host_only = p == "/kiri/machines" || p.starts_with("/kiri/machines/");
+            let open = !host_only && (matches!(m.as_str(), "GET" | "HEAD") || WSL_MAY.contains(&(m.as_str(), p.as_str())));
+            assert_eq!(wsl_may(m, p), open, "wsl_may({m}, {p})");
+        }
+
+        // Plugin routes: read-only GET/HEAD allowed, every mutation denied.
+        for p in ["/kiri/plugins", "/kiri/plugins/events", "/kiri/plugins/activity", "/kiri/plugins/directory", "/kiri/plugins/catalog"] {
+            assert!(wsl_may("GET", p), "GET {p}");
+            assert!(wsl_may("HEAD", p), "HEAD {p}");
+        }
+        for (m, p) in [
+            ("POST", "/kiri/plugins/prompt"),
+            ("POST", "/kiri/plugins/install"),
+            ("POST", "/kiri/plugins/acme/on"),
+            ("POST", "/kiri/plugins/acme/off"),
+            ("POST", "/kiri/plugins/acme/job"),
+            ("PUT", "/kiri/plugins/acme/settings"),
+            ("DELETE", "/kiri/plugins/acme"),
+        ] {
+            assert!(!wsl_may(m, p), "{m} {p} must be denied for Caller::Wsl");
+        }
+
+        // Unlisted / future /kiri paths and all /kiri/machines paths are denied by default;
+        // standard Docker Engine API routes remain open.
+        for (m, p) in [
+            ("POST", "/kiri"),
+            ("PATCH", "/kiri/anything/new"),
+            ("DELETE", "/kiri/anything/new"),
+            ("GET", "/kiri/machines"),
+            ("HEAD", "/kiri/machines"),
+            ("POST", "/kiri/machines/m1/autoports"),
+        ] {
+            assert!(!wsl_may(m, p), "{m} {p} must be denied for Caller::Wsl");
+        }
+        assert!(wsl_may("POST", "/containers/create"));
+        assert!(wsl_may("POST", "/build"));
+        assert!(wsl_may("GET", "/info"));
+        assert!(wsl_may("POST", "/kiri/wake"));
+        assert!(wsl_may("POST", "/kiri/build"));
+
+        // End-to-end HTTP check through serve() for Caller::Wsl.
+        let (root, engine) = engine_in("wsl-allowlist", false);
+        for req_line in [
+            "POST /kiri/stop",
+            "POST /v1.48/kiri/stop",
+            "POST /kiri/sleep",
+            "POST /kiri/keeper/stop",
+            "POST /kiri/k8s/forward",
+            "DELETE /kiri/k8s/forward/8080",
+            "POST /kiri/containers/c1/env",
+            "POST /kiri/containers/c1/ports",
+            "POST /kiri/containers/c1/upper",
+            "POST /kiri/storage/reclaim",
+            "POST /kiri/build-path",
+            "DELETE /kiri/builds/abcdef0123456789",
+            "POST /kiri/images/scan",
+            "POST /kiri/build/ssh",
+            "POST /kiri/plugins/install",
+            "POST /kiri/machines/m1/settings",
+            "GET /kiri/machines/m1/ports",
+            "POST /kiri/future-unknown-endpoint",
+        ] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, Caller::Wsl("Ubuntu".into()))
+            });
+            client
+                .write_all(format!("{req_line} HTTP/1.1\r\nHost: d\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes())
+                .unwrap();
+            let mut got = String::new();
+            client.read_to_string(&mut got).unwrap();
+            served.join().unwrap().unwrap();
+            assert!(got.starts_with("HTTP/1.1 403 "), "{req_line}: {got}");
+        }
+
+        // POST /kiri/build stays reachable so nativebuild::build returns its BuildKit fallback JSON.
+        {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn({
+                let engine = engine.clone();
+                move || serve(server, engine, Caller::Wsl("Ubuntu".into()))
+            });
+            client
+                .write_all(b"POST /kiri/build HTTP/1.1\r\nHost: d\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            let mut got = String::new();
+            client.read_to_string(&mut got).unwrap();
+            served.join().unwrap().unwrap();
+            assert!(got.starts_with("HTTP/1.1 200 "), "POST /kiri/build: {got}");
+            assert!(got.contains("\"fallback\":\"integrated WSL distro\""), "POST /kiri/build: {got}");
+        }
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
