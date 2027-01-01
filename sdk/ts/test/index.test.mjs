@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
-import { run, verdict } from "../dist/index.js";
+import { Host, run, verdict } from "../dist/index.js";
 
 test("run dispatches check job and host call", async () => {
   const input = new PassThrough();
@@ -26,4 +26,12 @@ test("run dispatches check job and host call", async () => {
   const lines = chunks.join("").trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(lines.length, 3);
   assert.equal(lines[2].result.answer, "block");
+});
+
+test("concurrent calls each get their own reply, with a job in between", { timeout: 5000 }, async () => {
+  const input = new PassThrough();
+  const host = new Host(input, new PassThrough());
+  const both = Promise.all([host.containersList(), host.imagesList()]);
+  input.end('{"job":"j1","kind":"event"}\n{"call":"c1","result":"ctr"}\n{"call":"c2","result":"img"}\n');
+  assert.deepEqual(await both, ["ctr", "img"]);
 });
