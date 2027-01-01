@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Редовете се отварят на цяла страница",
   "Interactive shell in {name}.": "Интерактивна обвивка в {name}.",
   "Shell exited": "Обвивката приключи",
-  "Reconnect": "Свържи отново"
+  "Reconnect": "Свържи отново",
+  "Normalizes to {pool}.": "Нормализира се до {pool}.",
+  "Normalizes to {pool} (default).": "Нормализира се до {pool} (по подразбиране)."
 }

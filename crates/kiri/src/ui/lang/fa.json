@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "ردیف‌ها در صفحهٔ کامل باز می‌شوند",
   "Interactive shell in {name}.": "پوسته تعاملی در {name}.",
   "Shell exited": "پوسته بسته شد",
-  "Reconnect": "اتصال دوباره"
+  "Reconnect": "اتصال دوباره",
+  "Normalizes to {pool}.": "به {pool} عادی‌سازی می‌شود.",
+  "Normalizes to {pool} (default).": "به {pool} (پیش‌فرض) عادی‌سازی می‌شود."
 }

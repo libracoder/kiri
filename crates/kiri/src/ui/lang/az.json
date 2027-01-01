@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Sətirlər tam səhifədə açılır",
   "Interactive shell in {name}.": "{name} daxilində interaktiv qabıq.",
   "Shell exited": "Qabıq bağlandı",
-  "Reconnect": "Yenidən qoşul"
+  "Reconnect": "Yenidən qoşul",
+  "Normalizes to {pool}.": "{pool} olaraq normallaşdırılır.",
+  "Normalizes to {pool} (default).": "{pool} (standart) olaraq normallaşdırılır."
 }

@@ -42,6 +42,7 @@ tests/ui/compose-no-compose-file.js	#1031	projects carrying only com.docker.comp
 tests/ui/compose-vars-apply.js	#1151	saved project variables never reached docker compose, so ${VAR} kept resolving from the shell or .env and Apply stayed disabled
 tests/ui/compose-vars-draft.js	#1699	Compose → Variables put the saved text back over an unsaved .env edit on every page redraw (including the list refresh), so just-typed variables vanished; the tab now keeps a per-project draft, marks it, and adopts the saved text only after a successful Save
 tests/ui/confirm-long-name.js	#1321	the remove dialog's question ran past the dialog for a name with no spaces, such as an anonymous volume's 64-character hash
+tests/ui/container-addresses.js	#1726	Settings -> Network -> Container addresses dropped unsaved pool edits on concurrent proxy reads or failed saves, lost input focus on redraws, and silently normalized host-bit CIDRs like 172.18.0.0/12 back to the default without telling the user
 tests/ui/container-health.js	#1312	a running container's health check was dropped from its state, so a database still starting looked ready
 tests/ui/container-menu-open.js	#1111	the container's More menu closed without sending the selected local address to the browser
 tests/ui/container-menu-terminal.js	#1076	running containers overflow menu shows grouped Open in Terminal with tm-sep dividers across rows and detail header

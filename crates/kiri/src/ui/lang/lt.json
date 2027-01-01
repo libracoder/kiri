@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Eilutės atveriamos visame puslapyje",
   "Interactive shell in {name}.": "Interaktyvus apvalkalas konteineryje {name}.",
   "Shell exited": "Apvalkalas baigė darbą",
-  "Reconnect": "Prisijungti iš naujo"
+  "Reconnect": "Prisijungti iš naujo",
+  "Normalizes to {pool}.": "Normalizuojama į {pool}.",
+  "Normalizes to {pool} (default).": "Normalizuojama į {pool} (numatytoji)."
 }

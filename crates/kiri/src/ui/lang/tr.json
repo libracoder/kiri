@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Satırlar tam sayfada açılır",
   "Interactive shell in {name}.": "{name} içinde etkileşimli kabuk.",
   "Shell exited": "Kabuk kapandı",
-  "Reconnect": "Yeniden bağlan"
+  "Reconnect": "Yeniden bağlan",
+  "Normalizes to {pool}.": "{pool} olarak normalleştirilir.",
+  "Normalizes to {pool} (default).": "{pool} (varsayılan) olarak normalleştirilir."
 }

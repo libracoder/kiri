@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Řádky se otevírají na celou stránku",
   "Interactive shell in {name}.": "Interaktivní shell v {name}.",
   "Shell exited": "Shell byl ukončen",
-  "Reconnect": "Znovu připojit"
+  "Reconnect": "Znovu připojit",
+  "Normalizes to {pool}.": "Normalizuje se na {pool}.",
+  "Normalizes to {pool} (default).": "Normalizuje se na {pool} (výchozí)."
 }

@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "पङ्क्तिहरू पूर्ण पृष्ठमा खुल्छन्",
   "Interactive shell in {name}.": "{name} मा अन्तरक्रियात्मक शेल।",
   "Shell exited": "शेल बन्द भयो",
-  "Reconnect": "पुनः जडान गर्नुहोस्"
+  "Reconnect": "पुनः जडान गर्नुहोस्",
+  "Normalizes to {pool}.": "{pool} मा सामान्यीकरण हुन्छ।",
+  "Normalizes to {pool} (default).": "{pool} (डिफल्ट) मा सामान्यीकरण हुन्छ।"
 }

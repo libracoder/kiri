@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Wiersze otwierają się na pełnej stronie",
   "Interactive shell in {name}.": "Interaktywna powłoka w {name}.",
   "Shell exited": "Powłoka zakończyła działanie",
-  "Reconnect": "Połącz ponownie"
+  "Reconnect": "Połącz ponownie",
+  "Normalizes to {pool}.": "Normalizuje się do {pool}.",
+  "Normalizes to {pool} (default).": "Normalizuje się do {pool} (domyślny)."
 }

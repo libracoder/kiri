@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "แถวเปิดแบบเต็มหน้า",
   "Interactive shell in {name}.": "เชลล์แบบโต้ตอบใน {name}",
   "Shell exited": "เชลล์จบการทำงานแล้ว",
-  "Reconnect": "เชื่อมต่อใหม่"
+  "Reconnect": "เชื่อมต่อใหม่",
+  "Normalizes to {pool}.": "ปรับเป็นรูปแบบมาตรฐาน {pool}",
+  "Normalizes to {pool} (default).": "ปรับเป็นรูปแบบมาตรฐาน {pool} (ค่าเริ่มต้น)"
 }

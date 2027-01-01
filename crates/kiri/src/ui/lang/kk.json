@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Жолдар толық бетте ашылады",
   "Interactive shell in {name}.": "{name} ішіндегі интерактивті қабық.",
   "Shell exited": "Қабық аяқталды",
-  "Reconnect": "Қайта қосылу"
+  "Reconnect": "Қайта қосылу",
+  "Normalizes to {pool}.": "{pool} күйіне қалыпқа келтіріледі.",
+  "Normalizes to {pool} (default).": "{pool} (әдепкі) күйіне қалыпқа келтіріледі."
 }

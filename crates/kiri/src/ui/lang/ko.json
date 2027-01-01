@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "행을 클릭하면 전체 페이지로 열립니다",
   "Interactive shell in {name}.": "{name}의 대화형 셸.",
   "Shell exited": "셸이 종료되었습니다",
-  "Reconnect": "다시 연결"
+  "Reconnect": "다시 연결",
+  "Normalizes to {pool}.": "{pool}(으)로 정규화됩니다.",
+  "Normalizes to {pool} (default).": "{pool}(기본값)(으)로 정규화됩니다."
 }

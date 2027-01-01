@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "ແຖວເປີດໃນໜ້າເຕັມ",
   "Interactive shell in {name}.": "ເຊວໂຕ້ຕອບໃນ {name}.",
   "Shell exited": "ເຊວປິດແລ້ວ",
-  "Reconnect": "ເຊື່ອມຕໍ່ຄືນໃໝ່"
+  "Reconnect": "ເຊື່ອມຕໍ່ຄືນໃໝ່",
+  "Normalizes to {pool}.": "ປັບໃຫ້ເປັນມາດຕະຖານ {pool}.",
+  "Normalizes to {pool} (default).": "ປັບໃຫ້ເປັນມາດຕະຖານ {pool} (ຄ່າເລີ່ມຕົ້ນ)."
 }

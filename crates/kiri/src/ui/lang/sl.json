@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Vrstice se odprejo na celotni strani",
   "Interactive shell in {name}.": "Interaktivna lupina v {name}.",
   "Shell exited": "Lupina se je končala",
-  "Reconnect": "Znova poveži"
+  "Reconnect": "Znova poveži",
+  "Normalizes to {pool}.": "Normalizira se v {pool}.",
+  "Normalizes to {pool} (default).": "Normalizira se v {pool} (privzeto)."
 }

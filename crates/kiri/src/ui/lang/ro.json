@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "Rândurile se deschid pe o pagină întreagă",
   "Interactive shell in {name}.": "Shell interactiv în {name}.",
   "Shell exited": "Shell-ul s-a închis",
-  "Reconnect": "Reconectare"
+  "Reconnect": "Reconectare",
+  "Normalizes to {pool}.": "Se normalizează la {pool}.",
+  "Normalizes to {pool} (default).": "Se normalizează la {pool} (implicit)."
 }

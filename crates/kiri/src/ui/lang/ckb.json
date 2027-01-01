@@ -2250,5 +2250,7 @@
   "Rows open in a full page": "ڕیزەکان لە پەڕەی تەواودا دەکرێنەوە",
   "Interactive shell in {name}.": "شێڵی کارلێککار لە {name}.",
   "Shell exited": "شێڵ داخرا",
-  "Reconnect": "پەیوەندی ببەستەرەوە"
+  "Reconnect": "پەیوەندی ببەستەرەوە",
+  "Normalizes to {pool}.": "ئاسایی دەکرێتەوە بۆ {pool}.",
+  "Normalizes to {pool} (default).": "ئاسایی دەکرێتەوە بۆ {pool} (بنەڕەتی)."
 }
