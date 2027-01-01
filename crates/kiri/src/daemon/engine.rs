@@ -1999,6 +1999,43 @@ fn rebind_bindings(ports: &[super::ports::Binding], bound: &[(super::ports::Bind
         .collect()
 }
 
+/// Reconstructs the exact previously bound listener set when rolling back a
+/// failed `set_ports` update, consuming each recorded `(orig, bound_ip, port)`
+/// entry independently of current `daemon.json` or network defaults. Preserves
+/// IPv4-only `0.0.0.0` (without widening to `::`), dual-stack `0.0.0.0` + `::`,
+/// duplicate ephemeral allocations, and partial listener sets.
+fn rebind_bound_exact(bound: &[(super::ports::Binding, String, u16)]) -> Vec<super::ports::Binding> {
+    bound
+        .iter()
+        .map(|(orig, bound_ip, bound_port)| super::ports::Binding {
+            container_port: orig.container_port,
+            proto: orig.proto.clone(),
+            host_ip: if bound_ip.is_empty() { orig.host_ip.clone() } else { bound_ip.clone() },
+            host_port: *bound_port,
+        })
+        .collect()
+}
+
+/// Restores each rolled-back listener's original spec `Binding` identity
+/// one-to-one after `rebind_bound_exact`, preserving the bound address and port.
+fn restore_bound_identities(
+    previous: &[(super::ports::Binding, String, u16)],
+    effective: &[super::ports::Binding],
+    rebound: &mut [(super::ports::Binding, String, u16)],
+) {
+    let mut used = vec![false; previous.len()];
+    for (binding, ..) in rebound {
+        if let Some(idx) = effective
+            .iter()
+            .enumerate()
+            .position(|(i, eff)| !used[i] && eff == binding)
+        {
+            used[idx] = true;
+            *binding = previous[idx].0.clone();
+        }
+    }
+}
+
 /// Restores the request identity after rebinding to allocated host ports.
 /// The address and port reported by the listener stay as bound.
 fn restore_binding_host_ports(
@@ -2014,17 +2051,30 @@ fn restore_binding_host_ports(
 }
 
 /// The host address a container's published ports without one of their own
-/// bind on `net` (its `host_binding_ipv4`); None off bridge networks or when
-/// every binding names its address. A bad stored value is an error, never
-/// every address.
-fn bridge_host_binding(net: Option<&super::network::Network>, ports: &[super::ports::Binding]) -> Result<Option<std::net::IpAddr>, String> {
+/// bind on: the bridge network's `host_binding_ipv4`, else the engine's
+/// `daemon.json` `"ip"`, else None (wildcard). Evaluated only when at least
+/// one binding omits `host_ip`. A bad network or daemon value fails closed,
+/// never silently binding every address.
+fn default_host_binding_with(
+    net: Option<&super::network::Network>,
+    ports: &[super::ports::Binding],
+    daemon_ip: impl FnOnce() -> Result<Option<std::net::IpAddr>, String>,
+) -> Result<Option<std::net::IpAddr>, String> {
     if !ports.iter().any(|b| b.host_ip.is_empty()) {
         return Ok(None);
     }
-    match net {
-        Some(n) if n.driver == "bridge" => n.host_binding_ip(),
-        _ => Ok(None),
+    if let Some(ip) = match net {
+        Some(n) if n.driver == "bridge" => n.host_binding_ip()?,
+        _ => None,
+    } {
+        return Ok(Some(ip));
     }
+    daemon_ip()
+}
+
+#[cfg(test)]
+fn bridge_host_binding(net: Option<&super::network::Network>, ports: &[super::ports::Binding]) -> Result<Option<std::net::IpAddr>, String> {
+    default_host_binding_with(net, ports, || Ok(None))
 }
 
 /// The guest IPv4 address that host-side port forwards for a running container
@@ -3514,6 +3564,8 @@ pub struct Engine {
     pub(super) pack_layer_fixture: OnceLock<PackLayerFixture>,
     #[cfg(test)]
     pub(super) guest_net_fixture: OnceLock<GuestNetFixture>,
+    #[cfg(test)]
+    daemon_ip_fixture: Mutex<Option<Result<Option<std::net::IpAddr>, String>>>,
     /// Unix seconds of the last API request; drives the idle sleep.
     last_activity: std::sync::atomic::AtomicU64,
     /// Operations in progress that hold the VM awake ([`Engine::hold_awake`]).
@@ -3908,6 +3960,8 @@ impl Engine {
             pack_layer_fixture: OnceLock::new(),
             #[cfg(test)]
             guest_net_fixture: OnceLock::new(),
+            #[cfg(test)]
+            daemon_ip_fixture: Mutex::new(None),
             last_activity: std::sync::atomic::AtomicU64::new(now_secs()),
             awake_holds: std::sync::atomic::AtomicUsize::new(0),
             sleeping: std::sync::atomic::AtomicBool::new(false),
@@ -8907,10 +8961,16 @@ impl Engine {
             let nets = self.lock_networks();
             prospective_forwarding_network(&spec, net.as_ref(), &nets)
         };
-        if let Err(e) = bridge_host_binding(prospective_net.as_ref(), &spec.ports) {
-            let e = Error::BadRequest(e);
-            self.fail_start(&id, &spec, &e);
-            return Err(e);
+        let will_publish = !spec.ports.is_empty()
+            && spec.netns_path.is_none()
+            && (prospective_net.is_some()
+                || (!cfg!(target_os = "linux") && !spec.left_all_networks && spec.network_mode == "host"));
+        if will_publish {
+            if let Err(e) = self.default_host_binding(prospective_net.as_ref(), &spec.ports) {
+                let e = Error::BadRequest(e);
+                self.fail_start(&id, &spec, &e);
+                return Err(e);
+            }
         }
         let mut dns_names: Vec<String> = Vec::new();
         let mut net6_opts: Vec<String> = Vec::new();
@@ -10760,6 +10820,23 @@ impl Engine {
         vm.net_detach(id, n, bridge, ip)
     }
 
+    fn daemon_default_ip(&self) -> Result<Option<std::net::IpAddr>, String> {
+        #[cfg(test)]
+        if let Some(over) = self.daemon_ip_fixture.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return over;
+        }
+        super::daemon_json::default_ip()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_daemon_ip_for_test(&self, ip: Result<Option<std::net::IpAddr>, String>) {
+        *self.daemon_ip_fixture.lock().unwrap_or_else(|e| e.into_inner()) = Some(ip);
+    }
+
+    fn default_host_binding(&self, net: Option<&super::network::Network>, ports: &[super::ports::Binding]) -> Result<Option<std::net::IpAddr>, String> {
+        default_host_binding_with(net, ports, || self.daemon_default_ip())
+    }
+
     fn publish_started_ports(&self, vm: Option<&Arc<VmLink>>, id: &str, ports: &[super::ports::Binding]) -> Result<(), Error> {
         if ports.is_empty() {
             return Ok(());
@@ -10774,7 +10851,7 @@ impl Engine {
         let Some(target) = target else {
             return Ok(());
         };
-        let host_binding = bridge_host_binding(target.net.as_ref(), ports).map_err(|e| {
+        let host_binding = self.default_host_binding(target.net.as_ref(), ports).map_err(|e| {
             crate::diag::warn!("ports not published; container stopped", id = &id[..12], error = &e);
             Error::BadRequest(e)
         })?;
@@ -10962,7 +11039,8 @@ impl Engine {
         let vm = self.container_link_or_test(&id, "network connect")?;
         let (attached_net, ip, ip6) = self.attach_network(vm.as_ref(), &id, n, &extra, was_left_all)?;
         let fw = if !ports.is_empty() && !attached_net.internal {
-            let started = bridge_host_binding(Some(&attached_net), &ports)
+            let started = self
+                .default_host_binding(Some(&attached_net), &ports)
                 .map_err(Error::BadRequest)
                 .and_then(|d| self.start_container_ports(vm.as_ref(), &id, &ports, ip, d).map_err(|e| Error::Conflict(e.to_string())));
             match started {
@@ -11084,7 +11162,7 @@ impl Engine {
             let (new_target, rebind_ports, rebind_default) = match (&old_fw, next_target) {
                 (Some(fw), Some(target)) => {
                     let rebind_ports = rebind_bindings(&c.spec.ports, &fw.bound);
-                    let rebind_default = bridge_host_binding(target.net.as_ref(), &rebind_ports);
+                    let rebind_default = self.default_host_binding(target.net.as_ref(), &rebind_ports);
                     (Some(target.ip), rebind_ports, rebind_default)
                 }
                 _ => (None, Vec::new(), Ok(None)),
@@ -11254,9 +11332,8 @@ impl Engine {
             let forwarding = if c.status == Status::Running && !ports.is_empty() {
                 let nets = self.lock_networks();
                 if let Some(target) = resolve_forwarding_target(c, &nets, cfg!(target_os = "linux")) {
-                    let new_default = bridge_host_binding(target.net.as_ref(), &ports).map_err(Error::BadRequest)?;
-                    let old_default = bridge_host_binding(target.net.as_ref(), &c.spec.ports);
-                    Some((target.ip, new_default, old_default))
+                    let new_default = self.default_host_binding(target.net.as_ref(), &ports).map_err(Error::BadRequest)?;
+                    Some((target.ip, new_default))
                 } else {
                     None
                 }
@@ -11269,7 +11346,7 @@ impl Engine {
         let old_bound = old_fw.as_mut().map(|fw| std::mem::take(&mut fw.bound)).unwrap_or_default();
         // Closing listeners joins their threads: never under the lock.
         drop(old_fw);
-        if let Some((target, new_default, old_default)) = forwarding {
+        if let Some((target, new_default)) = forwarding {
             let vm = self.container_link_or_test(&id, "set_ports")?;
             match self.start_container_ports(vm.as_ref(), &id, &ports, target, new_default) {
                 Ok(fw) => {
@@ -11284,25 +11361,20 @@ impl Engine {
                 }
                 Err(e) => {
                     crate::diag::warn!("new ports not published", id = &id[..12], error = e);
-                    let back = match old_default {
-                        Ok(default) if !old_ports.is_empty() => {
-                            let rebind_ports = rebind_bindings(&old_ports, &old_bound);
-                            match self.start_container_ports(vm.as_ref(), &id, &rebind_ports, target, default) {
-                                Ok(mut fw) => {
-                                    restore_binding_host_ports(&old_ports, &rebind_ports, &mut fw.bound);
-                                    Some(fw)
-                                }
-                                Err(e) => {
-                                    crate::diag::warn!("could not rebind old published ports", id = &id[..12], error = e);
-                                    None
-                                }
+                    let back = if !old_bound.is_empty() {
+                        let rebind_ports = rebind_bound_exact(&old_bound);
+                        match self.start_container_ports(vm.as_ref(), &id, &rebind_ports, target, None) {
+                            Ok(mut fw) => {
+                                restore_bound_identities(&old_bound, &rebind_ports, &mut fw.bound);
+                                Some(fw)
+                            }
+                            Err(e) => {
+                                crate::diag::warn!("could not rebind old published ports", id = &id[..12], error = e);
+                                None
                             }
                         }
-                        Ok(_) => None,
-                        Err(e) => {
-                            crate::diag::warn!("could not restore old published ports with invalid bridge host default", id = &id[..12], error = e);
-                            None
-                        }
+                    } else {
+                        None
                     };
                     let mut st = self.lock();
                     let stale = if let Some(c) = st.containers.get_mut(&id) {
@@ -15448,7 +15520,11 @@ pub fn boot_without_vm(root: &std::path::Path) -> Arc<Engine> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         match Engine::boot_stopped(Store::open(root).unwrap()) {
-            Ok(engine) => return engine,
+            Ok(engine) => {
+                // Keep unit tests independent of any ~/.kiri/daemon.json on the developer host.
+                engine.set_daemon_ip_for_test(Ok(None));
+                return engine;
+            }
             Err(e)
                 if e.to_string().contains("Database already open")
                     && std::time::Instant::now() < deadline =>
@@ -18559,6 +18635,245 @@ mod leave_first_network_tests {
         assert_eq!(super::bridge_host_binding(Some(&net), &[b("10.0.0.1")]), Ok(None), "unused, so not in the way");
         net.driver = "host".into();
         assert_eq!(super::bridge_host_binding(Some(&net), &[b("")]), Ok(None));
+    }
+
+    #[test]
+    fn daemon_json_ip_applies_as_last_fallback_before_wildcard() {
+        let tcp = |ip: &str| super::super::ports::Binding { container_port: 6379, proto: "tcp".into(), host_ip: ip.into(), host_port: 8082 };
+        let udp = |ip: &str| super::super::ports::Binding { container_port: 53, proto: "udp".into(), host_ip: ip.into(), host_port: 8053 };
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let make_net = |opt: Option<&str>| -> super::super::network::Network {
+            let options = match opt {
+                Some(v) => serde_json::json!({super::super::network::HOST_BINDING_OPT: v}),
+                None => serde_json::json!({}),
+            };
+            serde_json::from_value(serde_json::json!({
+                "id": "n1", "name": "net", "driver": "bridge", "bridge": "kiri1",
+                "subnet": [10, 9, 0, 0], "prefix": 24, "gateway": [10, 9, 0, 1], "created_ns": 0,
+                "options": options,
+            }))
+            .unwrap()
+        };
+
+        let plain = make_net(None);
+        let lo_net = make_net(Some("127.0.0.2"));
+        let any_net = make_net(Some("0.0.0.0"));
+        let empty_net = make_net(Some(""));
+
+        // 1. Daemon default applies to TCP and UDP bindings with empty host_ip when network has no override.
+        assert_eq!(super::default_host_binding_with(Some(&plain), &[tcp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("127.0.0.1"))));
+        assert_eq!(super::default_host_binding_with(Some(&plain), &[udp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("127.0.0.1"))));
+        assert_eq!(super::default_host_binding_with(Some(&empty_net), &[tcp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("127.0.0.1"))));
+        assert_eq!(super::default_host_binding_with(Some(&plain), &[tcp("")], || Ok(Some(ip("::1")))), Ok(Some(ip("::1"))));
+        assert_eq!(super::default_host_binding_with(None, &[tcp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("127.0.0.1"))));
+
+        // 2. Network host_binding_ipv4 (including explicit 0.0.0.0) overrides daemon ip.
+        assert_eq!(super::default_host_binding_with(Some(&lo_net), &[tcp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("127.0.0.2"))));
+        assert_eq!(super::default_host_binding_with(Some(&any_net), &[tcp("")], || Ok(Some(ip("127.0.0.1")))), Ok(Some(ip("0.0.0.0"))));
+        assert_eq!(super::default_host_binding_with(Some(&lo_net), &[tcp("")], || Err("bad daemon ip".into())), Ok(Some(ip("127.0.0.2"))));
+
+        // 3. Explicit binding host_ip (including 0.0.0.0) bypasses both network and daemon defaults.
+        assert_eq!(super::default_host_binding_with(Some(&plain), &[tcp("0.0.0.0")], || Ok(Some(ip("127.0.0.1")))), Ok(None));
+        assert_eq!(super::default_host_binding_with(Some(&plain), &[tcp("0.0.0.0")], || Err("bad daemon ip".into())), Ok(None));
+
+        // 4. Invalid daemon ip fails closed when a binding relies on it.
+        assert!(super::default_host_binding_with(Some(&plain), &[tcp("")], || Err("daemon.json: ip: invalid".into())).is_err());
+
+        // 5. End-to-end through Engine::publish_started_ports on the default bridge network.
+        let root = std::env::temp_dir().join(format!("kiri-daemon-ip-eng-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::boot_without_vm(&root);
+        engine.set_daemon_ip_for_test(Ok(Some(ip("127.0.0.1"))));
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<std::net::IpAddr>>::new()));
+        let seen_c = seen.clone();
+        engine
+            .guest_net_fixture
+            .set(super::GuestNetFixture {
+                attach: Box::new(|_, _, _, _| Ok(())),
+                detach: Box::new(|_, _, _, _| Ok(())),
+                publish: Box::new(move |_, ports, target_ip, default_ip| {
+                    seen_c.lock().unwrap().push(default_ip);
+                    let bound = ports.iter().map(|b| (b.clone(), "127.0.0.1".into(), b.host_port)).collect();
+                    Ok(super::super::ports::Forwards::test_dummy_for(target_ip, bound, None, || {}))
+                }),
+            })
+            .ok()
+            .unwrap();
+
+        let mut spec: super::Spec = serde_json::from_value(serde_json::json!({
+            "image": "redis:7-alpine", "image_id": "sha256:test", "entrypoint": [], "cmd": ["redis-server"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "bridge", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        spec.ports = vec![tcp(""), udp("")];
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "redis:7-alpine".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let cid = engine.create(Some("r".into()), spec, &image).unwrap();
+        engine.mark_running_for_test(&cid, [172, 17, 0, 2]);
+        engine.publish_started_ports(None, &cid, &[tcp(""), udp("")]).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![Some(ip("127.0.0.1"))]);
+
+        // Bad daemon ip fails closed in publish_started_ports.
+        engine.set_daemon_ip_for_test(Err("daemon.json: ip: invalid IP address \"bad\"".into()));
+        let err = engine.publish_started_ports(None, &cid, &[tcp("")]).unwrap_err();
+        assert!(matches!(err, super::Error::BadRequest(ref m) if m.contains("daemon.json")), "{err:?}");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_ports_rollback_preserves_previously_bound_address_after_daemon_ip_change() {
+        let tcp = |ip: &str, host_port: u16| super::super::ports::Binding {
+            container_port: 6379,
+            proto: "tcp".into(),
+            host_ip: ip.into(),
+            host_port,
+        };
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let root = std::env::temp_dir().join(format!("kiri-set-ports-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::boot_without_vm(&root);
+        engine.set_daemon_ip_for_test(Ok(Some(ip("127.0.0.1"))));
+
+        let fail_port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(9999));
+        let fail_port_c = fail_port.clone();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<std::net::IpAddr>, u16)>::new()));
+        let recorded_c = recorded.clone();
+        engine
+            .guest_net_fixture
+            .set(super::GuestNetFixture {
+                attach: Box::new(|_, _, _, _| Ok(())),
+                detach: Box::new(|_, _, _, _| Ok(())),
+                publish: Box::new(move |_, ports, target_ip, default_ip| {
+                    if ports.iter().any(|b| b.host_port == fail_port_c.load(std::sync::atomic::Ordering::SeqCst)) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "port is already allocated"));
+                    }
+                    let mut bound = Vec::new();
+                    for b in ports {
+                        let effective_ip = if !b.host_ip.is_empty() {
+                            b.host_ip.clone()
+                        } else if let Some(d) = default_ip {
+                            d.to_string()
+                        } else {
+                            "0.0.0.0".into()
+                        };
+                        recorded_c.lock().unwrap().push((effective_ip.clone(), default_ip, b.host_port));
+                        bound.push((b.clone(), effective_ip, b.host_port));
+                    }
+                    Ok(super::super::ports::Forwards::test_dummy_for(target_ip, bound, None, || {}))
+                }),
+            })
+            .ok()
+            .unwrap();
+
+        let mut spec: super::Spec = serde_json::from_value(serde_json::json!({
+            "image": "redis:7-alpine", "image_id": "sha256:test", "entrypoint": [], "cmd": ["redis-server"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "bridge", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        spec.ports = vec![tcp("", 8082)];
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "redis:7-alpine".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let cid = engine.create(Some("r".into()), spec, &image).unwrap();
+        engine.mark_running_for_test(&cid, [172, 17, 0, 2]);
+        engine.publish_started_ports(None, &cid, &[tcp("", 8082)]).unwrap();
+        assert_eq!(*recorded.lock().unwrap(), vec![("127.0.0.1".into(), Some(ip("127.0.0.1")), 8082)]);
+
+        // Now daemon.json changes to wildcard 0.0.0.0, and a conflicting set_ports fails.
+        // Rollback must restore the original 127.0.0.1 listener instead of widening it to 0.0.0.0.
+        engine.set_daemon_ip_for_test(Ok(None));
+        let err = engine.set_ports(&cid, vec![tcp("", 9999)]).unwrap_err();
+        assert!(matches!(err, super::Error::Conflict(_)), "{err:?}");
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![
+                ("127.0.0.1".into(), Some(ip("127.0.0.1")), 8082),
+                ("127.0.0.1".into(), None, 8082),
+            ]
+        );
+        let st = engine.lock();
+        let fw = st.containers[&cid].forwards.as_ref().expect("old forwards restored");
+        assert_eq!(fw.bound[0].0.host_ip, "", "spec binding identity preserved");
+        assert_eq!(fw.bound[0].1, "127.0.0.1", "restored listener stayed on 127.0.0.1");
+        drop(st);
+
+        // Even if daemon.json becomes invalid later, rollback of an explicit conflicting update still restores 127.0.0.1.
+        engine.set_daemon_ip_for_test(Err("daemon.json: ip: invalid".into()));
+        let err = engine.set_ports(&cid, vec![tcp("127.0.0.1", 9999)]).unwrap_err();
+        assert!(matches!(err, super::Error::Conflict(_)), "{err:?}");
+        let st = engine.lock();
+        let fw = st.containers[&cid].forwards.as_ref().expect("old forwards restored even when daemon.json is invalid");
+        assert_eq!(fw.bound[0].1, "127.0.0.1");
+        drop(st);
+
+        // Edge cases for exact recorded-listener rollback:
+        // (a) Sole 0.0.0.0 listener stays explicit 0.0.0.0 (never widens to dual-stack ::).
+        let v4_only_orig = tcp("", 8080);
+        let v4_only_prev = vec![(v4_only_orig.clone(), "0.0.0.0".into(), 8080)];
+        let v4_only_eff = super::rebind_bound_exact(&v4_only_prev);
+        assert_eq!(v4_only_eff, vec![tcp("0.0.0.0", 8080)]);
+
+        // (b) Dual-stack 0.0.0.0 + :: listeners restore both addresses explicitly.
+        let dual_prev = vec![
+            (v4_only_orig.clone(), "0.0.0.0".into(), 8080),
+            (v4_only_orig.clone(), "::".into(), 8080),
+        ];
+        let dual_eff = super::rebind_bound_exact(&dual_prev);
+        assert_eq!(dual_eff, vec![tcp("0.0.0.0", 8080), tcp("::", 8080)]);
+
+        // (c) Duplicate ephemeral bindings keep both distinct allocated ports without colliding.
+        let eph = tcp("", 0);
+        let dup_prev = vec![
+            (eph.clone(), "127.0.0.1".into(), 62737),
+            (eph.clone(), "127.0.0.1".into(), 62738),
+        ];
+        let dup_eff = super::rebind_bound_exact(&dup_prev);
+        assert_eq!(dup_eff, vec![tcp("127.0.0.1", 62737), tcp("127.0.0.1", 62738)]);
+        let mut dup_rebound = vec![
+            (dup_eff[0].clone(), "127.0.0.1".into(), 62737),
+            (dup_eff[1].clone(), "127.0.0.1".into(), 62738),
+        ];
+        super::restore_bound_identities(&dup_prev, &dup_eff, &mut dup_rebound);
+        assert_eq!(dup_rebound, dup_prev);
+
+        // (d) Empty previous forwards never newly publish ports on rollback.
+        {
+            let mut st = engine.lock();
+            st.containers.get_mut(&cid).unwrap().forwards = None;
+        }
+        engine.set_daemon_ip_for_test(Ok(Some(ip("127.0.0.1"))));
+        let err = engine.set_ports(&cid, vec![tcp("127.0.0.1", 9999)]).unwrap_err();
+        assert!(matches!(err, super::Error::Conflict(_)), "{err:?}");
+        assert!(engine.lock().containers[&cid].forwards.is_none(), "no prior listeners means rollback keeps forwards empty");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

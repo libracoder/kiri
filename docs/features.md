@@ -230,7 +230,13 @@ On Linux, containers use the host's `/dev/kvm`. On Windows, set
   and alias, `--network host|none|container:<name>`, `network connect` and
   `network disconnect`.
 - **Published ports**: `-p` and `-P` for TCP and UDP, on all interfaces by default.
-  `-p 127.0.0.1:8080:80` restricts a port to loopback.
+  `-p 127.0.0.1:8080:80` restricts a port to loopback. Setting `"ip"` in
+  `~/.kiri/daemon.json` sets the default host bind address for ports that do not
+  name one; precedence is the binding's own address, the network's
+  `com.docker.network.bridge.host_binding_ipv4`, `daemon.json` `"ip"`, then
+  `0.0.0.0` and `::`. Unlike Docker (which applies `"ip"` only to the default
+  bridge), Kiri applies `"ip"` to user-defined bridge networks without their own
+  `host_binding_ipv4` as well.
 - **IPAM**: `--subnet`, `--gateway`, `--ip-range`, `--aux-address`, `--ip`,
   `--mac-address`. `kiri addresses set CIDR` sets the pool for new networks.
 - **DNS and hosts**: `--dns`, `--dns-search`, `--dns-option`, `--domainname`,
@@ -339,13 +345,22 @@ Host folders are shared with the VM over virtiofs.
   - Linux and WSL 2: foreign images use any host-registered `binfmt_misc`
     emulator (Kiri does not modify the host kernel's `binfmt_misc`).
 
-### Insecure registries and mirrors
+### Insecure registries, mirrors, and `daemon.json`
 
-`~/.kiri/daemon.json` accepts Docker's `insecure-registries` and
-`registry-mirrors`. Both apply to `pull`, `push`, `login` and `build`, and changes
-take effect without a restart. Edit the file directly, or use Settings ›
-Registries or `kiri registry insecure|mirror add|remove`. Kiri does not read or
-modify Docker Desktop's `daemon.json`.
+`~/.kiri/daemon.json` accepts Docker's `insecure-registries`, `registry-mirrors`,
+`ip`, and `builder.gc.defaultKeepStorage`, as well as Kiri's
+`network-collision-avoidance`. Changes take effect without a restart. Edit the
+file directly, or use Settings › Registries or `kiri registry insecure|mirror add|remove`
+for the registry lists. Kiri does not read or modify Docker Desktop's
+`daemon.json`. Any other top-level key is preserved on save and reported as an
+unsupported-key warning in `docker info`.
+
+- **`ip`** sets the default host address (IPv4 or IPv6) for published ports that
+  omit a host IP (e.g. `"ip": "127.0.0.1"`). An explicit host address on `-p` or a
+  bridge network's `com.docker.network.bridge.host_binding_ipv4` overrides it. If
+  `"ip"` is invalid, or if `daemon.json` exists and cannot be read or parsed,
+  default-address port publishes fail closed rather than binding every interface,
+  and `docker info` reports the error in `Warnings`.
 
 - **`insecure-registries`** takes hosts (`registry.lan:5000`) or networks
   (`10.0.0.0/8`). Kiri tries HTTPS without certificate verification, then HTTP.
@@ -370,8 +385,10 @@ Kiri is stricter than Docker in these cases:
 - An HTTP token service is contacted only on the registry's own host and port.
 - Redirects from HTTPS to HTTP are followed only to listed hosts.
 
-Limits: Kiri ignores a `daemon.json` that is larger than 256 KiB or is not a
-regular file. It reads at most 256 hosts and 16 mirrors.
+Limits: Kiri rejects a `daemon.json` that is larger than 256 KiB, unreadable, a
+dangling symlink, or not a regular file (failing closed for default-address port
+publishes and reporting the problem in `docker info`). It reads at most 256
+insecure hosts and 16 mirrors.
 
 BuildKit's configuration names hosts, not networks. A registry covered only by a
 network entry is available to `docker build` after an image has been pulled from it

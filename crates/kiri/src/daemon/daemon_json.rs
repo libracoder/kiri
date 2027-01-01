@@ -1,15 +1,18 @@
 //! `~/.kiri/daemon.json`: Kiri's own daemon.json, with Docker's key names,
-//! so a setup copied from Docker's file works unchanged. Kiri reads the
-//! registry keys (`insecure-registries`, `registry-mirrors`; see
-//! kiri_image::config) and keeps every other key as it finds it. Docker
-//! Desktop's daemon.json is never read or written.
+//! so a setup copied from Docker's file works unchanged. Kiri reads
+//! `insecure-registries`, `registry-mirrors` (see `kiri_image::config`),
+//! `ip` (default host address for published ports), `builder.gc.defaultKeepStorage`,
+//! and `network-collision-avoidance`, keeps every other key as it finds it,
+//! and surfaces unsupported keys in `GET /info` warnings. Docker Desktop's
+//! daemon.json is never read or written.
 //!
-//! The file is the daemon's, because pulls, pushes and logins happen here;
-//! Settings → Registries and `kiri registry` change it through the API
-//! (`GET`/`POST /kiri/registries`). An edit by hand applies at the next
-//! pull, push or login, without a restart: the file is read again when it
-//! changes (its size or time), and otherwise not at all.
+//! The file is the daemon's, because pulls, pushes, logins, and port binds
+//! happen here; Settings -> Registries and `kiri registry` change the registry
+//! lists through the API (`GET`/`POST /kiri/registries`). An edit by hand
+//! applies without a restart: the file is read again when it changes (its
+//! path, mtime, size, inode, ctime, or mode), and otherwise not at all.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -19,6 +22,13 @@ use serde_json::{Map, Value, json};
 
 pub const INSECURE: &str = "insecure-registries";
 pub const MIRRORS: &str = "registry-mirrors";
+pub const IP: &str = "ip";
+const NETWORK_COLLISION_AVOIDANCE: &str = "network-collision-avoidance";
+
+/// Top-level `daemon.json` keys Kiri reads and honours. Any other top-level
+/// key is preserved on save and reported as an unsupported-key warning in
+/// `docker info` so copied Docker settings are never silently ignored.
+const SUPPORTED_KEYS: &[&str] = &[INSECURE, MIRRORS, IP, "builder", NETWORK_COLLISION_AVOIDANCE];
 
 /// Enough mirrors to fail over a few times, few enough that a pull does not
 /// spend its time asking one dead address after another.
@@ -38,16 +48,25 @@ pub fn path() -> Option<PathBuf> {
     super::state_dir().ok().map(|d| d.join("daemon.json"))
 }
 
-/// What identifies one version of the file: its time, size and, where there
-/// is one, inode (a file renamed into place is a new one).
+/// What identifies one version of the file: its modification time, size,
+/// inode, status-change time, and permission mode (so `chmod` or replacement
+/// into place always invalidates a cached read).
+#[cfg(unix)]
+type Stamp = (SystemTime, u64, u64, i64, i64, u32);
+#[cfg(not(unix))]
 type Stamp = (SystemTime, u64, u64);
 
 fn stamp_of(m: &std::fs::Metadata) -> Stamp {
+    let mtime = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(m);
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        (mtime, m.len(), m.ino(), m.ctime(), m.ctime_nsec(), m.permissions().mode())
+    }
     #[cfg(not(unix))]
-    let ino = 0;
-    (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), ino)
+    {
+        (mtime, m.len(), 0)
+    }
 }
 
 /// The file's bytes, if it is a regular file of a sane size. Opened without
@@ -79,7 +98,12 @@ fn read_limited(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// The file's settings and what was wrong with it, as last read.
 #[derive(Default)]
 struct Read {
+    path: Option<PathBuf>,
     stamp: Option<Stamp>,
+    /// False for I/O or stat failures (permission denied, symlink loops,
+    /// dangling symlinks, transient EMFILE) so the next call always re-probes
+    /// and picks up fixes like `chmod 600` immediately.
+    cacheable: bool,
     config: Arc<RegistryConfig>,
     /// Every mirror the file lists, in order, those not used included (a
     /// plain-HTTP one whose host is not listed), so Settings and `kiri
@@ -87,7 +111,12 @@ struct Read {
     listed: Vec<Mirror>,
     builder_keep_storage: Option<u64>,
     network_collision_avoidance: bool,
+    default_ip: Option<IpAddr>,
+    default_ip_error: Option<String>,
     problems: Vec<String>,
+    unsupported_keys: Vec<String>,
+    unsupported_more: usize,
+    last_warnings: Vec<String>,
 }
 
 struct Parsed {
@@ -96,6 +125,40 @@ struct Parsed {
     listed: Vec<Mirror>,
     builder_keep_storage: Option<u64>,
     network_collision_avoidance: bool,
+    default_ip: Option<IpAddr>,
+    default_ip_error: Option<String>,
+    unsupported_keys: Vec<String>,
+    unsupported_more: usize,
+}
+
+impl Parsed {
+    fn empty() -> Self {
+        Self {
+            config: RegistryConfig::default(),
+            problems: Vec::new(),
+            listed: Vec::new(),
+            builder_keep_storage: None,
+            network_collision_avoidance: true,
+            default_ip: None,
+            default_ip_error: None,
+            unsupported_keys: Vec::new(),
+            unsupported_more: 0,
+        }
+    }
+
+    fn failed(msg: String) -> Self {
+        Self {
+            config: RegistryConfig::default(),
+            problems: vec![msg.clone()],
+            listed: Vec::new(),
+            builder_keep_storage: None,
+            network_collision_avoidance: true,
+            default_ip: None,
+            default_ip_error: Some(msg),
+            unsupported_keys: Vec::new(),
+            unsupported_more: 0,
+        }
+    }
 }
 
 static READ: Mutex<Option<Read>> = Mutex::new(None);
@@ -119,40 +182,96 @@ pub fn network_collision_avoidance() -> bool {
     with_current(|r| r.network_collision_avoidance)
 }
 
+/// Docker's `"ip"` default host address for published ports.
+/// Returns `Ok(None)` when unset or empty, `Ok(Some(ip))` when valid, or
+/// `Err(reason)` when `"ip"` is invalid or `daemon.json` could not be parsed
+/// (failing closed rather than silently publishing on every interface).
+pub fn default_ip() -> Result<Option<IpAddr>, String> {
+    with_current(|r| match &r.default_ip_error {
+        Some(err) => Err(err.clone()),
+        None => Ok(r.default_ip),
+    })
+}
+
+/// Warnings from `daemon.json` for `GET /info` (`docker info`): parse and
+/// validation problems, plus any unsupported top-level keys ignored by Kiri.
+pub fn info_warnings() -> Vec<String> {
+    with_current(|r| format_info_warnings(&r.problems, &r.unsupported_keys, r.unsupported_more))
+}
+
 fn with_current<T>(f: impl FnOnce(&Read) -> T) -> T {
-    let path = path();
-    let stamp = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| stamp_of(&m));
     let mut slot = READ.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().is_none_or(|r| r.stamp != stamp) {
-        let parsed = match (&path, stamp) {
-            (Some(p), Some(_)) => match read_limited(p) {
-                Ok(bytes) => parse_all(&bytes),
-                Err(e) => Parsed {
-                    config: RegistryConfig::default(),
-                    problems: vec![format!("{} could not be read: {e}", p.display())],
-                    listed: Vec::new(),
-                    builder_keep_storage: None,
-                    network_collision_avoidance: true,
+    with_path_in_cache(path(), &mut slot, f)
+}
+
+fn with_path_in_cache<T>(path: Option<PathBuf>, slot: &mut Option<Read>, f: impl FnOnce(&Read) -> T) -> T {
+    enum Probe {
+        Absent,
+        Present(Stamp),
+        Failed(String),
+    }
+
+    let probe_not_found = |p: &std::path::Path, orig: std::io::Error| -> Probe {
+        match std::fs::symlink_metadata(p) {
+            Err(le) if le.kind() == std::io::ErrorKind::NotFound => Probe::Absent,
+            Ok(_) => Probe::Failed(format!("{} could not be read: {orig}", p.display())),
+            Err(le) => Probe::Failed(format!("{} could not be read: {le}", p.display())),
+        }
+    };
+
+    let probe = match &path {
+        None => Probe::Absent,
+        Some(p) => match std::fs::metadata(p) {
+            Ok(m) => Probe::Present(stamp_of(&m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => probe_not_found(p, e),
+            Err(e) => Probe::Failed(format!("{} could not be read: {e}", p.display())),
+        },
+    };
+
+    let hit = match (&probe, slot.as_ref()) {
+        (Probe::Absent, Some(r)) => r.cacheable && r.path == path && r.stamp.is_none(),
+        (Probe::Present(s), Some(r)) => r.cacheable && r.path == path && r.stamp.as_ref() == Some(s),
+        _ => false,
+    };
+
+    if !hit {
+        let (parsed, stamp, cacheable) = match (&path, probe) {
+            (_, Probe::Absent) => (Parsed::empty(), None, true),
+            (_, Probe::Failed(msg)) => (Parsed::failed(msg), None, false),
+            (Some(p), Probe::Present(s)) => match read_limited(p) {
+                Ok(bytes) => (parse_all(&bytes), Some(s), true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match probe_not_found(p, e) {
+                    Probe::Absent => (Parsed::empty(), None, true),
+                    Probe::Failed(msg) => (Parsed::failed(msg), None, false),
+                    Probe::Present(_) => unreachable!(),
                 },
+                Err(e) => (Parsed::failed(format!("{} could not be read: {e}", p.display())), None, false),
             },
-            _ => Parsed {
-                config: RegistryConfig::default(),
-                problems: Vec::new(),
-                listed: Vec::new(),
-                builder_keep_storage: None,
-                network_collision_avoidance: true,
-            },
+            (None, Probe::Present(_)) => unreachable!(),
         };
-        for p in &parsed.problems {
-            crate::diag::warn!("daemon.json", problem = p.as_str());
+        let warnings = format_info_warnings(&parsed.problems, &parsed.unsupported_keys, parsed.unsupported_more);
+        if slot.as_ref().is_none_or(|r| r.last_warnings != warnings) {
+            for p in &parsed.problems {
+                crate::diag::warn!("daemon.json", problem = p.as_str());
+            }
+            if let Some(w) = unsupported_keys_warning(&parsed.unsupported_keys, parsed.unsupported_more) {
+                crate::diag::warn!("daemon.json", problem = w.as_str());
+            }
         }
         *slot = Some(Read {
+            path,
             stamp,
+            cacheable,
             config: Arc::new(parsed.config),
             listed: parsed.listed,
             builder_keep_storage: parsed.builder_keep_storage,
             network_collision_avoidance: parsed.network_collision_avoidance,
+            default_ip: parsed.default_ip,
+            default_ip_error: parsed.default_ip_error,
             problems: parsed.problems,
+            unsupported_keys: parsed.unsupported_keys,
+            unsupported_more: parsed.unsupported_more,
+            last_warnings: warnings,
         });
     }
     f(slot.as_ref().expect("just set"))
@@ -173,30 +292,20 @@ fn without_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
-/// Parses `daemon.json`: registries, mirrors, and optional `builder.gc.defaultKeepStorage`.
+/// Parses `daemon.json`: registries, mirrors, `ip`, `builder.gc.defaultKeepStorage`,
+/// `network-collision-avoidance`, and unsupported top-level keys.
 fn parse_all(bytes: &[u8]) -> Parsed {
+    let stripped = without_bom(bytes);
+    if stripped.iter().all(u8::is_ascii_whitespace) {
+        return Parsed::empty();
+    }
     let mut problems = Problems::default();
-    let v: Value = match serde_json::from_slice(without_bom(bytes)) {
+    let v: Value = match serde_json::from_slice(stripped) {
         Ok(v @ Value::Object(_)) => v,
-        Ok(_) => {
-            return Parsed {
-                config: RegistryConfig::default(),
-                problems: vec!["daemon.json is not a JSON object".into()],
-                listed: Vec::new(),
-                builder_keep_storage: None,
-                network_collision_avoidance: true,
-            };
-        }
-        Err(e) => {
-            return Parsed {
-                config: RegistryConfig::default(),
-                problems: vec![format!("daemon.json is not valid JSON: {e}")],
-                listed: Vec::new(),
-                builder_keep_storage: None,
-                network_collision_avoidance: true,
-            };
-        }
+        Ok(_) => return Parsed::failed("daemon.json is not a JSON object".into()),
+        Err(e) => return Parsed::failed(format!("daemon.json is not valid JSON: {e}")),
     };
+    let (default_ip, default_ip_error) = parse_default_ip(&v, &mut problems);
     let mut read = |key: &str| strings(&v, key, &mut problems);
     let (insecure, mirrors) = (read(INSECURE), read(MIRRORS));
     let mut parsed = Vec::new();
@@ -224,10 +333,94 @@ fn parse_all(bytes: &[u8]) -> Parsed {
     config.mirrors = usable;
     let builder_keep_storage = parse_keep_storage(&v, &mut problems);
     let network_collision_avoidance = parse_network_collision_avoidance(&v, &mut problems);
-    Parsed { config, problems: problems.into_list(), listed, builder_keep_storage, network_collision_avoidance }
+    let (unsupported_keys, unsupported_more) = collect_unsupported_keys(v.as_object().expect("matched object"));
+    Parsed {
+        config,
+        problems: problems.into_list(),
+        listed,
+        builder_keep_storage,
+        network_collision_avoidance,
+        default_ip,
+        default_ip_error,
+        unsupported_keys,
+        unsupported_more,
+    }
 }
 
-const NETWORK_COLLISION_AVOIDANCE: &str = "network-collision-avoidance";
+fn parse_default_ip(v: &Value, problems: &mut Problems) -> (Option<IpAddr>, Option<String>) {
+    match v.get(IP) {
+        None | Some(Value::Null) => (None, None),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return (None, None);
+            }
+            match entry(t).and_then(|s| s.parse::<IpAddr>().map_err(|_| format!("invalid IP address {s:?}"))) {
+                Ok(ip) => (Some(ip), None),
+                Err(e) => {
+                    let msg = format!("{IP}: {e}");
+                    problems.push(|| msg.clone());
+                    (None, Some(format!("daemon.json: {msg}")))
+                }
+            }
+        }
+        Some(other) => {
+            let msg = format!("{IP} must be an IP address string, not {}", kind(other));
+            problems.push(|| msg.clone());
+            (None, Some(format!("daemon.json: {msg}")))
+        }
+    }
+}
+
+fn collect_unsupported_keys(obj: &Map<String, Value>) -> (Vec<String>, usize) {
+    let mut keys: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !SUPPORTED_KEYS.contains(k))
+        .collect();
+    keys.sort_unstable();
+    let more = keys.len().saturating_sub(MAX_PROBLEMS);
+    let shown = keys
+        .into_iter()
+        .take(MAX_PROBLEMS)
+        .map(|k| match entry(k) {
+            Ok(s) => format!("{s:?}"),
+            Err(_) => format!("<{}-char key>", k.chars().count()),
+        })
+        .collect();
+    (shown, more)
+}
+
+fn unsupported_keys_warning(keys: &[String], more: usize) -> Option<String> {
+    if keys.is_empty() {
+        return None;
+    }
+    if keys.len() == 1 && more == 0 {
+        return Some(format!("daemon.json: unsupported key {} is ignored by Kiri", keys[0]));
+    }
+    let mut list = keys.join(", ");
+    if more > 0 {
+        list.push_str(&format!(", and {more} more"));
+    }
+    Some(format!("daemon.json: unsupported keys ignored by Kiri: {list}"))
+}
+
+pub(super) fn format_info_warnings(problems: &[String], unsupported_keys: &[String], unsupported_more: usize) -> Vec<String> {
+    let mut out: Vec<String> = problems
+        .iter()
+        .map(|p| {
+            if p.starts_with("daemon.json") || p.contains("daemon.json could not be read") {
+                p.clone()
+            } else {
+                format!("daemon.json: {p}")
+            }
+        })
+        .collect();
+    if let Some(w) = unsupported_keys_warning(unsupported_keys, unsupported_more) {
+        out.push(w);
+    }
+    out
+}
 
 fn parse_network_collision_avoidance(v: &Value, problems: &mut Problems) -> bool {
     match v.get(NETWORK_COLLISION_AVOIDANCE) {
@@ -914,6 +1107,202 @@ mod tests {
         let p = parse_all(&std::fs::read(&f).unwrap());
         assert!(!p.network_collision_avoidance);
         assert!(p.config.is_insecure("registry.lan:5000"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ip_key_is_parsed_validated_and_preserved() {
+        let p = parse_all(b"{}");
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.default_ip, None);
+        assert_eq!(p.default_ip_error, None);
+
+        for (raw, want) in [
+            (r#"{"ip": null}"#, None),
+            (r#"{"ip": ""}"#, None),
+            (r#"{"ip": "   "}"#, None),
+            (r#"{"ip": "127.0.0.1"}"#, Some("127.0.0.1".parse().unwrap())),
+            (r#"{"ip": " 127.0.0.1 "}"#, Some("127.0.0.1".parse().unwrap())),
+            (r#"{"ip": "0.0.0.0"}"#, Some("0.0.0.0".parse().unwrap())),
+            (r#"{"ip": "::1"}"#, Some("::1".parse().unwrap())),
+            (r#"{"ip": "::"}"#, Some("::".parse().unwrap())),
+        ] {
+            let p = parse_all(raw.as_bytes());
+            assert!(p.problems.is_empty(), "{raw}: {:?}", p.problems);
+            assert_eq!(p.default_ip, want, "{raw}");
+            assert_eq!(p.default_ip_error, None, "{raw}");
+        }
+
+        // Invalid ip values record a problem and set default_ip_error so callers fail closed.
+        let huge = "1".repeat(200_000);
+        for bad in [
+            r#"{"ip": "not-an-ip"}"#.to_owned(),
+            r#"{"ip": "127.0.0.1:8080"}"#.to_owned(),
+            r#"{"ip": "127.0.0.0/8"}"#.to_owned(),
+            r#"{"ip": "[::1]"}"#.to_owned(),
+            r#"{"ip": 127}"#.to_owned(),
+            r#"{"ip": true}"#.to_owned(),
+            r#"{"ip": []}"#.to_owned(),
+            format!(r#"{{"ip": "{huge}"}}"#),
+        ] {
+            let p = parse_all(bad.as_bytes());
+            assert_eq!(p.default_ip, None, "{bad}");
+            let err = p.default_ip_error.as_deref().expect("bad ip must fail closed");
+            assert!(err.contains("ip"), "{bad}: {err}");
+            assert!(err.len() < 200, "error must stay brief: {err}");
+            assert_eq!(p.problems.len(), 1, "{bad}: {:?}", p.problems);
+            let warnings = format_info_warnings(&p.problems, &p.unsupported_keys, p.unsupported_more);
+            assert!(warnings.iter().any(|w| w.contains("daemon.json:") && w.contains("ip")), "{warnings:?}");
+        }
+
+        // Corrupt JSON also fails closed rather than silently falling back to wildcard.
+        for corrupt in [br#"{"ip": "127.0.0.1",}"#.as_slice(), b"[]".as_slice()] {
+            let p = parse_all(corrupt);
+            assert!(p.default_ip_error.is_some(), "corrupt daemon.json must fail closed");
+        }
+
+        // An invalid `ip` warning is never crowded out past MAX_PROBLEMS by registry errors.
+        let many_bad_reg: Vec<String> = (0..(MAX_PROBLEMS + 10)).map(|i| format!(r#""bad host {i}""#)).collect();
+        let crowded = format!(r#"{{"insecure-registries": [{}], "ip": "not-an-ip"}}"#, many_bad_reg.join(","));
+        let p = parse_all(crowded.as_bytes());
+        assert!(p.default_ip_error.is_some());
+        let warnings = format_info_warnings(&p.problems, &p.unsupported_keys, p.unsupported_more);
+        assert!(
+            warnings.iter().any(|w| w.contains("daemon.json: ip:")),
+            "invalid ip warning must remain visible even with >MAX_PROBLEMS registry errors: {warnings:?}"
+        );
+
+        // Unrelated registry saves preserve `ip` intact.
+        let d = scratch("ip-preserve");
+        let f = d.join("daemon.json");
+        std::fs::write(&f, br#"{"ip": "127.0.0.1"}"#).unwrap();
+        save_at(&f, &json!({INSECURE: ["registry.lan:5000"]})).unwrap();
+        let p = parse_all(&std::fs::read(&f).unwrap());
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(p.default_ip, Some("127.0.0.1".parse().unwrap()));
+        assert!(p.config.is_insecure("registry.lan:5000"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unsupported_docker_keys_surface_in_info_warnings() {
+        // Supported keys alone produce no warnings.
+        let p = parse_all(
+            br#"{"ip":"127.0.0.1","insecure-registries":["registry.lan:5000"],"registry-mirrors":["https://mirror.example.com"],"builder":{"gc":{"defaultKeepStorage":"10GB"}},"network-collision-avoidance":false}"#,
+        );
+        assert!(format_info_warnings(&p.problems, &p.unsupported_keys, p.unsupported_more).is_empty());
+
+        // Single unsupported key produces a clear warning.
+        let p = parse_all(br#"{"icc": false}"#);
+        assert_eq!(
+            format_info_warnings(&p.problems, &p.unsupported_keys, p.unsupported_more),
+            vec![r#"daemon.json: unsupported key "icc" is ignored by Kiri"#]
+        );
+
+        // Multiple unsupported keys are sorted deterministically alongside parse problems.
+        let p = parse_all(br#"{"userns-remap": "default", "ip": "bad", "ipv6": true, "debug": true}"#);
+        let warnings = format_info_warnings(&p.problems, &p.unsupported_keys, p.unsupported_more);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("daemon.json: ip:"), "{warnings:?}");
+        assert_eq!(warnings[1], r#"daemon.json: unsupported keys ignored by Kiri: "debug", "ipv6", "userns-remap""#);
+
+        // Huge key names and many unsupported keys remain bounded.
+        let huge = "k".repeat(10_000);
+        let many: Vec<String> = (0..(MAX_PROBLEMS + 5)).map(|i| format!(r#""extra-{i:02}": true"#)).collect();
+        let raw = format!(r#"{{{},"z-{huge}": 1}}"#, many.join(","));
+        let p = parse_all(raw.as_bytes());
+        let warnings = format_info_warnings(&p.problems, &p.unsupported_keys, p.unsupported_more);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("and 6 more"), "{warnings:?}");
+        let p_huge = parse_all(format!(r#"{{"{huge}": 1}}"#).as_bytes());
+        let w_huge = format_info_warnings(&p_huge.problems, &p_huge.unsupported_keys, p_huge.unsupported_more);
+        assert!(w_huge[0].contains("<10000-char key>") && w_huge[0].len() < 120, "{w_huge:?}");
+    }
+
+    #[test]
+    fn live_read_fails_closed_on_stat_errors_dangling_symlinks_and_recovers_after_chmod() {
+        let d = scratch("live-read");
+        let f = d.join("daemon.json");
+        let mut cache: Option<Read> = None;
+
+        let read_ip = |path: &PathBuf, cache: &mut Option<Read>| {
+            with_path_in_cache(Some(path.clone()), cache, |r| match &r.default_ip_error {
+                Some(e) => Err(e.clone()),
+                None => Ok(r.default_ip),
+            })
+        };
+        let read_warnings = |path: &PathBuf, cache: &mut Option<Read>| {
+            with_path_in_cache(Some(path.clone()), cache, |r| {
+                format_info_warnings(&r.problems, &r.unsupported_keys, r.unsupported_more)
+            })
+        };
+
+        // 1. Absent file is unset with no warnings.
+        assert_eq!(read_ip(&f, &mut cache), Ok(None));
+        assert!(read_warnings(&f, &mut cache).is_empty());
+
+        // 2. Empty, whitespace-only, and BOM-only files match Docker and save_at_with (unset, no error).
+        for empty in [b"".as_slice(), b"  \n\t ", b"\xEF\xBB\xBF\n"] {
+            std::fs::write(&f, empty).unwrap();
+            assert_eq!(read_ip(&f, &mut cache), Ok(None));
+            assert!(read_warnings(&f, &mut cache).is_empty());
+        }
+
+        // 3. Valid ip is read and hot-reloaded on removal.
+        std::fs::write(&f, br#"{"ip": "127.0.0.1"}"#).unwrap();
+        assert_eq!(read_ip(&f, &mut cache), Ok(Some("127.0.0.1".parse().unwrap())));
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(read_ip(&f, &mut cache), Ok(None));
+        assert!(cache.as_ref().unwrap().stamp.is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            // 4. Dangling symlink fails closed with a warning instead of falling back to wildcard.
+            symlink(d.join("missing-target.json"), &f).unwrap();
+            assert!(read_ip(&f, &mut cache).is_err(), "dangling symlink must fail closed");
+            assert!(!read_warnings(&f, &mut cache).is_empty());
+            std::fs::remove_file(&f).unwrap();
+
+            // 5. Symlink loop (ELOOP) fails closed with a warning.
+            let loop_a = d.join("loop-a");
+            let loop_b = d.join("loop-b");
+            symlink(&loop_b, &loop_a).unwrap();
+            symlink(&loop_a, &loop_b).unwrap();
+            symlink(&loop_a, &f).unwrap();
+            assert!(read_ip(&f, &mut cache).is_err(), "symlink loop must fail closed");
+            assert!(!read_warnings(&f, &mut cache).is_empty());
+            std::fs::remove_file(&f).unwrap();
+
+            // 6. Unsearchable target directory (metadata EACCES) fails closed and recovers immediately.
+            // Skip permission-denied checks only when running as root (uid 0 bypasses chmod 000).
+            if unsafe { libc::geteuid() } != 0 {
+                let locked_dir = d.join("locked");
+                std::fs::create_dir_all(&locked_dir).unwrap();
+                let target = locked_dir.join("target.json");
+                std::fs::write(&target, br#"{"ip": "127.0.0.1"}"#).unwrap();
+                symlink(&target, &f).unwrap();
+                std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+                assert!(read_ip(&f, &mut cache).is_err(), "metadata EACCES must fail closed");
+                assert!(!read_warnings(&f, &mut cache).is_empty());
+                std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                assert_eq!(read_ip(&f, &mut cache), Ok(Some("127.0.0.1".parse().unwrap())));
+                std::fs::remove_file(&f).unwrap();
+
+                // 7. Unreadable regular file (chmod 000) fails closed and recovers immediately after chmod 600.
+                std::fs::write(&f, br#"{"ip": "127.0.0.1"}"#).unwrap();
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+                assert!(read_ip(&f, &mut cache).is_err(), "chmod 000 file must fail closed");
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+                assert_eq!(
+                    read_ip(&f, &mut cache),
+                    Ok(Some("127.0.0.1".parse().unwrap())),
+                    "chmod 600 recovery must take effect immediately without rewriting the file"
+                );
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

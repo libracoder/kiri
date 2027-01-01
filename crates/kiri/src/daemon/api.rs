@@ -886,6 +886,10 @@ fn info_mem_total(guest_memory: Option<(u64, u64)>, fallback: u64) -> u64 {
 }
 
 fn info(engine: &Engine) -> Value {
+    info_with_daemon_warnings(engine, super::daemon_json::info_warnings())
+}
+
+fn info_with_daemon_warnings(engine: &Engine, daemon_warnings: Vec<String>) -> Value {
     let states = engine.each(|c| Some(c.status));
     let running = states.iter().filter(|s| **s == Status::Running).count();
     let images = engine.store.images().map(|v| v.len()).unwrap_or(0);
@@ -950,7 +954,13 @@ fn info(engine: &Engine) -> Value {
         "KiriCpuPercent": engine.cpu_percent(),
         "KiriStorageReadOnly": engine.storage_readonly(),
         "KiriStorageZfs": engine.storage_zfs(),
-        "Warnings": engine.records_damage().into_iter().chain(engine.image_damage()).chain(engine.host_warnings()).collect::<Vec<_>>(),
+        "Warnings": engine
+            .records_damage()
+            .into_iter()
+            .chain(engine.image_damage())
+            .chain(engine.host_warnings())
+            .chain(daemon_warnings)
+            .collect::<Vec<_>>(),
     });
     v["KiriMemoryAvailable"] = json!(engine.memory_available_bytes());
     v["KiriMemoryBalloon"] = json!(mem_status.balloon_bytes);
@@ -12289,6 +12299,25 @@ mod network_option_tests {
         assert_eq!(super::info_mem_total(None, 8 << 30), 8 << 30);
         assert_eq!(super::info_mem_total(Some((0, 0)), 8 << 30), 8 << 30);
         assert_eq!(super::info_mem_total(Some((4 << 30, 2 << 30)), 8 << 30), 4 << 30);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn docker_info_surfaces_daemon_json_warnings() {
+        let dir = std::env::temp_dir().join(format!("kiri-info-daemon-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = super::super::engine::boot_without_vm(&dir);
+        let warnings = super::super::daemon_json::format_info_warnings(
+            &["ip: invalid IP address \"bad\"".to_owned()],
+            &["\"icc\"".to_owned()],
+            0,
+        );
+        let out = super::info_with_daemon_warnings(&engine, warnings.clone());
+        let got: Vec<&str> = out["Warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for w in &warnings {
+            assert!(got.contains(&w.as_str()), "missing warning {w:?} in {got:?}");
+        }
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
