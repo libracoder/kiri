@@ -330,20 +330,43 @@ fn setup_hardware_gic() -> io::Result<GicLayout> {
     })
 }
 
+fn checked_align_up(v: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        return Some(v);
+    }
+    v.checked_add(align - 1).map(|sum| sum & !(align - 1))
+}
+
 fn load_kernel_and_initrd(mem: &GuestMemory, kernel_path: &PathBuf, initrd_path: &PathBuf) -> io::Result<(u64, u64, u64)> {
-    let kernel_bytes = std::fs::read(kernel_path)?;
-    if kernel_bytes.len() < 64 {
+    use std::io::Read;
+    let mut kf = std::fs::File::open(kernel_path)?;
+    let klen = usize::try_from(kf.metadata()?.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "kernel Image exceeds addressable size"))?;
+    if klen < 64 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "kernel Image too small"));
     }
-    let text_offset = u64::from_le_bytes(kernel_bytes[8..16].try_into().unwrap());
-    let image_size = u64::from_le_bytes(kernel_bytes[16..24].try_into().unwrap()).max(kernel_bytes.len() as u64);
-    let kernel_gpa = RAM_BASE + if text_offset == 0 { 0x8_0000 } else { text_offset };
-    mem.write_bytes(kernel_gpa, &kernel_bytes)?;
+    let mut hdr = [0u8; 64];
+    kf.read_exact(&mut hdr)?;
+    let text_offset = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let image_size = u64::from_le_bytes(hdr[16..24].try_into().unwrap()).max(klen as u64);
+    let kernel_gpa = RAM_BASE
+        .checked_add(if text_offset == 0 { 0x8_0000 } else { text_offset })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "kernel text_offset overflow"))?;
+    mem.read_from_file(kernel_gpa, &kf, 0, klen)?;
 
-    let initrd_bytes = std::fs::read(initrd_path)?;
-    let initrd_start = align_up(kernel_gpa + image_size + (2 << 20), 2 << 20);
-    let initrd_end = initrd_start + initrd_bytes.len() as u64;
-    mem.write_bytes(initrd_start, &initrd_bytes)?;
+    let irf = std::fs::File::open(initrd_path)?;
+    let initrd_len = usize::try_from(irf.metadata()?.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "initrd exceeds addressable size"))?;
+    let initrd_min = kernel_gpa
+        .checked_add(image_size)
+        .and_then(|v| v.checked_add(2 << 20))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "initrd placement overflow"))?;
+    let initrd_start = checked_align_up(initrd_min, 2 << 20)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "initrd alignment overflow"))?;
+    let initrd_end = initrd_start
+        .checked_add(initrd_len as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "initrd address overflow"))?;
+    mem.read_from_file(initrd_start, &irf, 0, initrd_len)?;
     Ok((kernel_gpa, initrd_start, initrd_end))
 }
 

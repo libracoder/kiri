@@ -526,6 +526,10 @@ fn install(root: &Path, digest: &str, diff_id: &str, tmp: &Path, final_dir: &Pat
 }
 
 fn install_opts(root: &Path, digest: &str, diff_id: &str, tmp: &Path, final_dir: &Path, sync: bool) -> io::Result<()> {
+    // Sandbox microVMs unpack layers into ephemeral guest tmpfs with no data
+    // disk, so `syncfs` / `fsync` are pure overhead while `.done` markers still
+    // record verified `diff_id`s atomically.
+    let durable = sync && !(!super::transport::is_host_process() && super::agent::booted_as_box());
     if final_dir.is_dir() && marker(root, digest).is_ok_and(|m| m.is_file()) && recorded_diff_id(root, digest).as_deref() == Some(diff_id) {
         let _ = super::rmtree::remove_tree(tmp);
         return Ok(());
@@ -534,7 +538,7 @@ fn install_opts(root: &Path, digest: &str, diff_id: &str, tmp: &Path, final_dir:
         let _ = super::rmtree::remove_tree(tmp);
         return Ok(());
     }
-    if sync {
+    if durable {
         sync_fs(tmp)?;
     }
     super::selinux::ensure_ro_layer_label(tmp);
@@ -560,7 +564,9 @@ fn install_opts(root: &Path, digest: &str, diff_id: &str, tmp: &Path, final_dir:
         let mut f = fs::File::create(&tmp_mark)?;
         if sync {
             f.write_all(diff_id.as_bytes())?;
-            f.sync_all()?;
+            if durable {
+                f.sync_all()?;
+            }
         } else {
             // `install_opts(..., false)` runs in a forked `copy` child of the
             // single-threaded `kiri-init` agent: record the parent agent's PID
@@ -571,7 +577,7 @@ fn install_opts(root: &Path, digest: &str, diff_id: &str, tmp: &Path, final_dir:
         }
     }
     fs::rename(&tmp_mark, &mark)?;
-    if sync {
+    if durable {
         fs::File::open(root)?.sync_all()?;
     }
     Ok(())

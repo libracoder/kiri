@@ -442,6 +442,7 @@ pub fn serve(id: &str) -> io::Result<()> {
         ..Default::default()
     })?;
     let booted = t0.elapsed();
+    let timings = guest.timings;
     let use_microvm = guest.uses_microvm();
     #[cfg(target_os = "linux")]
     if !use_microvm
@@ -459,10 +460,16 @@ pub fn serve(id: &str) -> io::Result<()> {
     } else {
         info
     };
-    crate::run::ensure_layers(&mut guest, &store, &image)?;
+    let t_layers = Instant::now();
+    if use_microvm {
+        crate::run::send_image_layers_ephemeral(&mut guest, &store, &image)?;
+    } else {
+        crate::run::ensure_layers(&mut guest, &store, &image)?;
+    }
     for d in &info.layers {
         guest.send_layer(d, d, &super::store::blob_path(d)?)?;
     }
+    let layers_elapsed = t_layers.elapsed();
     let layers: Vec<String> = info
         .layers
         .iter()
@@ -664,8 +671,12 @@ pub fn serve(id: &str) -> io::Result<()> {
         std::fs::write(dir.join("free"), b"")?;
     }
     eprintln!(
-        "kiri box: {id} up: VM {:.0} ms, ready {:.0} ms",
+        "kiri box: {id} up: VM {:.1} ms (start {:.1}, kernel {:.1}, init {:.1}), layers {:.1} ms, ready {:.1} ms",
         booted.as_secs_f64() * 1e3,
+        timings.vm_started.as_secs_f64() * 1e3,
+        timings.kernel.as_secs_f64() * 1e3,
+        timings.init.as_secs_f64() * 1e3,
+        layers_elapsed.as_secs_f64() * 1e3,
         t0.elapsed().as_secs_f64() * 1e3
     );
 

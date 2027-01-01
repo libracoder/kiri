@@ -667,7 +667,8 @@ fn create(mut o: CreateOpts) -> io::Result<(BoxInfo, bool)> {
     }
 
     let conf = PoolConf::load();
-    let (info, pooled) = match pool::claim(&o.info)? {
+    let durable_claim = !o.secrets.is_empty() || !ca_hosts.is_empty();
+    let (info, pooled) = match pool::claim(&o.info, durable_claim)? {
         Some((_, info)) => {
             dir_guard.armed = false;
             (info, true)

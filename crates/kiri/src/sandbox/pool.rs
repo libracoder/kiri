@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::net;
 use super::wire::{
     BoxInfo, DEFAULT_CPUS, DEFAULT_IMAGE, DEFAULT_MEMORY_MIB, connect, now_secs, read_info, root,
-    write_info,
+    write_info, write_info_nosync,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -590,7 +590,11 @@ pub fn start_box(info: &BoxInfo) -> io::Result<(PathBuf, std::process::Child)> {
     // Preserve any existing `box.json` (e.g., policy edits made while stopped)
     // when restarting a stopped box; only write `box.json` for brand-new boxes.
     if !dir.join("box.json").exists() {
-        write_info(&dir, info)?;
+        if info.pooled {
+            write_info_nosync(&dir, info)?;
+        } else {
+            write_info(&dir, info)?;
+        }
     }
     let log = File::create(dir.join("log"))?;
     let mut cmd = serve_command(&std::env::current_exe()?, &info.id);
@@ -631,6 +635,7 @@ fn claim_in(
     root: &Path,
     want: &BoxInfo,
     want_iso: crate::guest::BoxIsolationWant,
+    durable: bool,
 ) -> io::Result<Option<(PathBuf, BoxInfo)>> {
     if !boot_plain(want) {
         return Ok(None);
@@ -715,16 +720,20 @@ fn claim_in(
             isolation: fresh_iso,
             ..want.clone()
         };
-        write_info(&dir, &mine)?;
+        if durable {
+            write_info(&dir, &mine)?;
+        } else {
+            write_info_nosync(&dir, &mine)?;
+        }
         let _ = std::fs::remove_file(&claimed_path);
         return Ok(Some((dir, mine)));
     }
     Ok(None)
 }
 
-pub fn claim(want: &BoxInfo) -> io::Result<Option<(PathBuf, BoxInfo)>> {
+pub fn claim(want: &BoxInfo, durable: bool) -> io::Result<Option<(PathBuf, BoxInfo)>> {
     let want_iso = crate::guest::requested_box_isolation_want()?;
-    claim_in(&root()?, want, want_iso)
+    claim_in(&root()?, want, want_iso, durable)
 }
 
 pub fn refill(conf: &PoolConf, stop: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
@@ -1204,7 +1213,7 @@ mod tests {
         };
         // Strict microvm request (KIRI_BOX_BACKEND=kvm) must NEVER claim a warm linux-namespace box.
         assert!(
-            claim_in(&root, &want, crate::guest::BoxIsolationWant::Exact("microvm"))
+            claim_in(&root, &want, crate::guest::BoxIsolationWant::Exact("microvm"), false)
                 .unwrap()
                 .is_none()
         );

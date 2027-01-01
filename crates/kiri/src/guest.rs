@@ -342,7 +342,7 @@ impl Guest {
             initrd: dir.join("initramfs.cpio"),
             initrd_fd: None,
             kubelet_root: None,
-            cmdline: Self::kernel_cmdline_for(opts, cfg!(target_arch = "x86_64")),
+            cmdline: Self::kernel_cmdline_for(opts, cfg!(target_arch = "x86_64"), true),
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
             disk: None,
@@ -421,10 +421,10 @@ impl Guest {
     /// The guest kernel's command line.
     #[cfg(target_os = "macos")]
     fn kernel_cmdline(opts: &BootOptions) -> String {
-        Self::kernel_cmdline_for(opts, cfg!(target_arch = "x86_64"))
+        Self::kernel_cmdline_for(opts, cfg!(target_arch = "x86_64"), false)
     }
 
-    fn kernel_cmdline_for(opts: &BootOptions, x86_64: bool) -> String {
+    fn kernel_cmdline_for(opts: &BootOptions, x86_64: bool, kvm_mmio: bool) -> String {
         // swiotlb=noforce: the VM's virtio devices address all of memory, so
         // the kernel's 64 MB bounce buffer would sit there unused.
         let mut cmdline = String::from("console=hvc0 rdinit=/init panic=-1 rcupdate.rcu_expedited=1 swiotlb=noforce");
@@ -435,6 +435,15 @@ impl Guest {
         // every clock read. The Mac's TSC is invariant (constant_tsc, nonstop_tsc).
         if x86_64 {
             cmdline.push_str(" tsc=reliable");
+            // Native Linux x86_64 KVM exposes devices purely via virtio-mmio
+            // (no PCI bus and, when serial console is off, no 8250 UARTs).
+            // Skip PCI/ISA probing to avoid unnecessary I/O-port VM exits.
+            if kvm_mmio {
+                cmdline.push_str(" pci=off");
+                if !opts.console && opts.console_log.is_none() {
+                    cmdline.push_str(" 8250.nr_uarts=0");
+                }
+            }
         }
         if !opts.console && opts.console_log.is_none() {
             cmdline.push_str(" quiet loglevel=0");
@@ -448,6 +457,9 @@ impl Guest {
         }
         if opts.sandbox {
             cmdline.push_str(" kiri.box dummy.numdummies=0");
+            if opts.share_dirs.is_empty() {
+                cmdline.push_str(" kiri.nomac");
+            }
         }
         cmdline
     }
@@ -1358,12 +1370,38 @@ mod tests {
     /// the word and would hand it to init.
     #[test]
     fn an_intel_guest_trusts_the_tsc() {
-        let intel = Guest::kernel_cmdline_for(&BootOptions::default(), true);
+        let intel = Guest::kernel_cmdline_for(&BootOptions::default(), true, false);
         assert!(intel.split(' ').any(|word| word == "tsc=reliable"), "{intel}");
+        assert!(!intel.split(' ').any(|word| word == "pci=off"), "macOS VZ needs PCI: {intel}");
         assert!(intel.starts_with("console=hvc0 rdinit=/init "), "{intel}");
 
-        let arm64 = Guest::kernel_cmdline_for(&BootOptions::default(), false);
+        let kvm_x86 = Guest::kernel_cmdline_for(&BootOptions { sandbox: true, ..Default::default() }, true, true);
+        assert!(kvm_x86.split(' ').any(|word| word == "pci=off"), "{kvm_x86}");
+        assert!(kvm_x86.split(' ').any(|word| word == "8250.nr_uarts=0"), "{kvm_x86}");
+        assert!(kvm_x86.split(' ').any(|word| word == "kiri.box"), "{kvm_x86}");
+        assert!(kvm_x86.split(' ').any(|word| word == "kiri.nomac"), "{kvm_x86}");
+
+        let kvm_with_console = Guest::kernel_cmdline_for(
+            &BootOptions {
+                sandbox: true,
+                console: true,
+                share_dirs: vec![kiri_vmm::ShareDir {
+                    name: "m0".into(),
+                    dir: PathBuf::from("/tmp"),
+                    read_only: true,
+                }],
+                ..Default::default()
+            },
+            true,
+            true,
+        );
+        assert!(kvm_with_console.split(' ').any(|word| word == "pci=off"), "{kvm_with_console}");
+        assert!(!kvm_with_console.split(' ').any(|word| word == "8250.nr_uarts=0"), "{kvm_with_console}");
+        assert!(!kvm_with_console.split(' ').any(|word| word == "kiri.nomac"), "{kvm_with_console}");
+
+        let arm64 = Guest::kernel_cmdline_for(&BootOptions::default(), false, false);
         assert!(!arm64.split(' ').any(|word| word == "tsc=reliable"), "{arm64}");
+        assert!(!arm64.split(' ').any(|word| word == "pci=off"), "{arm64}");
         assert!(arm64.starts_with("console=hvc0 rdinit=/init "), "{arm64}");
 
         #[cfg(target_os = "macos")]

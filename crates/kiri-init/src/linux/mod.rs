@@ -348,6 +348,7 @@ pub(crate) fn ensure_store_id(data_dir: &std::path::Path) -> io::Result<String> 
         id.push(HEX[(b & 0xf) as usize] as char);
     }
 
+    let box_vm = !transport::is_host_process() && agent::booted_as_box();
     let tmp = data_dir.join(format!("{STORE_ID_FILE}.tmp-{}-{}", std::process::id(), &id[..8]));
     let write_res = (|| -> io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
@@ -356,10 +357,14 @@ pub(crate) fn ensure_store_id(data_dir: &std::path::Path) -> io::Result<String> 
             .mode(0o600)
             .open(&tmp)?;
         f.write_all(id.as_bytes())?;
-        f.sync_all()?;
+        if !box_vm {
+            f.sync_all()?;
+        }
         drop(f);
         std::fs::rename(&tmp, &path)?;
-        File::open(data_dir)?.sync_all()?;
+        if !box_vm {
+            File::open(data_dir)?.sync_all()?;
+        }
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -472,10 +477,39 @@ fn cleanup_boot_fs_tools() {
     }
 }
 
+fn discard_boot_fs_tools_in_initramfs() {
+    for &src in BOOT_FS_TOOLS {
+        let _ = std::fs::remove_file(src);
+    }
+    for dir in ["/sbin", "/usr/lib", "/usr", "/lib"] {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Checks `/proc/cmdline` for `kiri.box` before `leave_initramfs()` moves the
+/// root to tmpfs. Linux's `unknown_bootoption()` drops dotted unknown tokens
+/// before constructing PID 1's `argv`, so mounting `/proc` briefly here avoids
+/// relying on `argv` without touching `agent::BOOTED_AS_BOX` prematurely.
+fn early_cmdline_has_box() -> bool {
+    sys::mkdir(c"/proc", 0o755);
+    if mount(c"proc", c"/proc", c"proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None).is_err() {
+        return false;
+    }
+    let is_box = std::fs::read_to_string("/proc/cmdline")
+        .map(|s| s.split_whitespace().any(|t| t == "kiri.box"))
+        .unwrap_or(false);
+    // SAFETY: `/proc` was just mounted in this single-threaded initramfs phase
+    // and `read_to_string` has already closed its file descriptor.
+    let _ = unsafe { libc::umount2(c"/proc".as_ptr(), 0) };
+    let _ = std::fs::remove_dir("/proc");
+    is_box
+}
+
 /// Re-roots PID 1 onto a tmpfs. The kernel refuses pivot_root while the
 /// current root is the initramfs, and containers need pivot_root (chroot
 /// alone can be escaped). This is what switch_root does for normal systems.
 fn leave_initramfs() -> io::Result<()> {
+    let is_box = early_cmdline_has_box();
     sys::mkdir(c"/root", 0o755);
     mount(c"root", c"/root", c"tmpfs", 0, Some(c"mode=0755"))?;
     // /lib/modules for containers that bind it (kind does); the kernel has
@@ -483,7 +517,13 @@ fn leave_initramfs() -> io::Result<()> {
     for d in [c"/root/dev", c"/root/proc", c"/root/sys", c"/root/run", c"/root/tmp", c"/root/etc", c"/root/var", c"/root/lib", c"/root/lib/modules"] {
         sys::mkdir(d, 0o755);
     }
-    stage_boot_fs_tools_into_root();
+    // Sandbox microVMs have no ext4 data disk, so unlink the ~3.5 MiB ext4 tools
+    // directly from initramfs instead of copying and deleting them via `/root`.
+    if is_box {
+        discard_boot_fs_tools_in_initramfs();
+    } else {
+        stage_boot_fs_tools_into_root();
+    }
     // Free the initramfs copy of this binary; the running image stays mapped.
     let _ = std::fs::remove_file("/init");
     // SAFETY: plain path syscalls with valid NUL-terminated strings.
@@ -1665,44 +1705,59 @@ fn delegated(own: &std::path::Path, pids: &[String]) -> bool {
 /// Mounts the data disk (or a tmpfs without one), creates the layer and
 /// container directories and the cgroup that all containers live under.
 fn data_dirs() -> io::Result<container::Paths> {
+    let box_vm = agent::booted_as_box();
     sys::mkdir(c"/var/lib", 0o755);
     sys::mkdir(c"/var/lib/kiri", 0o755);
-    if std::path::Path::new("/dev/vda").exists() {
-        match disk::prepare_before_mount(std::path::Path::new("/dev/vda")) {
-            Ok(Some(note)) => eprintln!("kiri-init: data disk: {note}"),
-            Ok(None) => {}
-            Err(e) => eprintln!("kiri-init: preparing data disk before mount: {e}"),
-        }
-    }
-    // noinit_itable: the disk is made with lazy inode tables; zeroing them in
-    // the background would only write gigabytes of zeros to the host.
-    let disk = mount(c"/dev/vda", c"/var/lib/kiri", c"ext4", libc::MS_NOATIME, Some(c"noinit_itable"));
-    if disk.is_ok() {
-        persist_fs_tools_to_disk();
-    }
-    cleanup_boot_fs_tools();
-    if let Err(ref e) = disk {
-        eprintln!("kiri-init: no data disk ({e}); keeping images in memory");
+    let has_vda = std::path::Path::new("/dev/vda").exists();
+    let disk = if box_vm && !has_vda {
+        cleanup_boot_fs_tools();
         mount(c"kiri", c"/var/lib/kiri", c"tmpfs", libc::MS_NOATIME, Some(c"mode=0755"))?;
+        Err(io::Error::from_raw_os_error(libc::ENOENT))
     } else {
-        if let Err(e) = disk::grow() {
-            eprintln!("kiri-init: ERROR growing data disk: {e}");
+        if has_vda {
+            match disk::prepare_before_mount(std::path::Path::new("/dev/vda")) {
+                Ok(Some(note)) => eprintln!("kiri-init: data disk: {note}"),
+                Ok(None) => {}
+                Err(e) => eprintln!("kiri-init: preparing data disk before mount: {e}"),
+            }
         }
-        if let Some(kind) = sys::detect_readonly_fs(std::path::Path::new(DATA)) {
-            return Err(sys::readonly_storage_error(kind));
+        // noinit_itable: the disk is made with lazy inode tables; zeroing them in
+        // the background would only write gigabytes of zeros to the host.
+        let disk = mount(c"/dev/vda", c"/var/lib/kiri", c"ext4", libc::MS_NOATIME, Some(c"noinit_itable"));
+        if disk.is_ok() {
+            persist_fs_tools_to_disk();
         }
-    }
-    // The Mac's filesystem over virtiofs, for bind mounts.
+        cleanup_boot_fs_tools();
+        if let Err(ref e) = disk {
+            eprintln!("kiri-init: no data disk ({e}); keeping images in memory");
+            mount(c"kiri", c"/var/lib/kiri", c"tmpfs", libc::MS_NOATIME, Some(c"mode=0755"))?;
+        } else {
+            if let Err(e) = disk::grow() {
+                eprintln!("kiri-init: ERROR growing data disk: {e}");
+            }
+            if let Some(kind) = sys::detect_readonly_fs(std::path::Path::new(DATA)) {
+                return Err(sys::readonly_storage_error(kind));
+            }
+        }
+        disk
+    };
+    // The Mac's filesystem over virtiofs, for bind mounts (skipped when a
+    // mountless sandbox passes `kiri.nomac`).
     sys::mkdir(c"/mnt", 0o755);
     sys::mkdir(c"/mnt/mac", 0o755);
-    if let Err(e) = mount(c"kiri-mac", c"/mnt/mac", c"virtiofs", libc::MS_NOATIME, None) {
-        eprintln!("kiri-init: no Mac file share ({e}); bind mounts of Mac paths will fail");
-    } else if let Err(e) = mac_readahead() {
-        eprintln!("kiri-init: keeping the Mac file share's default read-ahead ({e})");
+    if !(box_vm && agent::has_no_mac_share()) {
+        if let Err(e) = mount(c"kiri-mac", c"/mnt/mac", c"virtiofs", libc::MS_NOATIME, None) {
+            eprintln!("kiri-init: no Mac file share ({e}); bind mounts of Mac paths will fail");
+        } else if let Err(e) = mac_readahead() {
+            eprintln!("kiri-init: keeping the Mac file share's default read-ahead ({e})");
+        }
     }
     // An x86-64 guest (Intel Macs, WSL2) runs amd64 binaries natively.
+    // Sandbox microVMs never attach a Rosetta share.
     #[cfg(target_arch = "aarch64")]
-    rosetta();
+    if !box_vm {
+        rosetta();
+    }
     std::fs::create_dir_all(format!("{DATA}/volumes"))?;
     let root = PathBuf::from(DATA);
     let trash = root.join(".trash");

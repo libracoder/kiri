@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -274,6 +275,42 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Reads `len` bytes from `file` starting at `offset` directly into guest
+    /// physical memory at `gpa` via `pread(2)`, avoiding an intermediate heap
+    /// `Vec<u8>` and without constructing `&mut [u8]` from `&self`.
+    pub fn read_from_file(&self, gpa: u64, file: &std::fs::File, offset: u64, len: usize) -> io::Result<()> {
+        let dst = self
+            .gpa_to_ptr(gpa, len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("guest write out of bounds: {gpa:#x}+{len}")))?;
+        let fd = file.as_raw_fd();
+        let mut done = 0usize;
+        while done < len {
+            let cur_off = offset
+                .checked_add(done as u64)
+                .and_then(|v| libc::off_t::try_from(v).ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file offset overflow"))?;
+            let rem = len - done;
+            // SAFETY: `gpa_to_ptr(gpa, len)` verified `dst..dst + len` is inside
+            // guest RAM; writing directly via `pread` avoids creating `&mut [u8]`.
+            let n = unsafe { libc::pread(fd, dst.add(done).cast::<c_void>(), rem, cur_off) };
+            if n > 0 {
+                done += n as usize;
+            } else if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("short file read at offset {cur_off}: expected {len} bytes, got {done}"),
+                ));
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     pub fn read_bytes(&self, gpa: u64, out: &mut [u8]) -> io::Result<()> {
         let src = self
             .gpa_to_ptr(gpa, out.len())
@@ -460,6 +497,9 @@ fn gpa_to_offset_arch(gpa: u64, len: usize, ram_size: usize, x86_hole: bool) -> 
             usize::try_from(gpa).ok()
         } else if gpa >= X86_HIGH_MEM_BASE {
             let high_len = (ram_size as u64).saturating_sub(low_limit);
+            if high_len == 0 {
+                return None;
+            }
             let hi_off = gpa - X86_HIGH_MEM_BASE;
             let end = hi_off.checked_add(len_u64)?;
             if end > high_len {
@@ -601,8 +641,42 @@ mod tests {
         assert_eq!(gpa_to_offset_arch(0xd000_0000, 4, ram_4g, true), None);
         assert_eq!(gpa_to_offset_arch(X86_HIGH_MEM_BASE, 4096, ram_4g, true), Some(X86_LOW_MEM_LIMIT as usize));
         assert_eq!(gpa_to_offset_arch(X86_HIGH_MEM_BASE + (1 << 30), 4, ram_4g, true), None);
+        // Zero-length access at 4 GiB must fail when RAM <= 3 GiB (no high slot).
+        assert_eq!(gpa_to_offset_arch(X86_HIGH_MEM_BASE, 0, 1 << 30, true), None);
+        assert_eq!(gpa_to_offset_arch(X86_HIGH_MEM_BASE, 0, 3 << 30, true), None);
         // ARM64 uses single contiguous slot at 0x8000_0000.
         assert_eq!(kvm_regions_for(0x2_0000_0000, ram_4g, false), vec![(0, 0x8000_0000, 0x2_0000_0000, ram_4g as u64)]);
+    }
+
+    #[test]
+    fn read_from_file_enforces_bounds_eof_and_zero_length() {
+        let dir = std::env::temp_dir().join(format!("kiri-mem-read-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blob.bin");
+        let payload: Vec<u8> = (0u8..=255).cycle().take(8192).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+
+        let mem = GuestMemory::new_for_test(64 * 1024);
+        // Valid offset read into guest RAM.
+        mem.read_from_file(RAM_BASE + 4096, &f, 1024, 4096).unwrap();
+        let mut got = vec![0u8; 4096];
+        mem.read_bytes(RAM_BASE + 4096, &mut got).unwrap();
+        assert_eq!(got, &payload[1024..5120]);
+
+        // Zero-length read inside RAM succeeds cleanly.
+        mem.read_from_file(RAM_BASE, &f, 0, 0).unwrap();
+
+        // Short / truncated file returns UnexpectedEof.
+        let eof = mem.read_from_file(RAM_BASE, &f, 4096, 8192).unwrap_err();
+        assert_eq!(eof.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Out-of-bounds guest write returns InvalidInput.
+        let oob = mem.read_from_file(RAM_BASE + 64 * 1024 - 16, &f, 0, 32).unwrap_err();
+        assert_eq!(oob.kind(), io::ErrorKind::InvalidInput);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "macos")]

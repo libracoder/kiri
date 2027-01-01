@@ -103,13 +103,22 @@ fn leave(procs: &mut HashMap<libc::pid_t, Proc>, host_process: bool) {
     super::layers::stop_measuring();
 }
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static BOX_MODE: AtomicBool = AtomicBool::new(false);
+static BOOTED_AS_BOX: OnceLock<bool> = OnceLock::new();
+static NO_MAC_SHARE: OnceLock<bool> = OnceLock::new();
 
 /// Marks this `kiri-init` host process as running in isolated `--box` mode.
 pub(super) fn mark_box_mode() {
     BOX_MODE.store(true, Ordering::Release);
+}
+
+fn proc_cmdline_has(token: &str) -> bool {
+    std::fs::read_to_string("/proc/cmdline")
+        .map(|s| s.split_whitespace().any(|t| t == token))
+        .unwrap_or(false)
 }
 
 /// True when booted as a `kiri box` sandbox microVM (`kiri.box` on `/proc/cmdline`).
@@ -117,9 +126,13 @@ pub(super) fn mark_box_mode() {
 /// relays, SSH agent, GPU bridge, engine/containerd sockets, USB) and expose
 /// only the control vsock channel plus the loopback L7 egress proxy listener.
 pub(super) fn booted_as_box() -> bool {
-    std::fs::read_to_string("/proc/cmdline")
-        .map(|s| s.split_whitespace().any(|t| t == "kiri.box"))
-        .unwrap_or(false)
+    *BOOTED_AS_BOX.get_or_init(|| proc_cmdline_has("kiri.box"))
+}
+
+/// True when the host told a sandbox microVM it has no VirtioFS host shares
+/// (`kiri.nomac` on `/proc/cmdline`), so `kiri-init` can skip mounting `kiri-mac`.
+pub(super) fn has_no_mac_share() -> bool {
+    *NO_MAC_SHARE.get_or_init(|| proc_cmdline_has("kiri.nomac"))
 }
 
 /// True when running in `kiri box` sandbox mode (either `kiri.box` inside a

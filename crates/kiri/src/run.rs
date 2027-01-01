@@ -462,6 +462,31 @@ pub fn ensure_layers(guest: &mut Guest, store: &Store, image: &Image) -> io::Res
     ensure_layers_with(store, image, guest)
 }
 
+/// Streams every layer of `image` directly into a fresh ephemeral sandbox
+/// guest without probing `has_layer` or mutating/evicting the host image store.
+pub fn send_image_layers_ephemeral(guest: &mut Guest, store: &Store, image: &Image) -> io::Result<usize> {
+    send_image_layers_ephemeral_with(store, image, guest)
+}
+
+fn send_image_layers_ephemeral_with(
+    store: &Store,
+    image: &Image,
+    target: &mut impl LayerSync,
+) -> io::Result<usize> {
+    let _held = store.hold_image(image);
+    let diff_ids = store.checked_diff_ids(image)?;
+    let mut seen = std::collections::HashSet::with_capacity(image.layers.len());
+    let mut sent = 0;
+    for (layer, want) in image.layers.iter().zip(&diff_ids) {
+        let blob = store.verified_blob_path(&layer.digest)?;
+        if seen.insert((layer.digest.as_str(), want.as_str())) {
+            target.send_layer(&layer.digest, want, &blob)?;
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
 fn ensure_layers_with(
     store: &Store,
     image: &Image,
@@ -863,6 +888,40 @@ mod tests {
         // `diff_id: None`; succeeding `send_layer` promotes `.done`, marks `diff_id`,
         // and evicts the host blob. Once committed in `images.json`, a second call
         // skips `send_layer` (`sent == 0`).
+        // Ephemeral sandbox push must send directly without calling `has_layer`,
+        // deduplicate repeated identical `(digest, diff_id)` entries, avoid
+        // mutating `diff_id`, and never evict the host blob.
+        let dup_cfg = serde_json::json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [&diff, &diff]},
+        });
+        let mut dcw = store.ingest().unwrap();
+        dcw.write_all(&serde_json::to_vec(&dup_cfg).unwrap()).unwrap();
+        let (dup_cfg_digest, _) = dcw.finish().unwrap();
+        let dup_img = kiri_image::archive::from_config(
+            "raw-staging-dup:1".into(),
+            &dup_cfg_digest,
+            &dup_cfg,
+            vec![img.layers[0].clone(), img.layers[0].clone()],
+        );
+        let mut eph_target = StubTarget {
+            expected_digest: layer_digest.clone(),
+            expected_diff: diff.clone(),
+            unpacked_len: tar.len() as u64,
+            fail_send: false,
+            panic_on_send: false,
+            has_calls: 0,
+            sent_calls: 0,
+        };
+        let eph_sent = super::send_image_layers_ephemeral_with(&store, &dup_img, &mut eph_target).unwrap();
+        assert_eq!(eph_sent, 1);
+        assert_eq!(eph_target.has_calls, 0);
+        assert_eq!(eph_target.sent_calls, 1);
+        assert!(store.blob_path(&layer_digest).unwrap().is_file(), "ephemeral push must not evict host blob");
+        assert_eq!(store.find("raw-staging:1").unwrap().unwrap().layers[0].diff_id, None);
+
         let mut fail_target = StubTarget {
             expected_digest: layer_digest.clone(),
             expected_diff: diff.clone(),

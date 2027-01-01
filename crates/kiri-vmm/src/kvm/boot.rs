@@ -8,7 +8,9 @@
 
 #![allow(dead_code)]
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 
 use crate::hvf::mem::{GuestMemory, X86_HIGH_MEM_BASE, X86_LOW_MEM_LIMIT};
 
@@ -57,6 +59,16 @@ pub const fn align_up(v: u64, align: u64) -> u64 {
     (v + align - 1) & !(align - 1)
 }
 
+pub const fn checked_align_up(v: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        return Some(v);
+    }
+    match v.checked_add(align - 1) {
+        Some(sum) => Some(sum & !(align - 1)),
+        None => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct X86VirtioMmioSpec {
     pub base: u64,
@@ -102,9 +114,16 @@ pub struct BzImageHeader {
     pub init_size: u64,
 }
 
-/// Validates and parses an x86_64 Linux `bzImage` header (protocol >= 2.06).
+/// Validates and parses an x86_64 Linux `bzImage` header (protocol >= 2.06)
+/// from the full image slice.
 pub fn parse_bzimage_header(kernel: &[u8]) -> io::Result<BzImageHeader> {
-    if kernel.len() < 0x268 {
+    parse_bzimage_header_with_len(kernel, kernel.len())
+}
+
+/// Validates and parses an x86_64 Linux `bzImage` header (protocol >= 2.06)
+/// from at least the first `0x268` bytes plus the total file length.
+pub fn parse_bzimage_header_with_len(kernel: &[u8], total_len: usize) -> io::Result<BzImageHeader> {
+    if kernel.len() < 0x268 || total_len < 0x268 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "x86_64 bzImage too small"));
     }
     if &kernel[0x202..0x206] != b"HdrS" {
@@ -122,7 +141,7 @@ pub fn parse_bzimage_header(kernel: &[u8]) -> io::Result<BzImageHeader> {
         n => n as usize,
     };
     let payload_offset = (setup_sects + 1) * 512;
-    if payload_offset >= kernel.len() {
+    if payload_offset >= total_len {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bzImage setup_sects exceeds file length"));
     }
     let initrd_addr_max = match u32::from_le_bytes(kernel[0x22c..0x230].try_into().unwrap()) {
@@ -140,10 +159,11 @@ pub fn parse_bzimage_header(kernel: &[u8]) -> io::Result<BzImageHeader> {
     } else {
         X86_KERNEL_LOAD_ADDR
     };
+    let payload_len = (total_len - payload_offset) as u64;
     let init_size = if boot_protocol >= 0x020a {
         u32::from_le_bytes(kernel[0x260..0x264].try_into().unwrap()) as u64
     } else {
-        (kernel.len() - payload_offset) as u64 * 3
+        payload_len.saturating_mul(3)
     };
     Ok(BzImageHeader {
         setup_sects,
@@ -154,7 +174,7 @@ pub fn parse_bzimage_header(kernel: &[u8]) -> io::Result<BzImageHeader> {
         initrd_addr_max,
         cmdline_size,
         pref_address: if pref_address == 0 { X86_KERNEL_LOAD_ADDR } else { pref_address },
-        init_size: init_size.max((kernel.len() - payload_offset) as u64),
+        init_size: init_size.max(payload_len),
     })
 }
 
@@ -395,6 +415,51 @@ pub fn write_x86_long_mode_tables(mem: &GuestMemory) -> io::Result<()> {
     Ok(())
 }
 
+fn finish_x86_64_linux(
+    mem: &GuestMemory,
+    hdr: &BzImageHeader,
+    kernel_header: &[u8],
+    initrd_addr: u64,
+    initrd_len: u64,
+    cmdline: &str,
+    cpus: usize,
+    virtio_slots: &[X86VirtioMmioSpec],
+) -> io::Result<(u64, u64)> {
+    let full_cmdline = build_x86_cmdline(cmdline, virtio_slots);
+    let mut cmd_bytes = full_cmdline.into_bytes();
+    let max_cmdline = if hdr.cmdline_size > 0 {
+        hdr.cmdline_size.min(X86_CMDLINE_MAX)
+    } else {
+        X86_CMDLINE_MAX
+    };
+    if cmd_bytes.len() + 1 > max_cmdline {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("kernel cmdline ({} bytes) exceeds limit ({max_cmdline} bytes)", cmd_bytes.len() + 1),
+        ));
+    }
+    cmd_bytes.push(0);
+    mem.write_bytes(X86_CMDLINE_ADDR, &cmd_bytes)?;
+
+    let zp = build_x86_boot_params(kernel_header, initrd_addr, initrd_len, mem.size() as u64)?;
+    mem.write_bytes(X86_ZERO_PAGE_ADDR, &zp)?;
+
+    let irqs: Vec<u32> = virtio_slots.iter().map(|s| s.gsi).collect();
+    let (mpf, mpc) = build_x86_mptable_parts(X86_MPTABLE_CFG_ADDR, cpus, &irqs);
+    if mpc.len() > X86_MPTABLE_CFG_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("x86_64 MPTable ({} bytes) exceeds {X86_MPTABLE_CFG_MAX}-byte EBDA slot", mpc.len()),
+        ));
+    }
+    mem.write_bytes(X86_MPTABLE_CFG_ADDR, &mpc)?;
+    mem.write_bytes(X86_MPTABLE_FP_ADDR, &mpf)?;
+
+    write_x86_long_mode_tables(mem)?;
+
+    Ok((X86_KERNEL_LOAD_ADDR + X86_STARTUP_64_OFFSET, X86_ZERO_PAGE_ADDR))
+}
+
 /// Loads an x86_64 Linux `bzImage`, initramfs, cmdline, boot_params, MPTable,
 /// and 64-bit long-mode tables into `mem`. Returns `(entry_rip, zero_page_rsi)`.
 pub fn load_x86_64_linux(
@@ -412,44 +477,38 @@ pub fn load_x86_64_linux(
     let initrd_addr = compute_x86_initrd_addr(&hdr, X86_KERNEL_LOAD_ADDR, initrd_bytes.len() as u64, mem.size() as u64)?;
     mem.write_bytes(initrd_addr, initrd_bytes)?;
 
-    let full_cmdline = build_x86_cmdline(cmdline, virtio_slots);
-    let mut cmd_bytes = full_cmdline.into_bytes();
-    let max_cmdline = if hdr.cmdline_size > 0 {
-        hdr.cmdline_size.min(X86_CMDLINE_MAX)
-    } else {
-        X86_CMDLINE_MAX
-    };
-    if cmd_bytes.len() + 1 > max_cmdline {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("kernel cmdline ({} bytes) exceeds limit ({max_cmdline} bytes)", cmd_bytes.len() + 1),
-        ));
-    }
-    cmd_bytes.push(0);
-    mem.write_bytes(X86_CMDLINE_ADDR, &cmd_bytes)?;
+    finish_x86_64_linux(mem, &hdr, kernel_bytes, initrd_addr, initrd_bytes.len() as u64, cmdline, cpus, virtio_slots)
+}
 
-    let zp = build_x86_boot_params(
-        kernel_bytes,
-        initrd_addr,
-        initrd_bytes.len() as u64,
-        mem.size() as u64,
-    )?;
-    mem.write_bytes(X86_ZERO_PAGE_ADDR, &zp)?;
+/// Loads an x86_64 Linux `bzImage` and initramfs directly from disk into `mem`
+/// without allocating intermediate heap `Vec<u8>` buffers.
+pub fn load_x86_64_linux_files(
+    mem: &GuestMemory,
+    kernel_path: &Path,
+    initrd_path: &Path,
+    cmdline: &str,
+    cpus: usize,
+    virtio_slots: &[X86VirtioMmioSpec],
+) -> io::Result<(u64, u64)> {
+    let mut kf = File::open(kernel_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("reading guest kernel {}: {e}", kernel_path.display())))?;
+    let klen = usize::try_from(kf.metadata()?.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "guest kernel exceeds addressable size"))?;
+    let hdr_len = klen.min(0x290);
+    let mut hdr_buf = [0u8; 0x290];
+    kf.read_exact(&mut hdr_buf[..hdr_len])?;
+    let hdr = parse_bzimage_header_with_len(&hdr_buf[..hdr_len], klen)?;
+    let payload_len = klen - hdr.payload_offset;
+    mem.read_from_file(X86_KERNEL_LOAD_ADDR, &kf, hdr.payload_offset as u64, payload_len)?;
 
-    let irqs: Vec<u32> = virtio_slots.iter().map(|s| s.gsi).collect();
-    let (mpf, mpc) = build_x86_mptable_parts(X86_MPTABLE_CFG_ADDR, cpus, &irqs);
-    if mpc.len() > X86_MPTABLE_CFG_MAX {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("x86_64 MPTable ({} bytes) exceeds {X86_MPTABLE_CFG_MAX}-byte EBDA slot", mpc.len()),
-        ));
-    }
-    mem.write_bytes(X86_MPTABLE_CFG_ADDR, &mpc)?;
-    mem.write_bytes(X86_MPTABLE_FP_ADDR, &mpf)?;
+    let irf = File::open(initrd_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("reading guest initrd {}: {e}", initrd_path.display())))?;
+    let initrd_len = usize::try_from(irf.metadata()?.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "guest initrd exceeds addressable size"))?;
+    let initrd_addr = compute_x86_initrd_addr(&hdr, X86_KERNEL_LOAD_ADDR, initrd_len as u64, mem.size() as u64)?;
+    mem.read_from_file(initrd_addr, &irf, 0, initrd_len)?;
 
-    write_x86_long_mode_tables(mem)?;
-
-    Ok((X86_KERNEL_LOAD_ADDR + X86_STARTUP_64_OFFSET, X86_ZERO_PAGE_ADDR))
+    finish_x86_64_linux(mem, &hdr, &hdr_buf[..hdr_len], initrd_addr, initrd_len as u64, cmdline, cpus, virtio_slots)
 }
 
 /// Computes the ARM64 KVM `KVM_CREATE_VM` IPA width argument from guest RAM
@@ -483,24 +542,41 @@ pub fn compute_arm64_ipa_bits(ram_bytes: u64, ipa_cap: i32) -> io::Result<u64> {
 /// when `image_size == 0`, a zero `text_offset` defaults to `0x8_0000`; when
 /// `image_size != 0`, `text_offset == 0` is valid and stays 2 MiB aligned at `ARM64_RAM_BASE`.
 pub fn compute_aarch64_kernel_gpa(kernel_bytes: &[u8]) -> io::Result<(u64, u64)> {
-    if kernel_bytes.len() < 64 {
+    compute_aarch64_kernel_gpa_with_len(kernel_bytes, kernel_bytes.len() as u64)
+}
+
+pub fn compute_aarch64_kernel_gpa_with_len(kernel_header: &[u8], total_len: u64) -> io::Result<(u64, u64)> {
+    if kernel_header.len() < 64 || total_len < 64 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "ARM64 kernel Image too small"));
     }
-    if &kernel_bytes[0x38..0x3c] != b"ARM\x64" {
+    if &kernel_header[0x38..0x3c] != b"ARM\x64" {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "kernel is not an ARM64 Linux Image (missing ARMd magic)"));
     }
-    let raw_text_offset = u64::from_le_bytes(kernel_bytes[8..16].try_into().unwrap());
-    let raw_image_size = u64::from_le_bytes(kernel_bytes[16..24].try_into().unwrap());
+    let raw_text_offset = u64::from_le_bytes(kernel_header[8..16].try_into().unwrap());
+    let raw_image_size = u64::from_le_bytes(kernel_header[16..24].try_into().unwrap());
     let text_offset = if raw_image_size == 0 && raw_text_offset == 0 {
         0x8_0000
     } else {
         raw_text_offset
     };
-    let image_size = raw_image_size.max(kernel_bytes.len() as u64);
+    let image_size = raw_image_size.max(total_len);
     let kernel_gpa = ARM64_RAM_BASE
         .checked_add(text_offset)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ARM64 kernel text_offset overflow"))?;
     Ok((kernel_gpa, image_size))
+}
+
+fn compute_aarch64_initrd_range(kernel_gpa: u64, image_size: u64, initrd_len: u64) -> io::Result<(u64, u64)> {
+    let initrd_min = kernel_gpa
+        .checked_add(image_size)
+        .and_then(|v| v.checked_add(2 << 20))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ARM64 initrd placement overflow"))?;
+    let initrd_start = checked_align_up(initrd_min, 2 << 20)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ARM64 initrd alignment overflow"))?;
+    let initrd_end = initrd_start
+        .checked_add(initrd_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "initrd address overflow"))?;
+    Ok((initrd_start, initrd_end))
 }
 
 /// Loads an ARM64 Linux `Image` and initramfs into `mem` above `ARM64_RAM_BASE`.
@@ -513,11 +589,36 @@ pub fn load_aarch64_linux(
     let (kernel_gpa, image_size) = compute_aarch64_kernel_gpa(kernel_bytes)?;
     mem.write_bytes(kernel_gpa, kernel_bytes)?;
 
-    let initrd_start = align_up(kernel_gpa + image_size + (2 << 20), 2 << 20);
-    let initrd_end = initrd_start
-        .checked_add(initrd_bytes.len() as u64)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "initrd address overflow"))?;
+    let (initrd_start, initrd_end) = compute_aarch64_initrd_range(kernel_gpa, image_size, initrd_bytes.len() as u64)?;
     mem.write_bytes(initrd_start, initrd_bytes)?;
+    Ok((kernel_gpa, initrd_start, initrd_end))
+}
+
+/// Loads an ARM64 Linux `Image` and initramfs directly from disk into `mem`
+/// without allocating intermediate heap `Vec<u8>` buffers.
+pub fn load_aarch64_linux_files(
+    mem: &GuestMemory,
+    kernel_path: &Path,
+    initrd_path: &Path,
+) -> io::Result<(u64, u64, u64)> {
+    let mut kf = File::open(kernel_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("reading guest kernel {}: {e}", kernel_path.display())))?;
+    let klen = usize::try_from(kf.metadata()?.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "guest kernel exceeds addressable size"))?;
+    if klen < 64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ARM64 kernel Image too small"));
+    }
+    let mut hdr = [0u8; 64];
+    kf.read_exact(&mut hdr)?;
+    let (kernel_gpa, image_size) = compute_aarch64_kernel_gpa_with_len(&hdr, klen as u64)?;
+    mem.read_from_file(kernel_gpa, &kf, 0, klen)?;
+
+    let irf = File::open(initrd_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("reading guest initrd {}: {e}", initrd_path.display())))?;
+    let initrd_len = usize::try_from(irf.metadata()?.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "guest initrd exceeds addressable size"))?;
+    let (initrd_start, initrd_end) = compute_aarch64_initrd_range(kernel_gpa, image_size, initrd_len as u64)?;
+    mem.read_from_file(initrd_start, &irf, 0, initrd_len)?;
     Ok((kernel_gpa, initrd_start, initrd_end))
 }
 
@@ -648,5 +749,71 @@ mod tests {
             compute_arm64_ipa_bits(63 << 30, 36).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn direct_file_loaders_match_slice_loaders_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!("kiri-boot-files-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // ARM64 direct file loader parity (works on macOS + Linux test hosts where ARM64_RAM_BASE is active).
+        let mut arm_img = vec![0u8; 4096];
+        arm_img[16..24].copy_from_slice(&(2u64 << 20).to_le_bytes());
+        arm_img[0x38..0x3c].copy_from_slice(b"ARM\x64");
+        arm_img[64..128].fill(0x5a);
+        let initrd = vec![0xa5u8; 2048];
+        let kpath = dir.join("Image");
+        let ipath = dir.join("initramfs.cpio");
+        std::fs::write(&kpath, &arm_img).unwrap();
+        std::fs::write(&ipath, &initrd).unwrap();
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mem_a = GuestMemory::new_for_test(32 << 20);
+            let mem_b = GuestMemory::new_for_test(32 << 20);
+            let a = load_aarch64_linux(&mem_a, &arm_img, &initrd).unwrap();
+            let b = load_aarch64_linux_files(&mem_b, &kpath, &ipath).unwrap();
+            assert_eq!(a, b);
+            let mut got_k = vec![0u8; arm_img.len()];
+            mem_b.read_bytes(b.0, &mut got_k).unwrap();
+            assert_eq!(got_k, arm_img);
+            let mut got_i = vec![0u8; initrd.len()];
+            mem_b.read_bytes(b.1, &mut got_i).unwrap();
+            assert_eq!(got_i, initrd);
+        }
+
+        // x86_64 header-with-len parser parity against full-slice parser + checked placement overflow.
+        let bz = synthetic_bzimage(4, &[0x90; 1024]);
+        let full = parse_bzimage_header(&bz).unwrap();
+        let prefix = parse_bzimage_header_with_len(&bz[..0x290], bz.len()).unwrap();
+        assert_eq!(full, prefix);
+        assert_eq!(checked_align_up(u64::MAX, 2 << 20), None);
+        assert!(compute_aarch64_initrd_range(ARM64_RAM_BASE, u64::MAX - 4096, 1024).is_err());
+        assert!(compute_aarch64_initrd_range(ARM64_RAM_BASE, 4096, u64::MAX).is_err());
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let bz_path = dir.join("bzImage");
+            std::fs::write(&bz_path, &bz).unwrap();
+            let slots = [X86VirtioMmioSpec { base: X86_VIRTIO_MMIO_BASE, size: X86_VIRTIO_MMIO_STRIDE, gsi: 5 }];
+            let mem_a = GuestMemory::new_for_test(64 << 20);
+            let mem_b = GuestMemory::new_for_test(64 << 20);
+            let a = load_x86_64_linux(&mem_a, &bz, &initrd, "console=hvc0 pci=off", 2, &slots).unwrap();
+            let b = load_x86_64_linux_files(&mem_b, &bz_path, &ipath, "console=hvc0 pci=off", 2, &slots).unwrap();
+            assert_eq!(a, b);
+            let mut got_a = vec![0u8; 1024];
+            let mut got_b = vec![0u8; 1024];
+            mem_a.read_bytes(X86_KERNEL_LOAD_ADDR, &mut got_a).unwrap();
+            mem_b.read_bytes(X86_KERNEL_LOAD_ADDR, &mut got_b).unwrap();
+            assert_eq!(got_a, got_b);
+            let mut zp_a = [0u8; 4096];
+            let mut zp_b = [0u8; 4096];
+            mem_a.read_bytes(X86_ZERO_PAGE_ADDR, &mut zp_a).unwrap();
+            mem_b.read_bytes(X86_ZERO_PAGE_ADDR, &mut zp_b).unwrap();
+            assert_eq!(zp_a, zp_b);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

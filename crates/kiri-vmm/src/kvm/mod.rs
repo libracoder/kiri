@@ -524,19 +524,12 @@ mod vm {
                 None => None,
             };
 
-            let kernel_bytes = std::fs::read(&cfg.kernel).map_err(|e| {
-                io::Error::new(e.kind(), format!("reading guest kernel {}: {e}", cfg.kernel.display()))
-            })?;
-            let initrd_bytes = std::fs::read(&cfg.initrd).map_err(|e| {
-                io::Error::new(e.kind(), format!("reading guest initrd {}: {e}", cfg.initrd.display()))
-            })?;
-
             #[cfg(target_arch = "x86_64")]
             let vcpu_fds = {
-                let (entry_rip, zero_page_rsi) = super::boot::load_x86_64_linux(
+                let (entry_rip, zero_page_rsi) = super::boot::load_x86_64_linux_files(
                     &mem,
-                    &kernel_bytes,
-                    &initrd_bytes,
+                    &cfg.kernel,
+                    &cfg.initrd,
                     &cfg.cmdline,
                     cpus,
                     &x86_slots,
@@ -547,7 +540,7 @@ mod vm {
             #[cfg(target_arch = "aarch64")]
             let (vcpu_fds, gic) = {
                 let (kernel_gpa, initrd_start, initrd_end) =
-                    super::boot::load_aarch64_linux(&mem, &kernel_bytes, &initrd_bytes)?;
+                    super::boot::load_aarch64_linux_files(&mem, &cfg.kernel, &cfg.initrd)?;
                 // Create vCPUs + vGIC first so the FDT matches the actual GIC version (v3 vs v2).
                 let (vcpus, gic) = super::arch::aarch64::create_vcpus_and_vgic(&vm_fd, cpus)?;
                 let gic_v2 = (!gic.is_v3).then_some((gic.gicc_base, gic.gicc_size));

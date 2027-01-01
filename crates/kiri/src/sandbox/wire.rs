@@ -190,7 +190,15 @@ pub fn read_info(dir: &Path) -> io::Result<BoxInfo> {
 /// Replaces `box.json` atomically using a unique temporary file under `dir/info.lock`.
 pub fn write_info(dir: &Path, info: &BoxInfo) -> io::Result<()> {
     let _lock = lock_info(dir)?;
-    write_info_unlocked(dir, info)
+    write_info_unlocked(dir, info, true)
+}
+
+/// Replaces `box.json` atomically via temp-file + rename under `dir/info.lock`
+/// without `fsync`, for ephemeral runtime/pool metadata that cannot survive a
+/// host power loss anyway.
+pub fn write_info_nosync(dir: &Path, info: &BoxInfo) -> io::Result<()> {
+    let _lock = lock_info(dir)?;
+    write_info_unlocked(dir, info, false)
 }
 
 /// Serialized read-modify-write of `box.json` under an exclusive `flock` on
@@ -203,7 +211,7 @@ where
     let _lock = lock_info(dir)?;
     let mut info = read_info(dir)?;
     let out = f(&mut info)?;
-    write_info_unlocked(dir, &info)?;
+    write_info_unlocked(dir, &info, true)?;
     Ok((info, out))
 }
 
@@ -221,7 +229,7 @@ fn lock_info(dir: &Path) -> io::Result<std::fs::File> {
     Ok(lock)
 }
 
-fn write_info_unlocked(dir: &Path, info: &BoxInfo) -> io::Result<()> {
+fn write_info_unlocked(dir: &Path, info: &BoxInfo, sync: bool) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!("box.json.tmp.{}.{seq}", std::process::id()));
@@ -230,9 +238,15 @@ fn write_info_unlocked(dir: &Path, info: &BoxInfo) -> io::Result<()> {
         .write(true)
         .open(&tmp)?;
     f.write_all(&serde_json::to_vec_pretty(info).map_err(io::Error::other)?)?;
-    f.sync_all()?;
+    if sync {
+        f.sync_all()?;
+    }
     drop(f);
-    std::fs::rename(&tmp, dir.join("box.json"))
+    std::fs::rename(&tmp, dir.join("box.json"))?;
+    if sync {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub fn connect(dir: &Path) -> io::Result<UnixStream> {
