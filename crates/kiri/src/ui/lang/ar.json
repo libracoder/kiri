@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "تُفتح الصفوف في صفحة كاملة",
   "Interactive shell in {name}.": "صدفة تفاعلية في {name}.",
   "Shell exited": "انتهت الصدفة",
-  "Reconnect": "إعادة الاتصال"
+  "Reconnect": "إعادة الاتصال",
+  "Container domains": "نطاقات الحاويات",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "أوقفه لإيقاف موجّهات HTTP وHTTPS وترك المنفذين {http} و{https} متاحين للتطبيقات الأخرى.",
+  "Off: ports {http} and {https} are free for other apps.": "متوقف: المنفذان {http} و{https} متاحان للتطبيقات الأخرى."
 }

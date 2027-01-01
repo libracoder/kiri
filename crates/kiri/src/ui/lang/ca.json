@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Les files s'obren en una pàgina completa",
   "Interactive shell in {name}.": "Intèrpret d'ordres interactiu a {name}.",
   "Shell exited": "La sessió ha acabat",
-  "Reconnect": "Torna a connectar"
+  "Reconnect": "Torna a connectar",
+  "Container domains": "Dominis de contenidors",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Desactiva-ho per aturar els encaminadors HTTP i HTTPS i deixar lliures els ports {http} i {https} per a altres aplicacions.",
+  "Off: ports {http} and {https} are free for other apps.": "Desactivat: els ports {http} i {https} són lliures per a altres aplicacions."
 }

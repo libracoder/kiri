@@ -1706,17 +1706,31 @@ fn forge_update() {
 }
 
 /// Settings → Domains: reads (or moves, then reads) the routers' ports.
+/// Serialized so a background read can never emit an older snapshot after a
+/// newer save. The read uses `get_background` so periodic UI refreshes never
+/// reset the daemon's 60-second idle VM sleep timer.
 fn router_ports(set: Option<serde_json::Value>) {
+    static IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = IO.lock().unwrap_or_else(|e| e.into_inner());
+    let saved = set.is_some();
     if let Some(body) = set {
+        let toggle_only = body.get("enabled").is_some() && body.get("http").is_none() && body.get("https").is_none();
+        let msg = if toggle_only { tr("Saved") } else { tr("Ports changed") };
         match client::request("POST", "/kiri/domains", Some(&body)) {
-            Ok(r) if r.ok() => emit(notice("ok", &tr("Ports changed"))),
+            Ok(r) if r.ok() => emit(notice("ok", &msg)),
             Ok(r) => emit(notice("error", &trf("Could not change the ports: {error}", &[("error", &r.error())]))),
             Err(e) => emit(notice("error", &trf("Could not change the ports: {error}", &[("error", &e)]))),
         }
     }
-    let mut v = client::get("/kiri/domains").unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
-    v["type"] = "routerports".into();
+    let mut v = router_ports_fetch();
+    v["saved"] = saved.into();
     emit(v.to_string());
+}
+
+fn router_ports_fetch() -> serde_json::Value {
+    let mut v = client::get_background("/kiri/domains").unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}));
+    v["type"] = "routerports".into();
+    v
 }
 
 /// Settings -> GPU: reads (or updates, then reads) GPU passthrough and bridge state.
@@ -3197,6 +3211,43 @@ mod tests {
             Some(format!("http://{long_host}.kiri.localhost").as_str()),
         );
         assert_eq!(local_url_with(&long_c, "kiri.localhost", true, Some(&rp(80, true, false, 443, true, true))), None);
+    }
+
+    #[test]
+    fn router_ports_fetch_sends_background_header() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        const CHILD: &str = "KIRI_TEST_RP_BG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let sock = std::env::temp_dir().join(format!("kiri-rp-bg-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).unwrap();
+            let srv = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = r#"{"enabled":true,"http":{"port":80,"running":true,"serving":true},"https":{"port":443,"running":true,"serving":true}}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+                req
+            });
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ui::tests::router_ports_fetch_sends_background_header"])
+                .env(CHILD, "1")
+                .env("KIRI_SOCKET", &sock)
+                .output()
+                .unwrap();
+            let req = srv.join().unwrap();
+            let _ = std::fs::remove_file(&sock);
+            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(req.contains("GET /kiri/domains HTTP/1.1"), "{req}");
+            assert!(req.to_ascii_lowercase().contains("x-kiri-background: 1"), "missing background header: {req}");
+            return;
+        }
+        let v = super::router_ports_fetch();
+        assert_eq!(v["type"], "routerports");
+        assert_eq!(v["enabled"], true);
     }
 
     /// Stop on a stopped container, or Start on a running one (a second

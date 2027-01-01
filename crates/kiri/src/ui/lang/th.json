@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "แถวเปิดแบบเต็มหน้า",
   "Interactive shell in {name}.": "เชลล์แบบโต้ตอบใน {name}",
   "Shell exited": "เชลล์จบการทำงานแล้ว",
-  "Reconnect": "เชื่อมต่อใหม่"
+  "Reconnect": "เชื่อมต่อใหม่",
+  "Container domains": "โดเมนของคอนเทนเนอร์",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "ปิดเพื่อหยุดเราเตอร์ HTTP และ HTTPS และปล่อยพอร์ต {http} และ {https} ให้แอปอื่นใช้งาน",
+  "Off: ports {http} and {https} are free for other apps.": "ปิดอยู่: พอร์ต {http} และ {https} ว่างสำหรับแอปอื่น"
 }

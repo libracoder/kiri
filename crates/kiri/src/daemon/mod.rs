@@ -494,17 +494,28 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     // so `systemctl restart kiri` / `journalctl -u kiri` shows what is in use.
     proxy::log_startup();
     // Kiri Dev leaves *.kiri.local and ports 80 and 443 to the installed
-    // Kiri, unless given ports of its own (Settings → Domains, or
-    // KIRI_HTTP_PORT and KIRI_HTTPS_PORT).
-    let routers = !crate::flavor::dev() || domains::own_ports();
-    if crate::flavor::dev() {
-        if !routers {
-            diag::info!(format!("{}: container domains off (ports in Settings → Domains turn them on)", crate::flavor::APP));
-        }
-    } else if let Err(e) = dns::start() {
+    // Kiri, unless given ports of its own. Kubernetes node mode (`node = true`
+    // in /etc/kiri/cri.toml) also leaves 80 and 443 free by default for
+    // hostNetwork ingress, and `kiri domains off` turns them off on any host.
+    #[cfg(target_os = "linux")]
+    let is_node = crate::node::node_mode();
+    #[cfg(not(target_os = "linux"))]
+    let is_node = false;
+    let routers = domains::start_enabled();
+    if !crate::flavor::dev() && (!is_node || routers)
+        && let Err(e) = dns::start()
+    {
         diag::warn!("*.kiri.local off", error = e);
     }
-    if routers {
+    if !routers {
+        if crate::flavor::dev() {
+            diag::info!(format!("{}: container domains off (ports in Settings → Domains turn them on)", crate::flavor::APP));
+        } else if is_node {
+            diag::info!("node mode: container domains off (ports 80 and 443 left free; `kiri domains on` turns them on)");
+        } else {
+            diag::info!("container domains off (`kiri domains on` turns them on)");
+        }
+    } else {
         match domains::start_tls(engine.clone()) {
             Ok(port) => diag::info!("HTTPS for container domains", port = port, trusted = tls::trusted()),
             Err(e) => diag::warn!("HTTPS for container domains off", error = e),

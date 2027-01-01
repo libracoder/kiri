@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Rreshtat hapen në një faqe të plotë",
   "Interactive shell in {name}.": "Shell interaktiv në {name}.",
   "Shell exited": "Shell-i u mbyll",
-  "Reconnect": "Rilidhu"
+  "Reconnect": "Rilidhu",
+  "Container domains": "Domenet e kontejnerëve",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Fike për të ndalur ruterat HTTP dhe HTTPS dhe për t'i lënë portat {http} dhe {https} të lira për aplikacione të tjera.",
+  "Off: ports {http} and {https} are free for other apps.": "Fikur: portat {http} dhe {https} janë të lira për aplikacione të tjera."
 }

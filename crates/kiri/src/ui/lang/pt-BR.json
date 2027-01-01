@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "As linhas abrem em página inteira",
   "Interactive shell in {name}.": "Shell interativo em {name}.",
   "Shell exited": "O shell foi encerrado",
-  "Reconnect": "Reconectar"
+  "Reconnect": "Reconectar",
+  "Container domains": "Domínios de contêineres",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Desative para parar os roteadores HTTP e HTTPS e deixar as portas {http} e {https} livres para outros apps.",
+  "Off: ports {http} and {https} are free for other apps.": "Desativado: as portas {http} e {https} estão livres para outros apps."
 }

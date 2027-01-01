@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "ردیف‌ها در صفحهٔ کامل باز می‌شوند",
   "Interactive shell in {name}.": "پوسته تعاملی در {name}.",
   "Shell exited": "پوسته بسته شد",
-  "Reconnect": "اتصال دوباره"
+  "Reconnect": "اتصال دوباره",
+  "Container domains": "دامنه‌های کانتینر",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "برای متوقف کردن مسیریاب‌های HTTP و HTTPS و آزاد گذاشتن پورت‌های {http} و {https} برای سایر برنامه‌ها خاموش کنید.",
+  "Off: ports {http} and {https} are free for other apps.": "خاموش: پورت‌های {http} و {https} برای سایر برنامه‌ها آزاد هستند."
 }

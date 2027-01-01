@@ -9,13 +9,17 @@ use serde_json::{Value, json};
 use crate::client;
 
 const USAGE: &str = "usage: kiri domains                          the routers' ports, and whether each runs
-       kiri domains set [--http N] [--https N]   move them (no restart)
-       kiri domains reset                    back to the ports a start gives (a test copy's: off)
+       kiri domains on                       start the routers (no restart)
+       kiri domains off                      stop the routers and free their ports (no restart)
+       kiri domains set [--http N] [--https N]   move them and turn them on (no restart)
+       kiri domains reset                    back to the ports a start gives (off in node mode or a test copy)
        --json, with any of them, prints the engine's answer as one line of JSON";
 
 #[derive(Debug, PartialEq)]
 enum Cmd {
     Show,
+    On,
+    Off,
     /// A port left out keeps its current one.
     Set { http: Option<u16>, https: Option<u16> },
     Reset,
@@ -29,6 +33,8 @@ fn port(flag: &str, v: Option<&str>) -> Result<u16, String> {
 fn parse(args: &[String]) -> Result<Cmd, String> {
     match args.first().map(String::as_str) {
         None => Ok(Cmd::Show),
+        Some("on") if args.len() == 1 => Ok(Cmd::On),
+        Some("off") if args.len() == 1 => Ok(Cmd::Off),
         Some("reset") if args.len() == 1 => Ok(Cmd::Reset),
         Some("set") => {
             let (mut http, mut https) = (None, None);
@@ -54,12 +60,16 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
 /// One line per router: its port and state, and the variable that fixes it.
 fn format(v: &Value) -> String {
     let mut out = String::new();
+    let enabled = v["enabled"].as_bool();
+    let offline = v["offline"].as_bool() == Some(true);
     for (name, key) in [("HTTP", "http"), ("HTTPS", "https")] {
         let r = &v[key];
         let port = r["port"].as_u64().map_or_else(|| "?".into(), |p| p.to_string());
         let state = match (r["running"].as_bool(), r["serving"].as_bool()) {
             (Some(true), Some(true)) => "on",
             (Some(true), _) => "on, a container has the port for now",
+            _ if offline && enabled == Some(true) => "on when Kiri starts",
+            _ if enabled == Some(false) => "off (disabled)",
             _ => "off",
         };
         out += &format!("{name:<6} {port:<6} {state}");
@@ -95,12 +105,16 @@ fn run_with(args: &[String], alive: impl FnOnce() -> bool) -> io::Result<()> {
             Cmd::Show => {
                 return Err(io::Error::other("kiri daemon is not running: open Kiri or run `kiri daemon`"));
             }
+            Cmd::On => crate::daemon::domains::set_enabled_offline(true).map_err(io::Error::other)?,
+            Cmd::Off => crate::daemon::domains::set_enabled_offline(false).map_err(io::Error::other)?,
             Cmd::Set { http, https } => crate::daemon::domains::set_ports_offline(http, https).map_err(io::Error::other)?,
             Cmd::Reset => crate::daemon::domains::reset_offline().map_err(io::Error::other)?,
         }
     } else {
         match cmd {
             Cmd::Show => client::get("/kiri/domains")?,
+            Cmd::On => answer(client::request("POST", "/kiri/domains", Some(&json!({"enabled": true})))?)?,
+            Cmd::Off => answer(client::request("POST", "/kiri/domains", Some(&json!({"enabled": false})))?)?,
             Cmd::Set { http, https } => {
                 let now = if http.is_none() || https.is_none() { client::get("/kiri/domains")? } else { Value::Null };
                 let keep = |k: &str| now[k]["port"].as_u64().unwrap_or(0);
@@ -129,8 +143,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_show_set_and_reset() {
+    fn parses_show_on_off_set_and_reset() {
         assert_eq!(parse(&[]), Ok(Cmd::Show));
+        assert_eq!(parse(&args("on")), Ok(Cmd::On));
+        assert_eq!(parse(&args("off")), Ok(Cmd::Off));
         assert_eq!(parse(&args("reset")), Ok(Cmd::Reset));
         assert_eq!(parse(&args("set --http 8080 --https 8443")), Ok(Cmd::Set { http: Some(8080), https: Some(8443) }));
         assert_eq!(parse(&args("set --https=8443")), Ok(Cmd::Set { http: None, https: Some(8443) }));
@@ -142,7 +158,7 @@ mod tests {
         assert_eq!(parse(&args("set --http 0")).unwrap_err(), "--http: not a port from 1 to 65535: 0");
         assert_eq!(parse(&args("set --https 70000")).unwrap_err(), "--https: not a port from 1 to 65535: 70000");
         assert_eq!(parse(&args("set --http")).unwrap_err(), "--http needs a port");
-        for bad in ["set", "set --port 80", "reset now", "show", "list", "set 8080"] {
+        for bad in ["set", "set --port 80", "reset now", "on now", "off now", "show", "list", "set 8080"] {
             assert!(parse(&args(bad)).unwrap_err().starts_with("usage:"), "{bad}");
         }
     }
@@ -158,6 +174,10 @@ mod tests {
         assert_eq!(format(&off), "HTTP   80     off\nHTTPS  443    off\n");
         let moved = json!({"http": {"port": 18780, "running": true, "serving": false, "env": "KIRI_HTTP_PORT"}, "https": {"port": 18743, "running": true, "serving": true, "env": null}});
         assert_eq!(format(&moved), "HTTP   18780  on, a container has the port for now (set by KIRI_HTTP_PORT)\nHTTPS  18743  on\n");
+        let disabled = json!({"enabled": false, "http": {"port": 80, "running": false, "serving": false, "env": null}, "https": {"port": 443, "running": false, "serving": false, "env": null}});
+        assert_eq!(format(&disabled), "HTTP   80     off (disabled)\nHTTPS  443    off (disabled)\n");
+        let offline_on = json!({"enabled": true, "offline": true, "http": {"port": 8080, "running": false, "serving": false, "env": null}, "https": {"port": 8443, "running": false, "serving": false, "env": null}});
+        assert_eq!(format(&offline_on), "HTTP   8080   on when Kiri starts\nHTTPS  8443   on when Kiri starts\n");
     }
 
     #[test]

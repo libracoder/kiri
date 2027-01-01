@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "행을 클릭하면 전체 페이지로 열립니다",
   "Interactive shell in {name}.": "{name}의 대화형 셸.",
   "Shell exited": "셸이 종료되었습니다",
-  "Reconnect": "다시 연결"
+  "Reconnect": "다시 연결",
+  "Container domains": "컨테이너 도메인",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "끄면 HTTP 및 HTTPS 라우터를 중지하고 {http} 및 {https} 포트를 다른 앱이 쓸 수 있게 비워 둡니다.",
+  "Off: ports {http} and {https} are free for other apps.": "꺼짐: {http} 및 {https} 포트가 다른 앱을 위해 비어 있습니다."
 }

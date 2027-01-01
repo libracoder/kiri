@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "সারিগুলো পূর্ণ পৃষ্ঠায় খোলে",
   "Interactive shell in {name}.": "{name}-এ ইন্টারেক্টিভ শেল।",
   "Shell exited": "শেল বন্ধ হয়েছে",
-  "Reconnect": "পুনরায় সংযোগ করুন"
+  "Reconnect": "পুনরায় সংযোগ করুন",
+  "Container domains": "কনটেইনার ডোমেইন",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "HTTP এবং HTTPS রাউটার বন্ধ করতে এবং অন্যান্য অ্যাপের জন্য {http} ও {https} পোর্ট খালি রাখতে এটি বন্ধ করুন।",
+  "Off: ports {http} and {https} are free for other apps.": "বন্ধ: {http} এবং {https} পোর্ট অন্যান্য অ্যাপের জন্য খালি আছে।"
 }

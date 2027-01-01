@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "行をクリックすると全画面ページで開きます",
   "Interactive shell in {name}.": "{name} の対話型シェル。",
   "Shell exited": "シェルが終了しました",
-  "Reconnect": "再接続"
+  "Reconnect": "再接続",
+  "Container domains": "コンテナドメイン",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "オフにすると HTTP・HTTPS ルーターを停止し、ポート {http} と {https} を他のアプリ用に解放します。",
+  "Off: ports {http} and {https} are free for other apps.": "オフ: ポート {http} と {https} は他のアプリに解放されています。"
 }

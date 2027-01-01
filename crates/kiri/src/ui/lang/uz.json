@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Qatorlar toʻliq sahifada ochiladi",
   "Interactive shell in {name}.": "{name} ichidagi interaktiv qobiq.",
   "Shell exited": "Qobiq yopildi",
-  "Reconnect": "Qayta ulanish"
+  "Reconnect": "Qayta ulanish",
+  "Container domains": "Konteyner domenlari",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "HTTP va HTTPS yo'naltiruvchilarini to'xtatish va {http} hamda {https} portlarini boshqa ilovalar uchun bo'sh qoldirish uchun o'chiring.",
+  "Off: ports {http} and {https} are free for other apps.": "O'chiq: {http} va {https} portlari boshqa ilovalar uchun bo'sh."
 }

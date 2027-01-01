@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "पंक्तियाँ पूरे पृष्ठ में खुलती हैं",
   "Interactive shell in {name}.": "{name} में इंटरैक्टिव शेल।",
   "Shell exited": "शेल बंद हो गया",
-  "Reconnect": "पुनः कनेक्ट करें"
+  "Reconnect": "पुनः कनेक्ट करें",
+  "Container domains": "कंटेनर डोमेन",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "HTTP और HTTPS राउटर रोकने और अन्य ऐप्स के लिए पोर्ट {http} और {https} खाली छोड़ने के लिए इसे बंद करें।",
+  "Off: ports {http} and {https} are free for other apps.": "बंद: पोर्ट {http} और {https} अन्य ऐप्स के लिए खाली हैं।"
 }

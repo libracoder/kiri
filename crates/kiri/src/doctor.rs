@@ -281,6 +281,7 @@ fn domains(answer: &Answer) -> Vec<Check> {
         Some(Ok(r)) if r["http"].is_object() && r["https"].is_object() => r,
         Some(Ok(_)) => return both(Status::Warn, "the engine's answer wasn't readable".into()),
     };
+    let disabled = report["enabled"].as_bool() == Some(false);
     ["http", "https"]
         .into_iter()
         .map(|key| {
@@ -294,6 +295,7 @@ fn domains(answer: &Answer) -> Vec<Check> {
             match (r["running"] == true, r["serving"] != false) {
                 (true, true) => check(key, Status::Ok, format!("port {port}{by}")),
                 (true, false) => check(key, Status::Warn, format!("port {port}{by}: a container has the port for now; {fix} moves the router")),
+                (false, _) if disabled => check(key, Status::Ok, "off (disabled; run `kiri domains on` to enable)"),
                 (false, _) => check(key, Status::Warn, format!("off, port {port}{by}: names under kiri.local don't answer over {key}; {fix} tries another port")),
             }
         })
@@ -1131,6 +1133,13 @@ mod tests {
             moved.detail,
             "port 80: a container has the port for now; kiri domains set --http N moves the router"
         );
+        let disabled = domains(&ok(json!({
+            "enabled": false,
+            "http": {"port": 80, "running": false, "serving": false},
+            "https": {"port": 443, "running": false, "serving": false},
+        })));
+        assert_eq!(disabled[0], check("http", Status::Ok, "off (disabled; run `kiri domains on` to enable)"));
+        assert_eq!(disabled[1], check("https", Status::Ok, "off (disabled; run `kiri domains on` to enable)"));
         let pinned = &domains(&r(
             json!({"port": 18780, "running": false, "env": "KIRI_HTTP_PORT"}),
         ))[0];

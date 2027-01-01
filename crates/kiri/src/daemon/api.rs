@@ -2031,6 +2031,23 @@ fn set_registries_with(
 
 fn set_domain_ports(req: &Request, engine: &Arc<Engine>) -> Result<Value, Error> {
     let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    if !body.is_object() {
+        return Err(Error::BadRequest("expected a JSON object".into()));
+    }
+    let enabled = match body.get("enabled") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| Error::BadRequest("enabled must be true or false".into()))?),
+    };
+    let has_ports = body.get("http").is_some() || body.get("https").is_some();
+    if enabled == Some(false) {
+        if has_ports {
+            return Err(Error::BadRequest("cannot set ports while turning domains off".into()));
+        }
+        return super::domains::set_enabled(engine, false).map_err(Error::Conflict);
+    }
+    if enabled == Some(true) && !has_ports {
+        return super::domains::set_enabled(engine, true).map_err(Error::Conflict);
+    }
     let port = |k: &str| body[k].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|&p| p != 0).ok_or_else(|| Error::BadRequest(format!("{k} must be a port from 1 to 65535")));
     super::domains::set_ports(engine, port("http")?, port("https")?).map_err(Error::Conflict)
 }
@@ -15047,6 +15064,22 @@ mod ps_port_filter_tests {
         assert!(try_create(&format!("shared/idx@{shared_index}"), "linux/amd64").is_ok());
         assert!(try_create(&format!("shared/idx@{shared_index}"), "linux/arm64").is_ok());
 
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_domain_ports_validates_enabled_flag() {
+        let dir = std::env::temp_dir().join(format!("kiri-api-domains-val-{}-{}", std::process::id(), super::super::engine::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = super::super::engine::boot_without_vm(&dir);
+        let req = |body: &str| Request::internal("POST", "/kiri/domains", &[], body.as_bytes().to_vec());
+        assert!(matches!(super::set_domain_ports(&req("[]"), &engine), Err(Error::BadRequest(_))));
+        assert!(matches!(super::set_domain_ports(&req(r#"{"enabled":"no"}"#), &engine), Err(Error::BadRequest(_))));
+        assert!(matches!(super::set_domain_ports(&req(r#"{"enabled":false,"http":8080}"#), &engine), Err(Error::BadRequest(_))));
+        assert!(matches!(super::set_domain_ports(&req(r#"{"enabled":false,"https":8443}"#), &engine), Err(Error::BadRequest(_))));
+        assert!(matches!(super::set_domain_ports(&req(r#"{"enabled":true,"http":8080}"#), &engine), Err(Error::BadRequest(_))));
+        assert!(matches!(super::set_domain_ports(&req(r#"{}"#), &engine), Err(Error::BadRequest(_))));
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

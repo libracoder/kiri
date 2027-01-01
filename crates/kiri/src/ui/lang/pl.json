@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Wiersze otwierają się na pełnej stronie",
   "Interactive shell in {name}.": "Interaktywna powłoka w {name}.",
   "Shell exited": "Powłoka zakończyła działanie",
-  "Reconnect": "Połącz ponownie"
+  "Reconnect": "Połącz ponownie",
+  "Container domains": "Domeny kontenerów",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Wyłącz, aby zatrzymać routery HTTP i HTTPS oraz zwolnić porty {http} i {https} dla innych aplikacji.",
+  "Off: ports {http} and {https} are free for other apps.": "Wyłączono: porty {http} i {https} są wolne dla innych aplikacji."
 }

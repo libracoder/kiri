@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Рядки відкриваються на повній сторінці",
   "Interactive shell in {name}.": "Інтерактивна оболонка в {name}.",
   "Shell exited": "Оболонка завершила роботу",
-  "Reconnect": "Перепідключити"
+  "Reconnect": "Перепідключити",
+  "Container domains": "Домени контейнерів",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Вимкніть, щоб зупинити маршрутизатори HTTP і HTTPS та залишити порти {http} і {https} вільними для інших програм.",
+  "Off: ports {http} and {https} are free for other apps.": "Вимкнено: порти {http} і {https} вільні для інших програм."
 }

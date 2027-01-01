@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "ڕیزەکان لە پەڕەی تەواودا دەکرێنەوە",
   "Interactive shell in {name}.": "شێڵی کارلێککار لە {name}.",
   "Shell exited": "شێڵ داخرا",
-  "Reconnect": "پەیوەندی ببەستەرەوە"
+  "Reconnect": "پەیوەندی ببەستەرەوە",
+  "Container domains": "دۆمەینەکانی کۆنتێنەر",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "بیکوژێنەرەوە بۆ وەستاندنی ڕاوتەرەکانی HTTP و HTTPS و بەتاڵکردنی پۆرتەکانی {http} و {https} بۆ ئەپەکانی تر.",
+  "Off: ports {http} and {https} are free for other apps.": "کوژاوەتەوە: پۆرتەکانی {http} و {https} بۆ ئەپەکانی تر بەتاڵن."
 }

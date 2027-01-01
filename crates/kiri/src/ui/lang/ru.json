@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Строки открываются на отдельной странице",
   "Interactive shell in {name}.": "Интерактивная оболочка в {name}.",
   "Shell exited": "Оболочка завершила работу",
-  "Reconnect": "Переподключить"
+  "Reconnect": "Переподключить",
+  "Container domains": "Домены контейнеров",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Отключите, чтобы остановить маршрутизаторы HTTP и HTTPS и освободить порты {http} и {https} для других приложений.",
+  "Off: ports {http} and {https} are free for other apps.": "Отключено: порты {http} и {https} свободны для других приложений."
 }

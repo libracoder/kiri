@@ -295,8 +295,11 @@ domain router, whatever the setting.
   Its name constraints allow only `*.kiri.local` and `*.kiri.localhost`. Settings ›
   Domains › HTTPS adds it to the macOS trust settings.
 - `kiri domains` prints the router ports. `kiri domains set --http 8080 --https 8443`
-  changes them without a restart, and `kiri domains reset` restores the defaults
-  (80 and 443).
+  changes them without a restart, `kiri domains off` and `kiri domains on` stop
+  or start the routers without a restart (leaving ports 80 and 443 free for other
+  apps or Kubernetes `hostNetwork` ingress), and `kiri domains reset` restores
+  the defaults (80 and 443 on desktop/standard Linux, or off in Kubernetes node
+  mode).
 
 ## Storage
 

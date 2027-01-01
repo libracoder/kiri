@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Sətirlər tam səhifədə açılır",
   "Interactive shell in {name}.": "{name} daxilində interaktiv qabıq.",
   "Shell exited": "Qabıq bağlandı",
-  "Reconnect": "Yenidən qoşul"
+  "Reconnect": "Yenidən qoşul",
+  "Container domains": "Konteyner domenləri",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "HTTP və HTTPS yönləndiricilərini dayandırmaq və {http} ilə {https} portlarını digər tətbiqlər üçün boş saxlamaq üçün söndürün.",
+  "Off: ports {http} and {https} are free for other apps.": "Sönülü: {http} və {https} portları digər tətbiqlər üçün boşdur."
 }

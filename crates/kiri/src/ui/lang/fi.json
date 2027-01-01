@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Rivit avautuvat koko sivulle",
   "Interactive shell in {name}.": "Vuorovaikutteinen komentotulkki kohteessa {name}.",
   "Shell exited": "Komentotulkki sulkeutui",
-  "Reconnect": "Yhdistä uudelleen"
+  "Reconnect": "Yhdistä uudelleen",
+  "Container domains": "Konttien verkkotunnukset",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Poista käytöstä pysäyttääksesi HTTP- ja HTTPS-reitittimet ja jättääksesi portit {http} ja {https} vapaiksi muille sovelluksille.",
+  "Off: ports {http} and {https} are free for other apps.": "Pois päältä: portit {http} ja {https} ovat vapaina muille sovelluksille."
 }

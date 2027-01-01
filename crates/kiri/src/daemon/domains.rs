@@ -49,11 +49,23 @@ struct Router {
 static ROUTERS: Mutex<Vec<Arc<Router>>> = Mutex::new(Vec::new());
 
 impl Router {
-    /// Binds the router's addresses and starts their accept threads; an
-    /// error when fewer than `min` (at least one) could be bound, so a
-    /// router never comes back on IPv6 alone while a container has IPv4.
+    /// Binds the router's addresses and starts their accept threads. IPv4 is
+    /// required (`*.kiri.local` DNS resolves to 127.0.0.1); IPv6 is bound too
+    /// and an IPv6 `AddrInUse` conflict is treated as taken rather than
+    /// silently claiming half the port, while hosts without IPv6 proceed on
+    /// IPv4 alone.
     fn listen(self: &Arc<Self>, min: usize) -> io::Result<Vec<(OwnedFd, JoinHandle<()>)>> {
-        let listeners: Vec<TcpListener> = router_addrs(self.port).iter().filter_map(|a| TcpListener::bind(a).ok()).collect();
+        let addrs = router_addrs(self.port);
+        let v4 = TcpListener::bind(&addrs[0])
+            .map_err(|_| io::Error::new(io::ErrorKind::AddrInUse, format!("port {} is taken", self.port)))?;
+        let mut listeners = vec![v4];
+        match TcpListener::bind(&addrs[1]) {
+            Ok(v6) => listeners.push(v6),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("port {} is taken", self.port)));
+            }
+            Err(_) => {} // IPv6 unavailable on this host
+        }
         if listeners.len() < min.max(1) {
             return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("port {} is taken", self.port)));
         }
@@ -269,23 +281,119 @@ fn offline_settings_path() -> io::Result<std::path::PathBuf> {
     Ok(super::state_dir()?.join("domains.json"))
 }
 
-fn saved_port_at(path: &std::path::Path, kind: Kind) -> Option<u16> {
-    if !std::fs::symlink_metadata(path).ok()?.file_type().is_file() {
-        return None;
+/// Persisted contents of `domains.json`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SavedDomains {
+    enabled: Option<bool>,
+    http: Option<u16>,
+    https: Option<u16>,
+}
+
+impl SavedDomains {
+    fn port(self, kind: Kind) -> Option<u16> {
+        match kind {
+            Kind::Http => self.http,
+            Kind::Https => self.https,
+        }
     }
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    v[kind.key()].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|&p| p != 0)
+}
+
+fn saved_config_at(path: &std::path::Path) -> SavedDomains {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return SavedDomains::default();
+    };
+    if !meta.file_type().is_file() {
+        return SavedDomains::default();
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return SavedDomains::default();
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return SavedDomains::default();
+    };
+    let port = |k: &str| v[k].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|&p| p != 0);
+    SavedDomains {
+        enabled: v["enabled"].as_bool(),
+        http: port(Kind::Http.key()),
+        https: port(Kind::Https.key()),
+    }
+}
+
+fn saved_port_at(path: &std::path::Path, kind: Kind) -> Option<u16> {
+    saved_config_at(path).port(kind)
 }
 
 fn saved_port(kind: Kind) -> Option<u16> {
     saved_port_at(&settings_path()?, kind)
 }
 
-fn offline_report_at(path: &std::path::Path, env: impl Fn(Kind) -> Option<u16>) -> serde_json::Value {
-    let mut v = serde_json::json!({});
+fn write_config_at(path: &std::path::Path, saved: SavedDomains) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut obj = serde_json::Map::new();
+    if let Some(enabled) = saved.enabled {
+        obj.insert("enabled".into(), serde_json::Value::Bool(enabled));
+    }
+    if let Some(http) = saved.http {
+        obj.insert("http".into(), serde_json::Value::from(http));
+    }
+    if let Some(https) = saved.https {
+        obj.insert("https".into(), serde_json::Value::from(https));
+    }
+    let bytes = serde_json::Value::Object(obj).to_string();
+    kiri_image::jsonfile::replace(path, bytes.as_bytes(), kiri_image::jsonfile::Durable::Now).map_err(|e| e.to_string())
+}
+
+fn current_node_mode() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::node::node_mode()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Whether the routers are enabled when nothing is saved on disk:
+/// - A test copy (`dev`): off unless `KIRI_HTTP_PORT` is set.
+/// - A Kubernetes node (`node`): off unless both `KIRI_HTTP_PORT` and
+///   `KIRI_HTTPS_PORT` are set, leaving ports 80 and 443 free for cluster ingress.
+/// - Standard Kiri: on.
+fn default_enabled(dev: bool, node: bool, env: impl Fn(Kind) -> Option<u16>) -> bool {
+    if dev {
+        return env(Kind::Http).is_some();
+    }
+    if node {
+        return env(Kind::Http).is_some() && env(Kind::Https).is_some();
+    }
+    true
+}
+
+fn effective_enabled(saved: SavedDomains, dev: bool, node: bool, env: impl Fn(Kind) -> Option<u16>) -> bool {
+    if let Some(enabled) = saved.enabled {
+        return enabled;
+    }
+    // Legacy domains.json with explicit saved ports (before `enabled` existed).
+    if saved.http.is_some() || saved.https.is_some() {
+        return true;
+    }
+    default_enabled(dev, node, env)
+}
+
+fn offline_report_at(
+    path: &std::path::Path,
+    dev: bool,
+    node: bool,
+    env: impl Fn(Kind) -> Option<u16>,
+) -> serde_json::Value {
+    let saved = saved_config_at(path);
+    let enabled = effective_enabled(saved, dev, node, &env);
+    let mut v = serde_json::json!({"enabled": enabled, "offline": true});
     for kind in [Kind::Http, Kind::Https] {
         let env_p = env(kind);
-        let port = env_p.or_else(|| saved_port_at(path, kind)).unwrap_or(kind.default());
+        let port = env_p.or_else(|| saved.port(kind)).unwrap_or(kind.default());
         v[kind.key()] = serde_json::json!({
             "port": port,
             "default": kind.default(),
@@ -320,22 +428,48 @@ fn set_ports_offline_at(
             return Err(format!("{} sets this port to {p}; remove it to choose the port here", kind.var()));
         }
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    write_config_at(path, SavedDomains { enabled: Some(true), http: Some(http), https: Some(https) })?;
+    Ok(offline_report_at(path, crate::flavor::dev(), current_node_mode(), env))
+}
+
+fn set_enabled_offline_at(
+    path: &std::path::Path,
+    enabled: bool,
+    dev: bool,
+    node: bool,
+    env: impl Fn(Kind) -> Option<u16>,
+) -> Result<serde_json::Value, String> {
+    let mut saved = saved_config_at(path);
+    if enabled {
+        let http = env(Kind::Http).or(saved.http).unwrap_or(Kind::Http.default());
+        let https = env(Kind::Https).or(saved.https).unwrap_or(Kind::Https.default());
+        if http == https {
+            return Err("HTTP and HTTPS need different ports".into());
+        }
     }
-    kiri_image::jsonfile::replace(
-        path,
-        serde_json::json!({"http": http, "https": https}).to_string().as_bytes(),
-        kiri_image::jsonfile::Durable::Now,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(offline_report_at(path, env))
+    saved.enabled = Some(enabled);
+    write_config_at(path, saved)?;
+    Ok(offline_report_at(path, dev, node, env))
 }
 
 fn reset_offline_at(
     path: &std::path::Path,
     env: impl Fn(Kind) -> Option<u16>,
 ) -> Result<serde_json::Value, String> {
+    reset_offline_with(path, crate::flavor::dev(), current_node_mode(), env)
+}
+
+fn reset_offline_with(
+    path: &std::path::Path,
+    dev: bool,
+    node: bool,
+    env: impl Fn(Kind) -> Option<u16>,
+) -> Result<serde_json::Value, String> {
+    if let Some((http, https)) = default_ports(dev, node, &env)
+        && http == https
+    {
+        return Err("HTTP and HTTPS need different ports".into());
+    }
     if let Err(e) = std::fs::remove_file(path)
         && e.kind() != io::ErrorKind::NotFound
     {
@@ -344,7 +478,7 @@ fn reset_offline_at(
     if let Some(parent) = path.parent() {
         kiri_image::jsonfile::sync_dir(parent);
     }
-    Ok(offline_report_at(path, env))
+    Ok(offline_report_at(path, dev, node, env))
 }
 
 /// Updates saved router ports on disk when the daemon is not running (#744).
@@ -353,16 +487,22 @@ pub fn set_ports_offline(http: Option<u16>, https: Option<u16>) -> Result<serde_
     set_ports_offline_at(&path, http, https, |k| env_port(k.var()))
 }
 
+/// Turns container domains on or off on disk when the daemon is not running.
+pub fn set_enabled_offline(enabled: bool) -> Result<serde_json::Value, String> {
+    let path = offline_settings_path().map_err(|e| e.to_string())?;
+    set_enabled_offline_at(&path, enabled, crate::flavor::dev(), current_node_mode(), |k| env_port(k.var()))
+}
+
 /// Resets saved router ports on disk when the daemon is not running (#744).
 pub fn reset_offline() -> Result<serde_json::Value, String> {
     let path = offline_settings_path().map_err(|e| e.to_string())?;
     reset_offline_at(&path, |k| env_port(k.var()))
 }
 
-/// Whether this engine has router ports of its own: Kiri Dev starts its
-/// routers only then, leaving 80 and 443 to the installed Kiri.
-pub fn own_ports() -> bool {
-    env_port(Kind::Http.var()).is_some() || settings_path().is_some_and(|p| p.exists())
+/// Whether the daemon should start the container-domain routers on boot.
+pub fn start_enabled() -> bool {
+    let saved = settings_path().map(|p| saved_config_at(&p)).unwrap_or_default();
+    effective_enabled(saved, crate::flavor::dev(), current_node_mode(), |k| env_port(k.var()))
 }
 
 /// Settings → Domains: the routers' ports, whether each runs and serves
@@ -376,15 +516,21 @@ pub fn report() -> serde_json::Value {
 // The WSL relay queries this on each dynamic connection. Snapshot both
 // serving ports together, including a step-aside or reclaim in progress.
 fn report_locked() -> serde_json::Value {
-    let mut v = serde_json::json!({"host_loopback": super::ports::host_loopback()});
+    let routers_running = !ROUTERS.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
+    let saved = settings_path().map(|p| saved_config_at(&p)).unwrap_or_default();
+    let enabled = routers_running || effective_enabled(saved, crate::flavor::dev(), current_node_mode(), |k| env_port(k.var()));
+    let mut v = serde_json::json!({
+        "host_loopback": super::ports::host_loopback(),
+        "enabled": enabled,
+    });
     for kind in [Kind::Http, Kind::Https] {
         let r = kind.router();
         v[kind.key()] = serde_json::json!({
             "port": r.as_ref().map_or_else(|| kind.port(), |r| r.port),
             "default": kind.default(),
-            // Off: no router (its port was taken at start, or Kiri Dev
-            // without ports of its own). Running but not serving: it
-            // stepped aside for a container.
+            // Off: no router (its port was taken at start, domains turned off,
+            // node mode, or Kiri Dev without ports of its own). Running but not
+            // serving: it stepped aside for a container.
             "running": r.is_some(),
             "serving": r.is_some_and(|r| !r.serving.lock().unwrap_or_else(PoisonError::into_inner).is_empty()),
             "env": env_port(kind.var()).map(|_| kind.var()),
@@ -396,10 +542,26 @@ fn report_locked() -> serde_json::Value {
 /// One change of ports at a time.
 static MOVING: Mutex<()> = Mutex::new(());
 
+fn stop_all_routers() {
+    let off = std::mem::take(&mut *ROUTERS.lock().unwrap_or_else(PoisonError::into_inner));
+    for r in off {
+        r.stop();
+        crate::diag::info!("the container-domain router stopped", port = r.port);
+    }
+}
+
+fn ensure_dns_if_needed() {
+    if !crate::flavor::dev()
+        && let Err(e) = super::dns::start()
+    {
+        crate::diag::warn!("*.kiri.local off", error = e);
+    }
+}
+
 /// Settings → Domains: moves the routers to `http` and `https`, at once,
-/// with no engine restart. Every new port is bound before an old one
-/// closes, so a taken port changes nothing and says so. Saved only once it
-/// worked. Connections already open finish on the old port.
+/// with no engine restart. Every new port is bound and saved before an old
+/// one closes, so a taken port or persistence error changes nothing and says
+/// so. Connections already open finish on the old port.
 pub fn set_ports(engine: &Arc<Engine>, http: u16, https: u16) -> Result<serde_json::Value, String> {
     let _one = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
     if http == 0 || https == 0 {
@@ -408,23 +570,53 @@ pub fn set_ports(engine: &Arc<Engine>, http: u16, https: u16) -> Result<serde_js
     if http == https {
         return Err("HTTP and HTTPS need different ports".into());
     }
-    move_routers(engine, http, https)?;
     let path = settings_path().ok_or("HOME is not set")?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let moves = stage_routers(engine, http, https)?;
+    if let Err(e) = write_config_at(&path, SavedDomains { enabled: Some(true), http: Some(http), https: Some(https) }) {
+        abort_staged(moves);
+        return Err(e);
     }
-    kiri_image::jsonfile::replace(
-        &path,
-        serde_json::json!({"http": http, "https": https}).to_string().as_bytes(),
-        kiri_image::jsonfile::Durable::Now,
-    )
-    .map_err(|e| e.to_string())?;
+    commit_routers(moves);
+    ensure_dns_if_needed();
     Ok(report_locked())
 }
 
-/// Moves the routers to `http` and `https` (starting one that isn't
-/// running); the caller holds `MOVING`.
-fn move_routers(engine: &Arc<Engine>, http: u16, https: u16) -> Result<(), String> {
+/// Turns container domains on or off live, with no engine restart.
+/// Turning off persists the choice before stopping routers so a disk error
+/// cannot leave disk and live state out of sync, preserves any custom saved
+/// ports, and stops all running routers immediately. Turning on binds new
+/// routers and persists `enabled: true` before committing them, stopping
+/// staged listeners if persistence fails.
+pub fn set_enabled(engine: &Arc<Engine>, enabled: bool) -> Result<serde_json::Value, String> {
+    let _one = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let path = settings_path().ok_or("HOME is not set")?;
+    let mut saved = saved_config_at(&path);
+    if !enabled {
+        saved.enabled = Some(false);
+        write_config_at(&path, saved)?;
+        stop_all_routers();
+        return Ok(report_locked());
+    }
+    let http = env_port(Kind::Http.var()).or(saved.http).unwrap_or(Kind::Http.default());
+    let https = env_port(Kind::Https.var()).or(saved.https).unwrap_or(Kind::Https.default());
+    if http == https {
+        return Err("HTTP and HTTPS need different ports".into());
+    }
+    let moves = stage_routers(engine, http, https)?;
+    saved.enabled = Some(true);
+    if let Err(e) = write_config_at(&path, saved) {
+        abort_staged(moves);
+        return Err(e);
+    }
+    commit_routers(moves);
+    ensure_dns_if_needed();
+    Ok(report_locked())
+}
+
+/// Binds any router that needs to move or start without touching live
+/// `ROUTERS` yet; the caller holds `MOVING` and must either call
+/// [`commit_routers`] or [`abort_staged`].
+fn stage_routers(engine: &Arc<Engine>, http: u16, https: u16) -> Result<Vec<(Option<Arc<Router>>, Arc<Router>)>, String> {
     // Finish fallible configuration before opening any listeners.
     ensure_reclaim().map_err(|e| e.to_string())?;
     let mut planned = Vec::new();
@@ -449,13 +641,21 @@ fn move_routers(engine: &Arc<Engine>, http: u16, https: u16) -> Result<(), Strin
         match bind_router(engine.clone(), want, tls) {
             Ok(new) => moves.push((old, new)),
             Err(_) => {
-                for (_, new) in moves {
-                    new.stop();
-                }
+                abort_staged(moves);
                 return Err(format!("port {want} is in use; pick another"));
             }
         }
     }
+    Ok(moves)
+}
+
+fn abort_staged(moves: Vec<(Option<Arc<Router>>, Arc<Router>)>) {
+    for (_, new) in moves {
+        new.stop();
+    }
+}
+
+fn commit_routers(moves: Vec<(Option<Arc<Router>>, Arc<Router>)>) {
     for (old, new) in moves {
         if let Some(old) = old {
             ROUTERS.lock().unwrap_or_else(PoisonError::into_inner).retain(|r| !Arc::ptr_eq(r, &old));
@@ -465,44 +665,59 @@ fn move_routers(engine: &Arc<Engine>, http: u16, https: u16) -> Result<(), Strin
         ROUTERS.lock().unwrap_or_else(PoisonError::into_inner).push(new);
         crate::diag::info!("the container-domain router moved", port = port);
     }
-    Ok(())
+}
+
+fn remove_settings_file(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            if let Some(parent) = path.parent() {
+                kiri_image::jsonfile::sync_dir(parent);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The routers' ports with nothing saved, as the daemon starts them: the
 /// environment's, else 80 and 443; `None` for a test copy (Kiri Dev, Kiri
-/// Repro...) without KIRI_HTTP_PORT, which starts none and so never takes
-/// 80 and 443 from the installed Kiri.
-fn default_ports(dev: bool, env: impl Fn(Kind) -> Option<u16>) -> Option<(u16, u16)> {
-    if dev && env(Kind::Http).is_none() {
+/// Repro...) without `KIRI_HTTP_PORT`, or a Kubernetes node (`node = true` in
+/// `cri.toml`) without both `KIRI_HTTP_PORT` and `KIRI_HTTPS_PORT`, so ports
+/// 80 and 443 stay free.
+fn default_ports(dev: bool, node: bool, env: impl Fn(Kind) -> Option<u16>) -> Option<(u16, u16)> {
+    if !default_enabled(dev, node, &env) {
         return None;
     }
     Some((env(Kind::Http).unwrap_or(Kind::Http.default()), env(Kind::Https).unwrap_or(Kind::Https.default())))
 }
 
 /// Settings → Domains back to the start: forgets the saved ports and puts
-/// the routers where a restart would, with no restart. A test copy's
-/// routers stop.
+/// the routers where a restart would, with no restart. A test copy's or
+/// Kubernetes node's routers stop.
 pub fn reset(engine: &Arc<Engine>) -> Result<serde_json::Value, String> {
     let _one = MOVING.lock().unwrap_or_else(PoisonError::into_inner);
-    match default_ports(crate::flavor::dev(), |k| env_port(k.var())) {
-        Some((http, https)) => move_routers(engine, http, https)?,
-        None => {
-            let off = std::mem::take(&mut *ROUTERS.lock().unwrap_or_else(PoisonError::into_inner));
-            for r in off {
-                r.stop();
-                crate::diag::info!("the container-domain router stopped", port = r.port);
+    let path = settings_path();
+    match default_ports(crate::flavor::dev(), current_node_mode(), |k| env_port(k.var())) {
+        Some((http, https)) => {
+            if http == https {
+                return Err("HTTP and HTTPS need different ports".into());
             }
+            let moves = stage_routers(engine, http, https)?;
+            if let Some(path) = path.as_deref()
+                && let Err(e) = remove_settings_file(path)
+            {
+                abort_staged(moves);
+                return Err(e);
+            }
+            commit_routers(moves);
+            ensure_dns_if_needed();
         }
-    }
-    if let Some(path) = settings_path() {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
-                if let Some(parent) = path.parent() {
-                    kiri_image::jsonfile::sync_dir(parent);
-                }
+        None => {
+            if let Some(path) = path.as_deref() {
+                remove_settings_file(path)?;
             }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
-            Err(_) => {}
+            stop_all_routers();
         }
     }
     Ok(report_locked())
@@ -1360,19 +1575,58 @@ mod tests {
     }
 
     /// Back to the start: Kiri's routers return to 80 and 443 (or the
-    /// environment's ports); a test copy's stop, unless the environment
-    /// gives it ports, so it never takes 80 and 443 from Kiri.
+    /// environment's ports); a test copy's or Kubernetes node's stop, unless
+    /// the environment gives them ports, so ports 80 and 443 stay free.
     #[test]
     fn reset_puts_back_the_ports_a_start_would_use() {
         let none = |_: Kind| None;
         let env = |k: Kind| Some(if k == Kind::Http { 8080 } else { 8443 });
         let http_only = |k: Kind| (k == Kind::Http).then_some(8080);
-        assert_eq!(default_ports(false, none), Some((80, 443)));
-        assert_eq!(default_ports(false, env), Some((8080, 8443)));
-        assert_eq!(default_ports(true, none), None, "a test copy starts no routers");
-        assert_eq!(default_ports(true, env), Some((8080, 8443)));
-        assert_eq!(default_ports(true, http_only), Some((8080, 443)), "as the daemon starts it");
-        assert_eq!(default_ports(true, |k: Kind| (k == Kind::Https).then_some(8443)), None, "KIRI_HTTPS_PORT alone starts none");
+        let https_only = |k: Kind| (k == Kind::Https).then_some(8443);
+        assert_eq!(default_ports(false, false, none), Some((80, 443)));
+        assert_eq!(default_ports(false, false, env), Some((8080, 8443)));
+        assert_eq!(default_ports(true, false, none), None, "a test copy starts no routers");
+        assert_eq!(default_ports(true, false, env), Some((8080, 8443)));
+        assert_eq!(default_ports(true, false, http_only), Some((8080, 443)), "as the daemon starts it");
+        assert_eq!(default_ports(true, false, https_only), None, "KIRI_HTTPS_PORT alone starts none on dev");
+        assert_eq!(default_ports(false, true, none), None, "node mode leaves 80 and 443 free by default");
+        assert_eq!(default_ports(false, true, env), Some((8080, 8443)));
+        assert_eq!(default_ports(false, true, http_only), None, "KIRI_HTTP_PORT alone must not bind 443 on a node");
+        assert_eq!(default_ports(false, true, https_only), None, "KIRI_HTTPS_PORT alone must not bind 80 on a node");
+    }
+
+    #[test]
+    fn domains_node_mode_and_explicit_disable_policy() {
+        use super::{SavedDomains, effective_enabled};
+        let none = |_: Kind| None;
+        let env_http = |k: Kind| (k == Kind::Http).then_some(8080);
+        let env_https = |k: Kind| (k == Kind::Https).then_some(8443);
+        let env_both = |k: Kind| Some(if k == Kind::Http { 8080 } else { 8443 });
+        let empty = SavedDomains::default();
+        let legacy_ports = SavedDomains { enabled: None, http: Some(8080), https: Some(8443) };
+        let disabled = SavedDomains { enabled: Some(false), http: Some(8080), https: Some(8443) };
+        let enabled = SavedDomains { enabled: Some(true), http: None, https: None };
+
+        // Node mode: off by default (and when only one env var is set), on when
+        // explicitly enabled, custom ports saved, or both env vars set.
+        assert!(!effective_enabled(empty, false, true, none));
+        assert!(!effective_enabled(empty, false, true, env_http));
+        assert!(!effective_enabled(empty, false, true, env_https));
+        assert!(effective_enabled(empty, false, true, env_both));
+        assert!(effective_enabled(legacy_ports, false, true, none));
+        assert!(effective_enabled(enabled, false, true, none));
+        assert!(!effective_enabled(disabled, false, true, env_both));
+
+        // Standard mode: on by default, off when explicitly disabled.
+        assert!(effective_enabled(empty, false, false, none));
+        assert!(!effective_enabled(disabled, false, false, none));
+        assert!(!effective_enabled(disabled, false, false, env_http));
+
+        // Dev mode: explicit enabled:false file must not count as own ports.
+        assert!(!effective_enabled(empty, true, false, none));
+        assert!(!effective_enabled(disabled, true, false, none));
+        assert!(effective_enabled(legacy_ports, true, false, none));
+        assert!(effective_enabled(enabled, true, false, none));
     }
 
     /// The "no such container" page lists the running containers for this
@@ -1483,7 +1737,126 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(reset["http"]["port"], 80);
         assert_eq!(reset["https"]["port"], 443);
+
+        // Turning off offline persists enabled=false and preserves custom ports.
+        super::set_ports_offline_at(&path, Some(8080), Some(8443), no_env).unwrap();
+        let off = super::set_enabled_offline_at(&path, false, false, false, no_env).unwrap();
+        assert_eq!(off["enabled"], false);
+        assert_eq!(off["http"]["port"], 8080);
+        assert_eq!(off["https"]["port"], 8443);
+        let on = super::set_enabled_offline_at(&path, true, false, false, no_env).unwrap();
+        assert_eq!(on["enabled"], true);
+        assert_eq!(on["http"]["port"], 8080);
+        assert_eq!(on["https"]["port"], 8443);
+
+        // Reset in node mode returns enabled=false.
+        let node_reset = super::reset_offline_with(&path, false, true, no_env).unwrap();
+        assert_eq!(node_reset["enabled"], false);
+        assert_eq!(node_reset["offline"], true);
+        assert_eq!(node_reset["http"]["port"], 80);
+        assert_eq!(node_reset["https"]["port"], 443);
+
+        // Offline reset refuses identical HTTP/HTTPS env ports before removing saved settings.
+        super::set_ports_offline_at(&path, Some(8080), Some(8443), no_env).unwrap();
+        assert_eq!(
+            super::reset_offline_with(&path, false, false, |_| Some(9090)).unwrap_err(),
+            "HTTP and HTTPS need different ports"
+        );
+        assert!(path.exists(), "failed reset must keep existing domains.json");
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn domains_off_stops_routers_frees_ports_and_on_restores_them() {
+        use std::net::TcpListener;
+        const CHILD: &str = "KIRI_TEST_DOMAIN_OFF_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("kiri-domain-off-{}", std::process::id()));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::domains::tests::domains_off_stops_routers_frees_ports_and_on_restores_them"])
+                .env(CHILD, "1").env("HOME", &dir)
+                .env_remove("KIRI_HTTP_PORT").env_remove("KIRI_HTTPS_PORT")
+                .output().unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let dir = crate::daemon::state_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = crate::daemon::engine::boot_without_vm(&dir);
+        let listeners = [(); 3].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let [http_port, https_port, alt_port] = listeners.each_ref().map(|l| l.local_addr().unwrap().port());
+        drop(listeners);
+
+        let r = super::set_ports(&engine, http_port, https_port).unwrap();
+        assert_eq!(r["enabled"], true);
+        assert_eq!(r["http"]["running"], true);
+        assert_eq!(r["https"]["running"], true);
+        assert!(super::routes(http_port) && super::routes(https_port));
+
+        // Turn off: routers stop, ports can be bound by another listener, custom ports stay saved.
+        let off = super::set_enabled(&engine, false).unwrap();
+        assert_eq!(off["enabled"], false);
+        assert_eq!(off["http"]["port"], http_port);
+        assert_eq!(off["https"]["port"], https_port);
+        assert_eq!(off["http"]["running"], false);
+        assert_eq!(off["http"]["serving"], false);
+        assert_eq!(off["https"]["running"], false);
+        assert_eq!(off["https"]["serving"], false);
+        assert!(!super::routes(http_port) && !super::routes(https_port));
+        assert!(!super::start_enabled(), "disabled domains must stay off across restarts");
+
+        // Reclaim must not re-bind ports once turned off, and every router address must be free.
+        super::reclaim_idle();
+        let bind_all = |port: u16| -> Vec<TcpListener> {
+            let addrs = super::router_addrs(port);
+            let mut bound = vec![TcpListener::bind(&addrs[0]).unwrap_or_else(|e| panic!("IPv4 addr {} must be free: {e}", addrs[0]))];
+            match TcpListener::bind(&addrs[1]) {
+                Ok(l) => bound.push(l),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => panic!("IPv6 addr {} must be free: {e}", addrs[1]),
+                Err(_) => {} // IPv6 unavailable on this host
+            }
+            bound
+        };
+        let probe_http = bind_all(http_port);
+        let probe_https = bind_all(https_port);
+        drop(probe_http);
+        drop(probe_https);
+
+        // Partial IPv4-only conflict on HTTPS must fail `on` cleanly and leave both ports free.
+        let ipv4_only = TcpListener::bind(&super::router_addrs(https_port)[0]).expect("IPv4 HTTPS must be free");
+        let err = super::set_enabled(&engine, true).unwrap_err();
+        assert!(err.contains("in use"), "{err}");
+        assert!(!super::routes(http_port) && !super::routes(https_port));
+        assert!(!super::start_enabled());
+        drop(ipv4_only);
+
+        // Failed persistence on a read-only state dir must abort staged routers cleanly.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let orig_mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let err_on = super::set_enabled(&engine, true);
+            let err_set = super::set_ports(&engine, alt_port, https_port);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(orig_mode)).unwrap();
+            assert!(err_on.is_err(), "set_enabled(true) must fail on read-only dir");
+            assert!(err_set.is_err(), "set_ports must fail on read-only dir");
+            assert!(!super::routes(http_port) && !super::routes(https_port) && !super::routes(alt_port), "staged routers must be aborted");
+            assert!(!super::start_enabled());
+        }
+
+        // Turning back on restores both saved ports.
+        let on = super::set_enabled(&engine, true).unwrap();
+        assert_eq!(on["enabled"], true);
+        assert_eq!(on["http"]["port"], http_port);
+        assert_eq!(on["https"]["port"], https_port);
+        assert_eq!(on["http"]["running"], true);
+        assert_eq!(on["https"]["running"], true);
+        assert!(super::routes(http_port) && super::routes(https_port));
+        assert!(super::start_enabled());
     }
 
     fn ie(domain: &str, name: &str, project: Option<&str>) -> IndexEntry {

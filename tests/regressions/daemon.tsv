@@ -100,6 +100,8 @@ crates/kiri/src/daemon/domains.rs::domains_forward_h2c_posts_as_http11	#1013	The
 crates/kiri/src/daemon/domains.rs::domains_forward_one_request_even_when_pipelined	#1013	later requests on a domain connection bypassed the first request's origin check
 crates/kiri/src/daemon/domains.rs::domains_http_waits_for_slow_response	#1013	The HTTP router closed the request stream early, cancelling slow handlers
 crates/kiri/src/daemon/domains.rs::domains_https_waits_for_slow_response	#1013	The TLS router closed the upstream early and missed idle client disconnects
+crates/kiri/src/daemon/domains.rs::domains_node_mode_and_explicit_disable_policy	#1767	container-domain routers bound host ports 80 and 443 in Kubernetes node mode and could not be disabled via kiri domains off
+crates/kiri/src/daemon/domains.rs::domains_off_stops_routers_frees_ports_and_on_restores_them	#1767	disabling container domains had to stop the HTTP and HTTPS routers immediately, keep ports free across reclaim and restarts, and restore saved ports when re-enabled
 crates/kiri/src/daemon/domains.rs::domains_reject_cross_site_writes_and_websockets	#1013	the domain routers accepted cross-site writes and WebSocket handshakes
 crates/kiri/src/daemon/domains.rs::domains_release_upgrade_bytes_only_after_switching_protocols	#1013	a declined protocol upgrade could expose unchecked HTTP requests to the upstream
 crates/kiri/src/daemon/domains.rs::domains_report_live_moves_step_aside_and_reclaim	#1527	the host relay needed authoritative serving ports after live domain changes

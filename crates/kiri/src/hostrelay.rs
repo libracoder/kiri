@@ -2056,6 +2056,16 @@ mod tests {
         assert_eq!(dynamic(&report, 17433), None);
         report["http"]["serving"] = false.into();
         assert_eq!(dynamic(&report, 17433), Some(17433));
+        // Explicitly disabled domains (`kiri domains off` / node mode) still carry
+        // valid port numbers with serving=false so host_loopback stays usable.
+        let disabled = serde_json::json!({
+            "enabled": false,
+            "http": {"port": 80, "running": false, "serving": false},
+            "https": {"port": 443, "running": false, "serving": false},
+            "host_loopback": true,
+        });
+        assert_eq!(dynamic(&disabled, 80), Some(80));
+        assert_eq!(dynamic(&disabled, 443), Some(443));
         report["http"]["serving"] = true.into();
         assert_eq!(dynamic(&report, 17433), None);
         report["host_loopback"] = false.into();

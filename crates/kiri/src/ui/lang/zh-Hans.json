@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "点击行将在完整页面打开",
   "Interactive shell in {name}.": "{name} 中的交互式 Shell。",
   "Shell exited": "Shell 已退出",
-  "Reconnect": "重新连接"
+  "Reconnect": "重新连接",
+  "Container domains": "容器域名",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "关闭以停止 HTTP 和 HTTPS 路由器，并将端口 {http} 和 {https} 留给其他应用使用。",
+  "Off: ports {http} and {https} are free for other apps.": "已关闭：端口 {http} 和 {https} 已释放给其他应用。"
 }

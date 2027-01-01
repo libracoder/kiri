@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Eilutės atveriamos visame puslapyje",
   "Interactive shell in {name}.": "Interaktyvus apvalkalas konteineryje {name}.",
   "Shell exited": "Apvalkalas baigė darbą",
-  "Reconnect": "Prisijungti iš naujo"
+  "Reconnect": "Prisijungti iš naujo",
+  "Container domains": "Konteinerių domenai",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Išjunkite, kad sustabdytumėte HTTP ir HTTPS maršrutizatorius ir atlaisvintumėte prievadus {http} bei {https} kitoms programoms.",
+  "Off: ports {http} and {https} are free for other apps.": "Išjungta: prievadai {http} ir {https} laisvi kitoms programoms."
 }

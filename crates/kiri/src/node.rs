@@ -518,7 +518,7 @@ fn switch(on: bool, yes: bool) -> io::Result<()> {
     println!(
         "{}",
         if on {
-            "Node mode is on: kiri.service runs with KillMode=process, and containers run under /sys/fs/cgroup/kiri"
+            "Node mode is on: kiri.service runs with KillMode=process, containers run under /sys/fs/cgroup/kiri, and container domains are off by default so ports 80 and 443 stay free"
         } else {
             "Node mode is off: kiri.service is back to its own settings"
         }

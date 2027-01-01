@@ -14,6 +14,8 @@ sudo kiri node enable --yes
 
 `kiri node enable` writes `node = true` in `/etc/kiri/cri.toml` and installs the systemd drop-in (`/etc/systemd/system/kiri.service.d/node.conf`) setting `KillMode=process`, `RestartPreventExitStatus=78`, and `ManagedOOMPreference=omit`, so per-pod `kiri-keeper` processes survive daemon upgrades and restarts without restarting running pods.
 
+In node mode, Kiri leaves its `*.kiri.local` HTTP/HTTPS domain routers off by default so host ports `80` and `443` remain free for Kubernetes `hostNetwork` ingress controllers (Traefik, NGINX, Envoy). Run `sudo kiri domains on` or `sudo kiri domains set --http 8080 --https 8443` to opt back in.
+
 4. Point kubelet (`kubeadm`, `k3s`, `RKE2`, `k0s`, `MicroK8s`, AWS EKS custom AMI / nodeadm, or standalone kubelet) at Kiri's CRI socket:
 
 - **kubeadm**: `kubeadm init --cri-socket=unix:///run/kiri/cri.sock` (or `nodeRegistration.criSocket: unix:///run/kiri/cri.sock` in `InitConfiguration`/`JoinConfiguration`)

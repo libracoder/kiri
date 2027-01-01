@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Редовете се отварят на цяла страница",
   "Interactive shell in {name}.": "Интерактивна обвивка в {name}.",
   "Shell exited": "Обвивката приключи",
-  "Reconnect": "Свържи отново"
+  "Reconnect": "Свържи отново",
+  "Container domains": "Домейни на контейнерите",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Изключете, за да спрете HTTP и HTTPS маршрутизаторите и да освободите портове {http} и {https} за други приложения.",
+  "Off: ports {http} and {https} are free for other apps.": "Изключено: портове {http} и {https} са свободни за други приложения."
 }

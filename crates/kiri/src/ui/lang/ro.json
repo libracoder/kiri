@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Rândurile se deschid pe o pagină întreagă",
   "Interactive shell in {name}.": "Shell interactiv în {name}.",
   "Shell exited": "Shell-ul s-a închis",
-  "Reconnect": "Reconectare"
+  "Reconnect": "Reconectare",
+  "Container domains": "Domenii containere",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Dezactivează pentru a opri ruterele HTTP și HTTPS și a lăsa porturile {http} și {https} libere pentru alte aplicații.",
+  "Off: ports {http} and {https} are free for other apps.": "Dezactivat: porturile {http} și {https} sunt libere pentru alte aplicații."
 }

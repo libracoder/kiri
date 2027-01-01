@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "ረድፎች በሙሉ ገጽ ይከፈታሉ",
   "Interactive shell in {name}.": "በ{name} ውስጥ መስተጋብራዊ ሼል።",
   "Shell exited": "ሼሉ ወጥቷል",
-  "Reconnect": "እንደገና አገናኝ"
+  "Reconnect": "እንደገና አገናኝ",
+  "Container domains": "የኮንቴይነር ዶሜኖች",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "የHTTP እና HTTPS ራውተሮችን ለማቆም እና ወደቦች {http} እና {https} ለሌሎች መተግበሪያዎች ነፃ ለማድረግ ያጥፉት።",
+  "Off: ports {http} and {https} are free for other apps.": "ጠፍቷል: ወደቦች {http} እና {https} ለሌሎች መተግበሪያዎች ነፃ ናቸው።"
 }

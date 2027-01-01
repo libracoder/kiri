@@ -5,6 +5,7 @@
 const R = [];
 const t = (name, fn) => { try { fn(); R.push("PASS " + name); } catch (e) { R.push("FAIL " + name + ": " + e.message); } };
 const rpEvent = (http, https, extra = {}) => ({ type: "routerports",
+  ...(extra.enabled !== undefined ? { enabled: extra.enabled } : {}),
   http: { port: http, default: 80, serving: true, env: null, ...(extra.http || {}) },
   https: { port: https, default: 443, serving: true, env: null, ...(extra.https || {}) } });
 const domains = () => { prefs.tab = "domains"; show("settings"); };
@@ -21,6 +22,7 @@ kiri.on(rpEvent(80, 443));
 domains();
 for (const id of ["rp-http", "rp-https"]) if (document.getElementById(id)) items.push(`domains ports field ${id}`);
 if (document.querySelector("#content [data-saverp]")) items.push("domains ports button");
+if (document.querySelector('#content [data-rpon="0"]') && document.querySelector('#content [data-rpon="1"]')) items.push("domains on/off switch");
 
 t("the boxes show the ports, and the button waits for a change", () => {
   if (document.getElementById("rp-http").value !== "80" || document.getElementById("rp-https").value !== "443") throw new Error("wrong values");
@@ -79,6 +81,96 @@ t("localUrl hides dead domain links when the router is off or paused, keeping pu
   if (!localUrl(ctr, "web").endsWith("web.kiri.localhost")) throw new Error("restored localUrl: " + localUrl(ctr, "web"));
   if (!document.querySelector(".sub-addr")) throw new Error("domain link not restored");
   kiri.on({ type: "lists", containers: [], images: [], volumes: [], networks: [] });
+});
+t("turning container domains off sends enabled:false and hides active-router ports text", () => {
+  kiri.on(rpEvent(80, 443, { enabled: true }));
+  domains();
+  sent.length = 0;
+  document.querySelector('#content [data-rpon="0"]').click();
+  const offMsg = sent.find((x) => x.type === "setrouterports");
+  if (!offMsg || offMsg.value.enabled !== false) throw new Error("sent " + JSON.stringify(sent));
+  kiri.on(rpEvent(80, 443, { enabled: false, http: { running: false, serving: false }, https: { running: false, serving: false } }));
+  domains();
+  const txt = document.querySelector("#content .settings").textContent;
+  if (/in use/.test(txt) || /Names answer on/.test(txt)) throw new Error("contradictory text while disabled: " + txt);
+  if (document.getElementById("rp-http") || document.querySelector("#content [data-saverp]")) throw new Error("ports controls shown while disabled");
+  if (!/Off: ports 80 and 443 are free/.test(txt)) throw new Error("missing off description");
+  sent.length = 0;
+  document.querySelector('#content [data-rpon="1"]').click();
+  const onMsg = sent.find((x) => x.type === "setrouterports");
+  if (!onMsg || onMsg.value.enabled !== true) throw new Error("sent " + JSON.stringify(sent));
+});
+t("lists refreshes stale routerports after the cache window so CLI changes update links", () => {
+  kiri.on(rpEvent(80, 443, { enabled: true }));
+  ui.rpAt = Date.now() - 31000;
+  sent.length = 0;
+  kiri.on({ type: "lists", containers: [], images: [], volumes: [], networks: [] });
+  if (!sent.some((m) => m.type === "routerports")) throw new Error("did not refresh routerports after 30s");
+});
+t("a late background refresh keeps in-flight port edits and reverting an edit does not stall refreshes", () => {
+  kiri.on({ ...rpEvent(80, 443, { enabled: true }), saved: true });
+  domains();
+  // Focus and start typing 8080 while a periodic background refresh reply arrives.
+  requestRouterPorts();
+  const input = document.getElementById("rp-http");
+  input.focus();
+  put("rp-http", "8080");
+  kiri.on({ ...rpEvent(80, 443, { enabled: true }), saved: false });
+  if (document.activeElement?.id !== "rp-http") throw new Error("late refresh dropped keyboard focus");
+  if (document.getElementById("rp-http").value !== "8080") throw new Error("late refresh cleared input");
+  const b = document.querySelector("#content [data-saverp]");
+  if (b.disabled) throw new Error("late refresh disabled Save");
+  // Failed background refresh followed by recovery keeps the in-flight draft.
+  requestRouterPorts();
+  kiri.on({ type: "routerports", error: "temporary timeout", saved: false });
+  requestRouterPorts();
+  kiri.on({ ...rpEvent(80, 443, { enabled: true }), saved: false });
+  if (document.getElementById("rp-http").value !== "8080") throw new Error("recovery after failed refresh lost draft");
+  if (document.querySelector("#content [data-saverp]").disabled) throw new Error("recovery disabled Save");
+  // Start a background refresh, then Save 8080; a stale reply from that earlier refresh must not revert 8080 to 80.
+  requestRouterPorts();
+  sent.length = 0;
+  document.querySelector("#content [data-saverp]").click();
+  const m = sent.find((x) => x.type === "setrouterports");
+  if (!m || m.value.http !== 8080 || m.value.https !== 443) throw new Error("Save sent wrong port after late refresh: " + JSON.stringify(sent));
+  kiri.on({ ...rpEvent(8080, 443, { enabled: true }), saved: true });
+  kiri.on({ ...rpEvent(80, 443, { enabled: true }), saved: false });
+  if (ui.rports.http.port !== 8080 || document.getElementById("rp-http").value !== "8080") throw new Error("stale background reply reverted saved port");
+  // Stale background response after Off must not re-enable domains or restore dead links.
+  requestRouterPorts();
+  document.querySelector('#content [data-rpon="0"]').click();
+  kiri.on({ ...rpEvent(8080, 443, { enabled: false, http: { running: false, serving: false }, https: { running: false, serving: false } }), saved: true });
+  kiri.on({ ...rpEvent(8080, 443, { enabled: true, http: { running: true, serving: true }, https: { running: true, serving: true } }), saved: false });
+  if (ui.rports.enabled !== false || localUrl({ Labels: {} }, "web") !== "") throw new Error("stale background reply re-enabled domains");
+  // Failed background refresh (even consecutive ones) after confirmed Off must not restore dead links.
+  requestRouterPorts();
+  kiri.on({ type: "routerports", error: "timeout 1", saved: false });
+  kiri.on({ type: "routerports", error: "timeout 2", saved: false });
+  if (localUrl({ Labels: {} }, "web") !== "") throw new Error("failed background refresh restored dead links after Off");
+  // Unsaved edit with NO request in flight (even after leaving Domains) must still poll on lists so CLI Off updates links.
+  kiri.on({ ...rpEvent(80, 443, { enabled: true }), saved: true });
+  domains();
+  put("rp-http", "8080");
+  show("containers");
+  ui.rpAt = Date.now() - 31000;
+  sent.length = 0;
+  kiri.on({ type: "lists", containers: [], images: [], volumes: [], networks: [] });
+  if (!sent.some((m) => m.type === "routerports")) throw new Error("unsaved edit stalled periodic refresh");
+  kiri.on({ ...rpEvent(80, 443, { enabled: false, http: { running: false, serving: false }, https: { running: false, serving: false } }), saved: false });
+  if (localUrl({ Labels: {} }, "web") !== "" || Object.keys(ui.rpDraft).length) throw new Error("CLI disable did not clear draft and links");
+  // Edit 80 -> 800 -> 80, then CLI changes port to 8888: reverted draft must clear and show 8888 with Save disabled.
+  kiri.on({ ...rpEvent(80, 443, { enabled: true }), saved: true });
+  domains();
+  put("rp-http", "800");
+  put("rp-http", "80");
+  ui.rpAt = Date.now() - 31000;
+  sent.length = 0;
+  kiri.on({ type: "lists", containers: [], images: [], volumes: [], networks: [] });
+  if (!sent.some((m) => m.type === "routerports")) throw new Error("reverted draft stalled periodic refresh");
+  kiri.on({ ...rpEvent(8888, 443, { enabled: true }), saved: false });
+  if (document.getElementById("rp-http").value !== "8888" || !document.querySelector("#content [data-saverp]").disabled) {
+    throw new Error("reverted draft hid CLI port change: " + document.getElementById("rp-http").value);
+  }
 });
 t("with no engine, the row says to start Kiri", () => {
   kiri.on({ type: "routerports", error: "connection refused" });

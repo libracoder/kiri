@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Řádky se otevírají na celou stránku",
   "Interactive shell in {name}.": "Interaktivní shell v {name}.",
   "Shell exited": "Shell byl ukončen",
-  "Reconnect": "Znovu připojit"
+  "Reconnect": "Znovu připojit",
+  "Container domains": "Domény kontejnerů",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Vypnutím zastavíte směrovače HTTP a HTTPS a uvolníte porty {http} a {https} pro ostatní aplikace.",
+  "Off: ports {http} and {https} are free for other apps.": "Vypnuto: porty {http} a {https} jsou volné pro ostatní aplikace."
 }

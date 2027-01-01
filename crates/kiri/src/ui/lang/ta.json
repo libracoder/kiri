@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "வரிசைகள் முழுப் பக்கத்தில் திறக்கும்",
   "Interactive shell in {name}.": "{name} இல் ஊடாடும் ஷெல்.",
   "Shell exited": "ஷெல் வெளியேறியது",
-  "Reconnect": "மீண்டும் இணை"
+  "Reconnect": "மீண்டும் இணை",
+  "Container domains": "கன்டெய்னர் டொமைன்கள்",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "HTTP மற்றும் HTTPS ரவுட்டர்களை நிறுத்தி, பிற செயலிகளுக்காக {http} மற்றும் {https} போர்ட்களை விடுவிக்க இதை அணைக்கவும்.",
+  "Off: ports {http} and {https} are free for other apps.": "அணைக்கப்பட்டது: {http} மற்றும் {https} போர்ட்கள் பிற செயலிகளுக்காக காலியாக உள்ளன."
 }

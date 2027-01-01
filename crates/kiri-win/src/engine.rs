@@ -2942,15 +2942,24 @@ fn roots_need_sending(last: Option<&str>, digest: &str, force: bool) -> bool {
 
 /// Settings → Domains: reads (or moves, then reads) the routers' ports. The
 /// routers listen on WSL's loopback; WSL forwards their port to Windows'.
+/// Serialized so a background read can never emit an older snapshot after a
+/// newer save. The read uses `get_background` so periodic UI refreshes never
+/// reset the daemon's idle sleep timer.
 fn router_ports(set: Option<Value>) {
+    static IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = IO.lock().unwrap_or_else(|e| e.into_inner());
+    let saved = set.is_some();
     if let Some(body) = set {
+        let toggle_only = body.get("enabled").is_some() && body.get("http").is_none() && body.get("https").is_none();
+        let msg = if toggle_only { tr("Saved") } else { tr("Ports changed") };
         match expect_ok(client::request("POST", "/kiri/domains", Some(&body))) {
-            Ok(()) => emit(notice("ok", &tr("Ports changed"))),
+            Ok(()) => emit(notice("ok", &msg)),
             Err(e) => emit(notice("error", &trf("Could not change the ports: {error}", &[("error", &e)]))),
         }
     }
-    let mut v = client::get("/kiri/domains").unwrap_or_else(|e| json!({"error": e.to_string()}));
+    let mut v = client::get_background("/kiri/domains").unwrap_or_else(|e| json!({"error": e.to_string()}));
     v["type"] = json!("routerports");
+    v["saved"] = json!(saved);
     emit(v.to_string());
 }
 

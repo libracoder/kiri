@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Hàng mở thành trang đầy đủ",
   "Interactive shell in {name}.": "Shell tương tác trong {name}.",
   "Shell exited": "Shell đã thoát",
-  "Reconnect": "Kết nối lại"
+  "Reconnect": "Kết nối lại",
+  "Container domains": "Tên miền container",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Tắt để dừng bộ định tuyến HTTP và HTTPS và giữ cổng {http} và {https} trống cho các ứng dụng khác.",
+  "Off: ports {http} and {https} are free for other apps.": "Đã tắt: cổng {http} và {https} đang trống cho các ứng dụng khác."
 }

@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "A sorok teljes oldalon nyílnak meg",
   "Interactive shell in {name}.": "Interaktív parancsértelmező itt: {name}.",
   "Shell exited": "A parancsértelmező kilépett",
-  "Reconnect": "Újracsatlakozás"
+  "Reconnect": "Újracsatlakozás",
+  "Container domains": "Konténerdomainek",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Kapcsold ki a HTTP és HTTPS útválasztók leállításához, hogy a(z) {http} és {https} portok szabadok maradjanak más alkalmazásoknak.",
+  "Off: ports {http} and {https} are free for other apps.": "Kikapcsolva: a(z) {http} és {https} portok szabadok más alkalmazásoknak."
 }

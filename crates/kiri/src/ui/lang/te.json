@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "వరుసలు పూర్తి పేజీలో తెరుచుకుంటాయి",
   "Interactive shell in {name}.": "{name} లో ఇంటరాక్టివ్ షెల్.",
   "Shell exited": "షెల్ ముగిసింది",
-  "Reconnect": "మళ్లీ కనెక్ట్ చేయండి"
+  "Reconnect": "మళ్లీ కనెక్ట్ చేయండి",
+  "Container domains": "కంటైనర్ డొమైన్‌లు",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "HTTP మరియు HTTPS రూటర్‌లను ఆపి, ఇతర యాప్‌ల కోసం {http} మరియు {https} పోర్ట్‌లను ఖాళీగా ఉంచడానికి ఆఫ్ చేయండి.",
+  "Off: ports {http} and {https} are free for other apps.": "ఆఫ్: {http} మరియు {https} పోర్ట్‌లు ఇతర యాప్‌లకు ఖాళీగా ఉన్నాయి."
 }

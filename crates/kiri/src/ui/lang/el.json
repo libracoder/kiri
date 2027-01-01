@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Οι γραμμές ανοίγουν σε πλήρη σελίδα",
   "Interactive shell in {name}.": "Διαδραστικό κέλυφος στο {name}.",
   "Shell exited": "Το κέλυφος τερματίστηκε",
-  "Reconnect": "Επανασύνδεση"
+  "Reconnect": "Επανασύνδεση",
+  "Container domains": "Τομείς κοντέινερ",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Απενεργοποιήστε το για να σταματήσετε τους δρομολογητές HTTP και HTTPS και να αφήσετε ελεύθερες τις θύρες {http} και {https} για άλλες εφαρμογές.",
+  "Off: ports {http} and {https} are free for other apps.": "Ανενεργό: οι θύρες {http} και {https} είναι ελεύθερες για άλλες εφαρμογές."
 }

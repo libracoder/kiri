@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Rader åpnes på en hel side",
   "Interactive shell in {name}.": "Interaktivt skall i {name}.",
   "Shell exited": "Skallet avsluttet",
-  "Reconnect": "Koble til på nytt"
+  "Reconnect": "Koble til på nytt",
+  "Container domains": "Beholderdomener",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Slå av for å stoppe HTTP- og HTTPS-ruterne og la portene {http} og {https} være ledige for andre apper.",
+  "Off: ports {http} and {https} are free for other apps.": "Av: portene {http} og {https} er ledige for andre apper."
 }

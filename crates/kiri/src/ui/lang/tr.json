@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Satırlar tam sayfada açılır",
   "Interactive shell in {name}.": "{name} içinde etkileşimli kabuk.",
   "Shell exited": "Kabuk kapandı",
-  "Reconnect": "Yeniden bağlan"
+  "Reconnect": "Yeniden bağlan",
+  "Container domains": "Konteyner alan adları",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "HTTP ve HTTPS yönlendiricilerini durdurmak ve {http} ile {https} portlarını diğer uygulamalar için boş bırakmak üzere kapatın.",
+  "Off: ports {http} and {https} are free for other apps.": "Kapalı: {http} ve {https} portları diğer uygulamalar için boş."
 }

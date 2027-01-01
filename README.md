@@ -177,7 +177,7 @@ kiri machine create dev --distro ubuntu && kiri machine shell dev
 | `kiri hive \| kiri fleet ...` | Manage Kiri Linux clusters and node fleets (`kiri-node-ctl`) |
 | `kiri share PORT\|CONTAINER [--name N]` | Publish a local port or container at a public URL |
 | `kiri import [orbstack \| desktop-linux]` | Import images, volumes and containers (macOS and Windows; `orbstack` on macOS only) |
-| `kiri domains [set --http N --https N \| reset] [--json]` | Show or change local domain router ports |
+| `kiri domains [on \| off \| set --http N --https N \| reset] [--json]` | Show, toggle, or change local domain router ports |
 | `kiri registry [insecure \| mirror] [list \| add X \| remove X]` | Manage insecure registries and Docker Hub mirrors |
 | `kiri proxy [status \| set OPTIONS \| system \| off \| import PATH \| example]` | Manage proxy settings |
 | `kiri gpu [status \| enable \| disable \| setup \| inference \| test \| dra-plugin \| dra-manifest]` | Manage GPU passthrough (beta), Linux CDI specs and the Kubernetes DRA plugin |

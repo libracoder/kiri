@@ -23,6 +23,11 @@ pub const RESOLVER: &str = "/etc/resolver/kiri.local";
 pub const SUFFIX: &str = "kiri.local";
 
 pub fn start() -> io::Result<()> {
+    static STARTED: Mutex<bool> = Mutex::new(false);
+    let mut started = STARTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *started {
+        return Ok(());
+    }
     let sock = UdpSocket::bind(("127.0.0.1", PORT))?;
     std::thread::Builder::new().name("kiri-dns".into()).spawn(move || {
         let mut buf = [0u8; 512];
@@ -33,6 +38,7 @@ pub fn start() -> io::Result<()> {
             }
         }
     })?;
+    *started = true;
     Ok(())
 }
 

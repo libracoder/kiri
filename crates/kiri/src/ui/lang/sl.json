@@ -2250,5 +2250,8 @@
   "Rows open in a full page": "Vrstice se odprejo na celotni strani",
   "Interactive shell in {name}.": "Interaktivna lupina v {name}.",
   "Shell exited": "Lupina se je končala",
-  "Reconnect": "Znova poveži"
+  "Reconnect": "Znova poveži",
+  "Container domains": "Domene vsebnikov",
+  "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Izklopite, da ustavite usmerjevalnika HTTP in HTTPS ter sprostite vrati {http} in {https} za druge aplikacije.",
+  "Off: ports {http} and {https} are free for other apps.": "Izklopljeno: vrati {http} in {https} sta prosti za druge aplikacije."
 }
