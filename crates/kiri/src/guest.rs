@@ -327,7 +327,7 @@ impl Guest {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
-                    "KIRI_BOX_BACKEND=kvm requires guest kernel ({KERNEL}) and initramfs.cpio (set KIRI_GUEST_DIR)"
+                    "KIRI_BOX_BACKEND=kvm requires guest kernel ({BOX_KERNEL} or {KERNEL}) and initramfs ({BOX_INITRD} or initramfs.cpio); set KIRI_GUEST_DIR"
                 ),
             )
         })?;
@@ -335,11 +335,12 @@ impl Guest {
             tag: MAC_TAG.to_owned(),
             dirs: opts.share_dirs.clone(),
         });
+        let (kernel, initrd) = resolve_guest_assets(&dir, true);
         Ok(Config {
             cpus: opts.cpus.unwrap_or(2),
             memory_mib: opts.memory_mib.unwrap_or(1024),
-            kernel: dir.join(KERNEL),
-            initrd: dir.join("initramfs.cpio"),
+            kernel,
+            initrd,
             initrd_fd: None,
             kubelet_root: None,
             cmdline: Self::kernel_cmdline_for(opts, cfg!(target_arch = "x86_64"), true),
@@ -467,7 +468,7 @@ impl Guest {
     /// The VM: kernel, initramfs, data disk, NAT, the Mac's files, Rosetta.
     #[cfg(target_os = "macos")]
     fn vm_config(opts: &BootOptions) -> io::Result<Config> {
-        let dir = guest_dir();
+        let dir = guest_dir(opts.sandbox);
         let cmdline = Self::kernel_cmdline(opts);
         let (shared_nat, userspace_nat) = if opts.sandbox {
             (false, false)
@@ -487,11 +488,12 @@ impl Guest {
         } else {
             opts.data_disk.then(mac_share)
         };
+        let (kernel, initrd) = resolve_guest_assets(&dir, opts.sandbox);
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
             memory_mib: opts.memory_mib.unwrap_or(1024),
-            kernel: dir.join(KERNEL),
-            initrd: dir.join("initramfs.cpio"),
+            kernel,
+            initrd,
             cmdline,
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
@@ -1158,6 +1160,41 @@ pub const KERNEL: &str = "bzImage";
 #[cfg(not(target_arch = "x86_64"))]
 pub const KERNEL: &str = "Image";
 
+/// Stripped sandbox guest kernel (omits netfilter/IPVS/USB/NFS/dm-crypt/eBPF/BTF
+/// subsystems unused by `kiri box`), preferred when present in `guest_dir`.
+#[cfg(target_arch = "x86_64")]
+pub const BOX_KERNEL: &str = "bzImage-box";
+#[cfg(not(target_arch = "x86_64"))]
+pub const BOX_KERNEL: &str = "Image-box";
+
+/// Minimal sandbox initramfs containing only `/init` (no ext4 tools),
+/// preferred for `kiri box` when present in `guest_dir`.
+pub const BOX_INITRD: &str = "initramfs-box.cpio";
+
+/// Picks `(kernel, initrd)` from `dir`. Sandbox microVMs prefer the stripped
+/// `BOX_KERNEL` and minimal `BOX_INITRD` when available and fall back cleanly
+/// to the full engine assets (`KERNEL` + `initramfs.cpio`).
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn resolve_guest_assets(dir: &std::path::Path, sandbox: bool) -> (PathBuf, PathBuf) {
+    if sandbox {
+        let box_kernel = dir.join(BOX_KERNEL);
+        let box_initrd = dir.join(BOX_INITRD);
+        let kernel = if box_kernel.is_file() { box_kernel } else { dir.join(KERNEL) };
+        let initrd = if box_initrd.is_file() { box_initrd } else { dir.join("initramfs.cpio") };
+        return (kernel, initrd);
+    }
+    (dir.join(KERNEL), dir.join("initramfs.cpio"))
+}
+
+/// True when `dir` holds a usable kernel + initramfs pair for Linux KVM boxes
+/// (either the stripped sandbox assets or the full engine assets).
+#[cfg(any(target_os = "linux", test))]
+fn has_linux_kvm_guest_assets(dir: &std::path::Path) -> bool {
+    let has_kernel = dir.join(BOX_KERNEL).is_file() || dir.join(KERNEL).is_file();
+    let has_initrd = dir.join(BOX_INITRD).is_file() || dir.join("initramfs.cpio").is_file();
+    has_kernel && has_initrd
+}
+
 /// Whether this process runs under Rosetta (`sysctl.proc_translated`).
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 fn translated() -> bool {
@@ -1219,7 +1256,7 @@ fn select_linux_box_kvm(mode: LinuxBoxBackendMode, kvm_ok: bool, has_guest_asset
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!(
-                        "KIRI_BOX_BACKEND=kvm requires guest kernel ({KERNEL}) and initramfs.cpio (set KIRI_GUEST_DIR)"
+                        "KIRI_BOX_BACKEND=kvm requires guest kernel ({BOX_KERNEL} or {KERNEL}) and initramfs ({BOX_INITRD} or initramfs.cpio); set KIRI_GUEST_DIR"
                     ),
                 ));
             }
@@ -1313,10 +1350,9 @@ pub fn requested_box_isolation_want() -> io::Result<BoxIsolationWant> {
 /// repo checkout (`guest/out[/x86_64]`).
 #[cfg(target_os = "linux")]
 fn linux_kvm_guest_dir() -> Option<PathBuf> {
-    let has_assets = |d: &std::path::Path| d.join(KERNEL).is_file() && d.join("initramfs.cpio").is_file();
     if let Some(d) = std::env::var_os("KIRI_GUEST_DIR").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(d);
-        return has_assets(&p).then_some(p);
+        return has_linux_kvm_guest_assets(&p).then_some(p);
     }
     let exe = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e));
     let mut candidates = Vec::new();
@@ -1336,21 +1372,29 @@ fn linux_kvm_guest_dir() -> Option<PathBuf> {
     {
         candidates.push(repo.join(built));
     }
-    candidates.into_iter().find(|d| has_assets(d))
+    candidates.into_iter().find(|d| has_linux_kvm_guest_assets(d))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bundled_guest_dir_matches(dir: &std::path::Path, sandbox: bool) -> bool {
+    dir.join(KERNEL).is_file() || (sandbox && dir.join(BOX_KERNEL).is_file())
 }
 
 #[cfg(target_os = "macos")]
 /// Where the kernel and initramfs live: `KIRI_GUEST_DIR`, else
 /// `Kiri.app/Contents/Resources/guest` when running from the app, else the
 /// in-repo build output (development).
-pub fn guest_dir() -> PathBuf {
+pub fn guest_dir(sandbox: bool) -> PathBuf {
     if let Some(d) = std::env::var_os("KIRI_GUEST_DIR") {
         return PathBuf::from(d);
     }
     // Through its links: `kiri` on the PATH is one (~/.kiri/bin/kiri), and
     // the guest is beside the binary it leads to, not beside the link.
     let exe = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e));
-    let bundled = exe.as_ref().and_then(|e| e.parent().map(|d| d.join("../Resources/guest"))).filter(|d| d.join(KERNEL).is_file());
+    let bundled = exe
+        .as_ref()
+        .and_then(|e| e.parent().map(|d| d.join("../Resources/guest")))
+        .filter(|d| bundled_guest_dir_matches(d, sandbox));
     // From a checkout: what `cargo xtask guest`/`kernel` built, the Intel
     // guest under guest/out/x86_64. Found from the binary's place in
     // target/<profile>/, not a path compiled in, so no build machine's
@@ -1365,6 +1409,40 @@ pub fn guest_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_prefers_stripped_kernel_and_minimal_initrd_with_fallback() {
+        let dir = std::env::temp_dir().join(format!("kiri-guest-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Empty directory: no KVM assets; fallback resolves to full engine names.
+        assert!(!has_linux_kvm_guest_assets(&dir));
+        assert_eq!(resolve_guest_assets(&dir, true), (dir.join(KERNEL), dir.join("initramfs.cpio")));
+        assert_eq!(resolve_guest_assets(&dir, false), (dir.join(KERNEL), dir.join("initramfs.cpio")));
+
+        // Only full assets present: sandbox falls back cleanly to full assets.
+        std::fs::write(dir.join(KERNEL), b"engine-kernel").unwrap();
+        std::fs::write(dir.join("initramfs.cpio"), b"engine-initrd").unwrap();
+        assert!(has_linux_kvm_guest_assets(&dir));
+        assert_eq!(resolve_guest_assets(&dir, true), (dir.join(KERNEL), dir.join("initramfs.cpio")));
+
+        // Add box assets: sandbox picks box assets while full engine still picks full assets.
+        std::fs::write(dir.join(BOX_KERNEL), b"box-kernel").unwrap();
+        std::fs::write(dir.join(BOX_INITRD), b"box-initrd").unwrap();
+        assert_eq!(resolve_guest_assets(&dir, true), (dir.join(BOX_KERNEL), dir.join(BOX_INITRD)));
+        assert_eq!(resolve_guest_assets(&dir, false), (dir.join(KERNEL), dir.join("initramfs.cpio")));
+
+        // Only box assets present: KVM detection and macOS sandbox bundle discovery both succeed.
+        std::fs::remove_file(dir.join(KERNEL)).unwrap();
+        std::fs::remove_file(dir.join("initramfs.cpio")).unwrap();
+        assert!(has_linux_kvm_guest_assets(&dir));
+        assert!(bundled_guest_dir_matches(&dir, true));
+        assert!(!bundled_guest_dir_matches(&dir, false));
+        assert_eq!(resolve_guest_assets(&dir, true), (dir.join(BOX_KERNEL), dir.join(BOX_INITRD)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Only an Intel guest gets tsc=reliable: an arm64 kernel does not know
     /// the word and would hand it to init.

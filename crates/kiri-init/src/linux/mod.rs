@@ -509,7 +509,10 @@ fn early_cmdline_has_box() -> bool {
 /// current root is the initramfs, and containers need pivot_root (chroot
 /// alone can be escaped). This is what switch_root does for normal systems.
 fn leave_initramfs() -> io::Result<()> {
-    let is_box = early_cmdline_has_box();
+    // Minimal `initramfs-box.cpio` omits ext4 tools entirely, so skip mounting
+    // `/proc` and staging/unlinking tools when `/sbin/e2fsck` is absent.
+    let has_fs_tools = std::path::Path::new("/sbin/e2fsck").exists();
+    let is_box = has_fs_tools && early_cmdline_has_box();
     sys::mkdir(c"/root", 0o755);
     mount(c"root", c"/root", c"tmpfs", 0, Some(c"mode=0755"))?;
     // /lib/modules for containers that bind it (kind does); the kernel has
@@ -519,10 +522,12 @@ fn leave_initramfs() -> io::Result<()> {
     }
     // Sandbox microVMs have no ext4 data disk, so unlink the ~3.5 MiB ext4 tools
     // directly from initramfs instead of copying and deleting them via `/root`.
-    if is_box {
-        discard_boot_fs_tools_in_initramfs();
-    } else {
-        stage_boot_fs_tools_into_root();
+    if has_fs_tools {
+        if is_box {
+            discard_boot_fs_tools_in_initramfs();
+        } else {
+            stage_boot_fs_tools_into_root();
+        }
     }
     // Free the initramfs copy of this binary; the running image stays mapped.
     let _ = std::fs::remove_file("/init");

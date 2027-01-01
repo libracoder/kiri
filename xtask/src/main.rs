@@ -1,7 +1,7 @@
 //! Build tasks for Kiri. Run with `cargo xtask <task>`.
 //!
-//!   guest    build kiri-init for the guest and pack guest/out/initramfs.cpio
-//!   kernel   build the guest kernel into guest/out/Image (needs a Docker engine)
+//!   guest    build kiri-init for the guest and pack initramfs.cpio + initramfs-box.cpio
+//!   kernel   build the engine and sandbox guest kernels into guest/out (needs a Docker engine)
 //!   disk     make the empty data disk template guest/out/data.img (needs a Docker engine)
 //!   host     build the `kiri` binary and sign it with the virtualization entitlement
 //!   app      host + target/Kiri.app: the guest, the icon and a bundled docker CLI,
@@ -103,6 +103,14 @@ impl Arch {
         match self {
             Arch::Arm64 => "Image",
             Arch::X86_64 => "bzImage",
+        }
+    }
+
+    /// Stripped sandbox kernel file in guest/out and in the app.
+    fn box_kernel(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "Image-box",
+            Arch::X86_64 => "bzImage-box",
         }
     }
 
@@ -262,6 +270,18 @@ fn guest(root: &Path, arch: Arch) -> io::Result<()> {
     let path = arch.guest_out(root)?.join("initramfs.cpio");
     fs::write(&path, cpio.finish())?;
     println!("{} ({} KiB)", path.display(), fs::metadata(&path)?.len() / 1024);
+
+    // Minimal initramfs for `kiri box` sandboxes: `/init` only (no ext4 tools),
+    // saving ~3.5 MiB of initramfs unpacking and guest RAM per microVM.
+    let mut box_cpio = Cpio::default();
+    for dir in ["dev", "proc", "sys", "run", "tmp", "etc", "lib"] {
+        box_cpio.dir(dir);
+    }
+    box_cpio.char_dev("dev/console", 0o600, 5, 1);
+    box_cpio.file("init", 0o755, &init);
+    let box_path = arch.guest_out(root)?.join("initramfs-box.cpio");
+    fs::write(&box_path, box_cpio.finish())?;
+    println!("{} ({} KiB)", box_path.display(), fs::metadata(&box_path)?.len() / 1024);
     Ok(())
 }
 
@@ -1225,8 +1245,12 @@ fn app(root: &Path, arch: Arch, lite: bool, profile: Profile) -> io::Result<Path
     fs::copy(root.join("NOTICE"), res.join("NOTICE"))?;
     fs::copy(root.join("guest/kernel/SOURCE_OFFER.md"), res.join("KERNEL_SOURCE_OFFER.md"))?;
     let out = arch.guest_out(root)?;
-    for f in [arch.kernel(), "initramfs.cpio"] {
+    for f in [arch.kernel(), "initramfs.cpio", "initramfs-box.cpio"] {
         fs::copy(out.join(f), res.join("guest").join(f))?;
+    }
+    let box_kernel = out.join(arch.box_kernel());
+    if box_kernel.is_file() {
+        fs::copy(&box_kernel, res.join("guest").join(arch.box_kernel()))?;
     }
     // The disk template is 64 GiB sparse. Packed as a sparse tarball it is a
     // few hundred KB, and zips, notarization and downloads never see the

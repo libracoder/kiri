@@ -547,6 +547,8 @@ jobs:
             "$DEBIAN_IMG" sh /src/build.sh
           if [ "${{ matrix.arch }}" = x86_64 ]; then
             test -s "$RUNNER_TEMP/out/bzImage"
+            test -s "$RUNNER_TEMP/out/bzImage-box"
           else
             test -s "$RUNNER_TEMP/out/Image"
+            test -s "$RUNNER_TEMP/out/Image-box"
           fi

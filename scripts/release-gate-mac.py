@@ -6,9 +6,11 @@ Runs on an Apple Silicon Mac before a release is notarised or published:
     python3 scripts/release-gate-mac.py target/Kiri.app [--receipt target/release-gate-receipt.json]
 
 Checks:
-1. Contents/MacOS/kiri and Contents/Resources/guest/{Image,initramfs.cpio,data.img.tgz}
-   exist, initramfs.cpio contains init, sbin/e2fsck, and sbin/resize2fs, and
-   data.img.tgz unpacks to a 64 GiB sparse ext4 image without sparse_super2.
+1. Contents/MacOS/kiri and Contents/Resources/guest/{Image,Image-box,initramfs.cpio,initramfs-box.cpio,data.img.tgz}
+   exist, initramfs.cpio contains init, sbin/e2fsck, and sbin/resize2fs,
+   initramfs-box.cpio contains executable init and char dev/console without ext4
+   tools, and data.img.tgz unpacks to a 64 GiB sparse ext4 image without
+   sparse_super2.
 2. `codesign --verify --deep --strict` passes on Kiri.app and Contents/MacOS/kiri
    carries `com.apple.security.virtualization`.
 3. `tests/disk-grow.py` passes against the packaged binary and unpacked guest
@@ -39,7 +41,7 @@ EXT4_SUPER_MAGIC = 0xEF53
 EXT2_FEATURE_COMPAT_SPARSE_SUPER2 = 0x0200
 EXPECTED_TEMPLATE_BYTES = 64 << 30
 
-REQUIRED_GUEST_FILES = ("Image", "initramfs.cpio", "data.img.tgz")
+REQUIRED_GUEST_FILES = ("Image", "Image-box", "initramfs.cpio", "initramfs-box.cpio", "data.img.tgz")
 REQUIRED_INITRAMFS_TOOLS = ("init", "sbin/e2fsck", "sbin/resize2fs")
 
 
@@ -55,7 +57,7 @@ def _normalise_cpio_name(raw_name: str) -> str:
     return posixpath.normpath(name) if name else ""
 
 
-def parse_cpio_newc(data: bytes) -> dict[str, tuple[int, int, bytes]]:
+def parse_cpio_newc(data: bytes, label: str = "initramfs.cpio") -> dict[str, tuple[int, int, bytes]]:
     """Parse an uncompressed newc (070701/070702) initramfs archive.
 
     Returns a mapping of normalised archive path to (mode, filesize, payload).
@@ -110,7 +112,7 @@ def parse_cpio_newc(data: bytes) -> dict[str, tuple[int, int, bytes]]:
             entries[norm] = (mode, filesize, payload)
 
     if not saw_trailer:
-        raise GateError("initramfs.cpio is missing TRAILER!!! sentinel")
+        raise GateError(f"{label} is missing TRAILER!!! sentinel")
     return entries
 
 
@@ -118,27 +120,28 @@ def _resolve_cpio_entry(
     entries: dict[str, tuple[int, int, bytes]],
     path: str,
     depth: int = 0,
+    label: str = "initramfs.cpio",
 ) -> tuple[int, int]:
     if depth > 16:
-        raise GateError(f"initramfs symlink loop while resolving {path!r}")
+        raise GateError(f"{label} symlink loop while resolving {path!r}")
     if path not in entries:
-        raise GateError(f"initramfs.cpio is missing required entry {path!r}")
+        raise GateError(f"{label} is missing required entry {path!r}")
     mode, filesize, payload = entries[path]
     kind = stat.S_IFMT(mode)
     if kind == stat.S_IFLNK:
         target_raw = payload.decode("utf-8", errors="replace").rstrip("\x00")
         if not target_raw:
-            raise GateError(f"initramfs symlink {path!r} has an empty target")
+            raise GateError(f"{label} symlink {path!r} has an empty target")
         if target_raw.startswith("/"):
             resolved = _normalise_cpio_name(target_raw)
         else:
             parent = posixpath.dirname(path)
             resolved = _normalise_cpio_name(posixpath.join(parent, target_raw))
-        return _resolve_cpio_entry(entries, resolved, depth + 1)
+        return _resolve_cpio_entry(entries, resolved, depth + 1, label=label)
     if kind != stat.S_IFREG:
-        raise GateError(f"initramfs entry {path!r} is not a regular file (mode 0o{mode:o})")
+        raise GateError(f"{label} entry {path!r} is not a regular file (mode 0o{mode:o})")
     if filesize <= 0:
-        raise GateError(f"initramfs entry {path!r} is empty (0 bytes)")
+        raise GateError(f"{label} entry {path!r} is empty (0 bytes)")
     return mode, filesize
 
 
@@ -148,9 +151,28 @@ def verify_initramfs(
 ) -> None:
     if not cpio_path.is_file():
         raise GateError(f"missing initramfs archive: {cpio_path}")
-    entries = parse_cpio_newc(cpio_path.read_bytes())
+    label = cpio_path.name
+    entries = parse_cpio_newc(cpio_path.read_bytes(), label=label)
     for item in required:
-        _resolve_cpio_entry(entries, item)
+        _resolve_cpio_entry(entries, item, label=label)
+
+
+def verify_box_initramfs(cpio_path: Path) -> None:
+    if not cpio_path.is_file():
+        raise GateError(f"missing initramfs archive: {cpio_path}")
+    label = cpio_path.name
+    entries = parse_cpio_newc(cpio_path.read_bytes(), label=label)
+    mode, _ = _resolve_cpio_entry(entries, "init", label=label)
+    if (mode & 0o111) == 0:
+        raise GateError(f"{label} entry 'init' is not executable (mode 0o{mode:o})")
+    if "dev/console" not in entries:
+        raise GateError(f"{label} is missing required char device 'dev/console'")
+    con_mode, _, _ = entries["dev/console"]
+    if not stat.S_ISCHR(con_mode):
+        raise GateError(f"{label} entry 'dev/console' is not a char device (mode 0o{con_mode:o})")
+    for forbidden in ("sbin/e2fsck", "sbin/resize2fs"):
+        if forbidden in entries:
+            raise GateError(f"{label} must omit engine ext4 tool {forbidden!r}")
 
 
 def verify_ext4_superblock(
@@ -200,6 +222,7 @@ def unpack_and_verify_guest(app_path: Path, guest_stage_dir: Path) -> None:
             raise GateError(f"packaged guest asset is empty: {asset}")
 
     verify_initramfs(guest_dir / "initramfs.cpio")
+    verify_box_initramfs(guest_dir / "initramfs-box.cpio")
 
     guest_stage_dir.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
@@ -217,7 +240,7 @@ def unpack_and_verify_guest(app_path: Path, guest_stage_dir: Path) -> None:
     if hasattr(img_stat, "st_blocks") and img_stat.st_blocks * 512 >= img_stat.st_size // 4:
         raise GateError(f"{data_img}: unpacked template is not sparse ({img_stat.st_blocks * 512} bytes allocated)")
 
-    for name in ("Image", "initramfs.cpio"):
+    for name in ("Image", "Image-box", "initramfs.cpio", "initramfs-box.cpio"):
         shutil.copyfile(guest_dir / name, guest_stage_dir / name)
 
 
