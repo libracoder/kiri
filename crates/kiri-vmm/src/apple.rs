@@ -38,6 +38,9 @@ pub struct Config {
     pub agent_port: u32,
     /// Raw disk image for the guest's data (layers and containers): `/dev/vda`.
     pub disk: Option<PathBuf>,
+    /// Attach `disk` strictly read-only (`VIRTIO_BLK_F_RO` / VZ `readOnly`,
+    /// no exclusive lock so multiple sandboxes can share one immutable EROFS).
+    pub disk_read_only: bool,
     /// The host folders a bind mount may name, shared over virtiofs.
     pub share: Option<Share>,
     /// Share Rosetta with the guest over virtiofs under this tag, so it can
@@ -359,6 +362,7 @@ impl VzVm {
                 console,
                 agent_port: cfg.agent_port,
                 disk: cfg.disk.clone(),
+                disk_read_only: cfg.disk_read_only,
                 share: cfg.share.clone(),
                 rosetta_tag: cfg.rosetta_tag.clone(),
                 nat_mac: cfg.nat_mac.clone(),
@@ -1050,14 +1054,20 @@ fn build(
 
         if let Some(disk) = &cfg.disk {
             let disk_url = url(disk)?;
-            // Cached with fsync: Apple's "full" sync is much slower, and the
-            // disk only holds data the host can always send again.
+            // Cached with fsync for writable disks; read-only EROFS base images
+            // attach with readOnly=true and sync=None so concurrent sandboxes
+            // can share the same immutable file without lock contention.
+            let sync = if cfg.disk_read_only {
+                VZDiskImageSynchronizationMode::None
+            } else {
+                VZDiskImageSynchronizationMode::Fsync
+            };
             let attachment = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
                 VZDiskImageStorageDeviceAttachment::alloc(),
                 &disk_url,
-                false,
+                cfg.disk_read_only,
                 VZDiskImageCachingMode::Cached,
-                VZDiskImageSynchronizationMode::Fsync,
+                sync,
             )
             .map_err(|e| io::Error::other(format!("data disk: {}", describe(&e))))?;
             let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(

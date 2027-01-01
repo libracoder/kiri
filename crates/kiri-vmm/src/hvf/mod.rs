@@ -491,7 +491,7 @@ impl HvfVm {
 
             let blk = match &cfg.disk {
                 Some(path) => {
-                    let dev = VirtioBlk::open(path)?;
+                    let dev = VirtioBlk::open_with_mode(path, cfg.disk_read_only)?;
                     let blk_base = layout.virtio_base + VIRTIO_MMIO_STRIDE * 2;
                     slots.push(VirtioSlot { base: blk_base, size: VIRTIO_MMIO_STRIDE, spi: blk_intid - 32 });
                     mmio_ranges.push(MmioRange { base: blk_base, size: VIRTIO_MMIO_STRIDE, target: MmioTarget::Blk });
@@ -1291,6 +1291,7 @@ mod tests {
             console: None,
             agent_port: 1,
             disk: None,
+            disk_read_only: false,
             share: None,
             rosetta_tag: None,
             nat_mac: None,

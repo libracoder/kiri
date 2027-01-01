@@ -16,6 +16,7 @@
 //! how it ended) and `jobs/<job>.log` (background commands' output).
 
 mod agent;
+mod erofs;
 mod net;
 mod pool;
 mod serve;
@@ -744,8 +745,14 @@ fn start_cold(want: &BoxInfo, fresh: bool) -> io::Result<BoxInfo> {
             let _ = std::fs::remove_dir_all(dir);
         }
     };
-    // Pull or copy from the main store here, so progress and errors reach this terminal.
-    if let Err(e) = store::resolve_image(&want.image) {
+    // Pull or copy from the main store here, so progress and errors reach this terminal,
+    // and pre-warm the read-only EROFS cache before `serve`'s 60 s startup deadline begins.
+    let resolved = (|| -> io::Result<()> {
+        let sandbox_store = store::open_image_store()?;
+        let (image, _pins) = store::resolve_image_in_default(&sandbox_store, &want.image)?;
+        erofs::prewarm_image_erofs(&sandbox_store, &image)
+    })();
+    if let Err(e) = resolved {
         cleanup_pre_spawn(&pre_dir);
         return Err(e);
     }

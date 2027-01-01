@@ -432,6 +432,31 @@ pub fn serve(id: &str) -> io::Result<()> {
     // Linux host-process fallback, so KVM microVM boxes leave no empty folder.
     let sandbox_data_dir = cfg!(target_os = "linux").then(|| dir.join("agent-data"));
 
+    // Flatten the image's base layers into a cached read-only EROFS image when
+    // booting a microVM so the guest mounts `/dev/vda` directly instead of
+    // streaming and untarring every layer into tmpfs on every cold start.
+    // Hold the shared lease across `Guest::boot()` so concurrent LRU eviction
+    // cannot unlink the image before the hypervisor opens it.
+    let t_erofs = Instant::now();
+    #[cfg(target_os = "linux")]
+    let will_try_microvm = crate::guest::linux_box_will_use_kvm().unwrap_or(false);
+    #[cfg(not(target_os = "linux"))]
+    let will_try_microvm = true;
+    let erofs_lease = if will_try_microvm && !image.layers.is_empty() && super::erofs::enabled() {
+        match super::erofs::ensure_image_erofs(&store, &image) {
+            Ok(lease) => lease,
+            Err(super::erofs::ErofsError::Integrity(e)) => return Err(e),
+            Err(super::erofs::ErofsError::Fallback(e)) => {
+                eprintln!("kiri box: EROFS unavailable ({e}); falling back to layer streaming");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let erofs_elapsed = t_erofs.elapsed();
+    let base_erofs = erofs_lease.as_ref().map(|l| (l.hex.clone(), l.path.clone()));
+
     let mut guest = Guest::boot(&BootOptions {
         memory_mib: Some(info.memory_mib),
         cpus: Some(info.cpus),
@@ -439,8 +464,11 @@ pub fn serve(id: &str) -> io::Result<()> {
         sandbox: true,
         sandbox_data_dir,
         sandbox_id: Some(id.to_owned()),
+        base_erofs: base_erofs.clone(),
         ..Default::default()
     })?;
+    // Hypervisor has already opened the read-only backing file; release the cache lease.
+    drop(erofs_lease);
     let booted = t0.elapsed();
     let timings = guest.timings;
     let use_microvm = guest.uses_microvm();
@@ -461,7 +489,11 @@ pub fn serve(id: &str) -> io::Result<()> {
         info
     };
     let t_layers = Instant::now();
-    if use_microvm {
+    let used_erofs = use_microvm && base_erofs.is_some();
+    if used_erofs {
+        // Base image layers are already mounted read-only from `/dev/vda` (EROFS);
+        // only stream snapshot/fork delta layers below.
+    } else if use_microvm {
         crate::run::send_image_layers_ephemeral(&mut guest, &store, &image)?;
     } else {
         crate::run::ensure_layers(&mut guest, &store, &image)?;
@@ -470,13 +502,21 @@ pub fn serve(id: &str) -> io::Result<()> {
         guest.send_layer(d, d, &super::store::blob_path(d)?)?;
     }
     let layers_elapsed = t_layers.elapsed();
-    let layers: Vec<String> = info
-        .layers
-        .iter()
-        .rev()
-        .cloned()
-        .chain(crate::run::layers_top_down(&image))
-        .collect();
+    let layers: Vec<String> = if let (true, Some((erofs_hex, _))) = (use_microvm, &base_erofs) {
+        info.layers
+            .iter()
+            .rev()
+            .cloned()
+            .chain(std::iter::once(erofs_hex.clone()))
+            .collect()
+    } else {
+        info.layers
+            .iter()
+            .rev()
+            .cloned()
+            .chain(crate::run::layers_top_down(&image))
+            .collect()
+    };
     let mounts = build_mounts(&info, has_ca_share, &ca_dir, use_microvm);
     let limits = build_guest_limits(&info);
     let guest_opts = build_guest_opts(&info, use_microvm)?;
@@ -671,7 +711,8 @@ pub fn serve(id: &str) -> io::Result<()> {
         std::fs::write(dir.join("free"), b"")?;
     }
     eprintln!(
-        "kiri box: {id} up: VM {:.1} ms (start {:.1}, kernel {:.1}, init {:.1}), layers {:.1} ms, ready {:.1} ms",
+        "kiri box: {id} up: erofs {:.1} ms, VM {:.1} ms (start {:.1}, kernel {:.1}, init {:.1}), layers {:.1} ms, ready {:.1} ms",
+        erofs_elapsed.as_secs_f64() * 1e3,
         booted.as_secs_f64() * 1e3,
         timings.vm_started.as_secs_f64() * 1e3,
         timings.kernel.as_secs_f64() * 1e3,

@@ -181,6 +181,9 @@ pub struct BootOptions {
     /// non-reusable per-box cgroup (`/sys/fs/cgroup/kiri-boxes/box-<id>`).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub sandbox_id: Option<String>,
+    /// Optional flattened read-only EROFS base image `(64-hex key, host path)`
+    /// attached at `/dev/vda` (`disk_read_only = true`) for `kiri box` microVMs.
+    pub base_erofs: Option<(String, PathBuf)>,
 }
 
 fn console_output(opts: &BootOptions) -> io::Result<Option<OwnedFd>> {
@@ -336,6 +339,10 @@ impl Guest {
             dirs: opts.share_dirs.clone(),
         });
         let (kernel, initrd) = resolve_guest_assets(&dir, true);
+        let (disk, disk_read_only) = match &opts.base_erofs {
+            Some((_, p)) => (Some(p.clone()), true),
+            None => (None, false),
+        };
         Ok(Config {
             cpus: opts.cpus.unwrap_or(2),
             memory_mib: opts.memory_mib.unwrap_or(1024),
@@ -346,7 +353,8 @@ impl Guest {
             cmdline: Self::kernel_cmdline_for(opts, cfg!(target_arch = "x86_64"), true),
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
-            disk: None,
+            disk,
+            disk_read_only,
             share,
             rosetta_tag: None,
             nat_mac: None,
@@ -408,6 +416,7 @@ impl Guest {
             } else {
                 None
             },
+            disk_read_only: false,
             share: None,
             rosetta_tag: None,
             nat_mac: None,
@@ -461,6 +470,9 @@ impl Guest {
             if opts.share_dirs.is_empty() {
                 cmdline.push_str(" kiri.nomac");
             }
+            if let Some((ref hex, _)) = opts.base_erofs {
+                cmdline.push_str(&format!(" kiri.erofs={hex}"));
+            }
         }
         cmdline
     }
@@ -489,6 +501,16 @@ impl Guest {
             opts.data_disk.then(mac_share)
         };
         let (kernel, initrd) = resolve_guest_assets(&dir, opts.sandbox);
+        let (disk, disk_read_only) = if opts.sandbox {
+            match &opts.base_erofs {
+                Some((_, p)) => (Some(p.clone()), true),
+                None => (None, false),
+            }
+        } else if opts.data_disk {
+            (Some(data_disk(&dir, opts.disk_gb)?), false)
+        } else {
+            (None, false)
+        };
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
             memory_mib: opts.memory_mib.unwrap_or(1024),
@@ -497,7 +519,8 @@ impl Guest {
             cmdline,
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
-            disk: if !opts.sandbox && opts.data_disk { Some(data_disk(&dir, opts.disk_gb)?) } else { None },
+            disk,
+            disk_read_only,
             nat_mac: if !opts.sandbox && opts.data_disk && (shared_nat || userspace_nat) { Some(mac_address()?) } else { None },
             nat_userspace: userspace_nat,
             host_loopback: !opts.sandbox && crate::daemon::ports::host_loopback(),
@@ -1160,7 +1183,7 @@ pub const KERNEL: &str = "bzImage";
 #[cfg(not(target_arch = "x86_64"))]
 pub const KERNEL: &str = "Image";
 
-/// Stripped sandbox guest kernel (omits netfilter/IPVS/USB/NFS/dm-crypt/eBPF/BTF
+/// Stripped sandbox guest kernel (omits netfilter/IPVS/USB/NFS/dm-crypt/BTF
 /// subsystems unused by `kiri box`), preferred when present in `guest_dir`.
 #[cfg(target_arch = "x86_64")]
 pub const BOX_KERNEL: &str = "bzImage-box";

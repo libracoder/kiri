@@ -650,6 +650,11 @@ fn claim_in(
     });
     for (dir, info) in candidates {
         let actual_iso = effective_isolation(&dir, &info).to_owned();
+        // When EROFS is explicitly disabled (benchmarking/debugging), skip
+        // claiming warm microVM boxes that may already have an EROFS base disk.
+        if actual_iso == "microvm" && !super::erofs::enabled() {
+            continue;
+        }
         if !info.pooled
             || !same_kind(&info, &want.image, want.cpus, want.memory_mib)
             || !want_iso.accepts(&actual_iso)

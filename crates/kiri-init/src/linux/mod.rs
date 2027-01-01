@@ -1711,12 +1711,29 @@ fn delegated(own: &std::path::Path, pids: &[String]) -> bool {
 /// container directories and the cgroup that all containers live under.
 fn data_dirs() -> io::Result<container::Paths> {
     let box_vm = agent::booted_as_box();
+    let erofs_hex = if box_vm { agent::erofs_layer_hex() } else { None };
     sys::mkdir(c"/var/lib", 0o755);
     sys::mkdir(c"/var/lib/kiri", 0o755);
     let has_vda = std::path::Path::new("/dev/vda").exists();
-    let disk = if box_vm && !has_vda {
+    let disk = if box_vm && (!has_vda || erofs_hex.is_some()) {
         cleanup_boot_fs_tools();
         mount(c"kiri", c"/var/lib/kiri", c"tmpfs", libc::MS_NOATIME, Some(c"mode=0755"))?;
+        if let Some(hex) = erofs_hex {
+            // Wait briefly for `/dev/vda` if virtio-blk registration is still completing.
+            let vda = std::path::Path::new("/dev/vda");
+            if !vda.exists() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while !vda.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            let layers_root = PathBuf::from(DATA).join("layers");
+            let layer_dir = layers_root.join(hex);
+            std::fs::create_dir_all(&layer_dir)?;
+            let target = sys::cstr(&layer_dir)?;
+            mount(c"/dev/vda", &target, c"erofs", libc::MS_RDONLY | libc::MS_NOATIME, None)?;
+            std::fs::write(layers_root.join(format!("{hex}.done")), format!("sha256:{hex}\n"))?;
+        }
         Err(io::Error::from_raw_os_error(libc::ENOENT))
     } else {
         if has_vda {

@@ -109,6 +109,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static BOX_MODE: AtomicBool = AtomicBool::new(false);
 static BOOTED_AS_BOX: OnceLock<bool> = OnceLock::new();
 static NO_MAC_SHARE: OnceLock<bool> = OnceLock::new();
+static EROFS_LAYER_HEX: OnceLock<Option<String>> = OnceLock::new();
 
 /// Marks this `kiri-init` host process as running in isolated `--box` mode.
 pub(super) fn mark_box_mode() {
@@ -127,6 +128,23 @@ fn proc_cmdline_has(token: &str) -> bool {
 /// only the control vsock channel plus the loopback L7 egress proxy listener.
 pub(super) fn booted_as_box() -> bool {
     *BOOTED_AS_BOX.get_or_init(|| proc_cmdline_has("kiri.box"))
+}
+
+/// Parses `kiri.erofs=<64-lowercase-hex>` from a kernel command line string.
+pub(super) fn parse_erofs_layer_hex(cmdline: &str) -> Option<String> {
+    cmdline.split_whitespace().find_map(|tok| {
+        let hex = tok.strip_prefix("kiri.erofs=")?;
+        (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| hex.to_owned())
+    })
+}
+
+/// Optional 64-hex EROFS base-layer digest passed by the host via
+/// `kiri.erofs=<hex>` when attaching a flattened read-only EROFS image on `/dev/vda`.
+pub(super) fn erofs_layer_hex() -> Option<&'static str> {
+    EROFS_LAYER_HEX
+        .get_or_init(|| std::fs::read_to_string("/proc/cmdline").ok().and_then(|s| parse_erofs_layer_hex(&s)))
+        .as_deref()
 }
 
 /// True when the host told a sandbox microVM it has no VirtioFS host shares
@@ -2475,6 +2493,18 @@ mod layer_inventory_tests {
         let _: u64 = parts[2].parse().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_valid_erofs_layer_hex_and_rejects_malformed() {
+        let valid = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            super::parse_erofs_layer_hex(&format!("console=hvc0 kiri.box kiri.erofs={valid} quiet")),
+            Some(valid)
+        );
+        assert_eq!(super::parse_erofs_layer_hex("kiri.box kiri.erofs=short"), None);
+        assert_eq!(super::parse_erofs_layer_hex(&format!("kiri.erofs={}", "A".repeat(64))), None);
+        assert_eq!(super::parse_erofs_layer_hex("kiri.box"), None);
     }
 }
 

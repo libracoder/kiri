@@ -445,7 +445,7 @@ mod vm {
 
             let blk = match &cfg.disk {
                 Some(path) => {
-                    let dev = VirtioBlk::open(path)?;
+                    let dev = VirtioBlk::open_with_mode(path, cfg.disk_read_only)?;
                     let base = mmio_base + mmio_stride * 2;
                     mmio_ranges.push(MmioRange { base, size: mmio_stride, target: MmioTarget::Blk });
                     #[cfg(target_arch = "x86_64")]

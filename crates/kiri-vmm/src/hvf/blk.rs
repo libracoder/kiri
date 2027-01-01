@@ -13,6 +13,7 @@ use super::mem::GuestMemory;
 use super::virtio::{Desc, VIRTIO_F_VERSION_1, VRING_DESC_F_WRITE, VirtQueue, VirtioDevice};
 
 const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
+const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 const VIRTIO_BLK_F_DISCARD: u64 = 1 << 13;
@@ -92,6 +93,7 @@ struct Fpunchhole {
 
 pub struct VirtioBlk {
     file: File,
+    read_only: bool,
     capacity_sectors: u64,
     config: [u8; 64],
     scratch: Vec<u8>,
@@ -100,30 +102,43 @@ pub struct VirtioBlk {
 
 impl VirtioBlk {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
-        // Take a non-blocking exclusive advisory lock matching Virtualization.framework's
-        // O_EXLOCK so two daemons or disk resize (`wait_unlocked_and_grow`) cannot
-        // touch `data.img` concurrently. Retry briefly to smooth over a previous VM's
-        // final fd close.
-        let fd = file.as_raw_fd();
-        let mut locked = false;
-        let mut last_err = None;
-        for attempt in 0..5 {
-            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                locked = true;
-                break;
+        Self::open_with_mode(path, false)
+    }
+
+    /// Opens `path` as a virtio-blk backing image. When `read_only` is true,
+    /// opens `O_RDONLY` with no exclusive `flock` (so concurrent sandboxes can
+    /// share one immutable EROFS image), advertises `VIRTIO_BLK_F_RO` without
+    /// `FLUSH`/`DISCARD`, and rejects all write/flush/discard requests.
+    pub fn open_with_mode(path: &Path, read_only: bool) -> io::Result<Self> {
+        let file = if read_only {
+            OpenOptions::new().read(true).open(path)?
+        } else {
+            let file = OpenOptions::new().read(true).write(true).open(path)?;
+            // Take a non-blocking exclusive advisory lock matching Virtualization.framework's
+            // O_EXLOCK so two daemons or disk resize (`wait_unlocked_and_grow`) cannot
+            // touch `data.img` concurrently. Retry briefly to smooth over a previous VM's
+            // final fd close.
+            let fd = file.as_raw_fd();
+            let mut locked = false;
+            let mut last_err = None;
+            for attempt in 0..5 {
+                if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    locked = true;
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                let retryable = err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::Interrupted;
+                last_err = Some(err);
+                if !retryable || attempt == 4 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            let err = io::Error::last_os_error();
-            let retryable = err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::Interrupted;
-            last_err = Some(err);
-            if !retryable || attempt == 4 {
-                break;
+            if !locked {
+                return Err(last_err.unwrap_or_else(io::Error::last_os_error));
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if !locked {
-            return Err(last_err.unwrap_or_else(io::Error::last_os_error));
-        }
+            file
+        };
         let len = file.metadata()?.len();
         let capacity_sectors = len / SECTOR_SIZE;
         let mut config = [0u8; 64];
@@ -133,13 +148,15 @@ impl VirtioBlk {
         config[0x0c..0x10].copy_from_slice(&BLK_SEG_MAX.to_le_bytes());
         // 0x14: blk_size (u32 LE) = 4096
         config[0x14..0x18].copy_from_slice(&(APFS_BLOCK_SIZE as u32).to_le_bytes());
-        // 0x24: max_discard_sectors (u32 LE) = 1 GiB
-        config[0x24..0x28].copy_from_slice(&(0x0020_0000u32).to_le_bytes());
-        // 0x28: max_discard_seg (u32 LE) = 128
-        config[0x28..0x2c].copy_from_slice(&128u32.to_le_bytes());
-        // 0x2c: discard_sector_alignment (u32 LE) = 8 sectors (4096 bytes)
-        config[0x2c..0x30].copy_from_slice(&((APFS_BLOCK_SIZE / SECTOR_SIZE) as u32).to_le_bytes());
-        Ok(Self { file, capacity_sectors, config, scratch: Vec::new(), chain: Vec::new() })
+        if !read_only {
+            // 0x24: max_discard_sectors (u32 LE) = 1 GiB
+            config[0x24..0x28].copy_from_slice(&(0x0020_0000u32).to_le_bytes());
+            // 0x28: max_discard_seg (u32 LE) = 128
+            config[0x28..0x2c].copy_from_slice(&128u32.to_le_bytes());
+            // 0x2c: discard_sector_alignment (u32 LE) = 8 sectors (4096 bytes)
+            config[0x2c..0x30].copy_from_slice(&((APFS_BLOCK_SIZE / SECTOR_SIZE) as u32).to_le_bytes());
+        }
+        Ok(Self { file, read_only, capacity_sectors, config, scratch: Vec::new(), chain: Vec::new() })
     }
 
     fn pread_exact(&self, mut off: u64, buf: &mut [u8]) -> bool {
@@ -338,6 +355,9 @@ impl VirtioBlk {
                         }
                         status = if ok { VIRTIO_BLK_S_OK } else { VIRTIO_BLK_S_IOERR };
                     }
+                    VIRTIO_BLK_T_OUT if self.read_only => {
+                        status = VIRTIO_BLK_S_IOERR;
+                    }
                     VIRTIO_BLK_T_OUT => {
                         let cap_bytes = self.capacity_sectors.saturating_mul(SECTOR_SIZE);
                         let mut total_req = 0usize;
@@ -403,6 +423,9 @@ impl VirtioBlk {
                         }
                         status = if ok { VIRTIO_BLK_S_OK } else { VIRTIO_BLK_S_IOERR };
                     }
+                    VIRTIO_BLK_T_FLUSH if self.read_only => {
+                        status = VIRTIO_BLK_S_UNSUPP;
+                    }
                     VIRTIO_BLK_T_FLUSH => {
                         // SAFETY: valid file descriptor.
                         let ok = unsafe { libc::fsync(self.file.as_raw_fd()) == 0 };
@@ -421,6 +444,9 @@ impl VirtioBlk {
                         } else {
                             status = VIRTIO_BLK_S_OK;
                         }
+                    }
+                    VIRTIO_BLK_T_DISCARD if self.read_only => {
+                        status = VIRTIO_BLK_S_UNSUPP;
                     }
                     VIRTIO_BLK_T_DISCARD => {
                         match parse_discard_segments(data_descs, self.capacity_sectors, |addr, buf| {
@@ -467,7 +493,12 @@ impl VirtioDevice for VirtioBlk {
     }
 
     fn device_features(&self) -> u64 {
-        VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD
+        let base = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_BLK_SIZE;
+        if self.read_only {
+            base | VIRTIO_BLK_F_RO
+        } else {
+            base | VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD
+        }
     }
 
     fn num_queues(&self) -> usize {
@@ -810,6 +841,91 @@ mod tests {
         assert_eq!(got, expected);
 
         drop(blk);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_only_mode_shares_without_flock_and_rejects_mutations() {
+        use super::super::mem::RAM_BASE;
+        use super::super::virtio::VRING_DESC_F_NEXT;
+
+        let path = std::env::temp_dir().join(format!("kiri-blk-ro-{}.img", std::process::id()));
+        let mut backing = vec![0u8; 8192];
+        backing[0..12].copy_from_slice(b"erofs-hello!");
+        std::fs::write(&path, &backing).unwrap();
+
+        // Two concurrent read-only opens must both succeed without flock contention.
+        let mut blk1 = VirtioBlk::open_with_mode(&path, true).unwrap();
+        let blk2 = VirtioBlk::open_with_mode(&path, true).unwrap();
+        let feats = blk1.device_features();
+        assert_ne!(feats & VIRTIO_BLK_F_RO, 0, "must advertise VIRTIO_BLK_F_RO");
+        assert_eq!(feats & VIRTIO_BLK_F_FLUSH, 0, "must omit VIRTIO_BLK_F_FLUSH");
+        assert_eq!(feats & VIRTIO_BLK_F_DISCARD, 0, "must omit VIRTIO_BLK_F_DISCARD");
+
+        let mem = GuestMemory::new_for_test(1024 * 1024);
+        let desc_gpa = RAM_BASE + 0x1000;
+        let avail_gpa = RAM_BASE + 0x2000;
+        let used_gpa = RAM_BASE + 0x3000;
+        let hdr_gpa = RAM_BASE + 0x4000;
+        let data_gpa = RAM_BASE + 0x5000;
+        let status_gpa = RAM_BASE + 0x6000;
+
+        let write_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+            let base = desc_gpa + u64::from(idx) * 16;
+            mem.write_bytes(base, &addr.to_le_bytes()).unwrap();
+            mem.write_u32(base + 8, len).unwrap();
+            mem.write_u16(base + 12, flags).unwrap();
+            mem.write_u16(base + 14, next).unwrap();
+        };
+
+        let mut q = VirtQueue::new_for_test(16, desc_gpa, avail_gpa, used_gpa);
+
+        // 1. Read succeeds and returns backing bytes.
+        mem.write_u32(hdr_gpa, VIRTIO_BLK_T_IN).unwrap();
+        mem.write_bytes(hdr_gpa + 8, &0u64.to_le_bytes()).unwrap();
+        mem.write_bytes(status_gpa, &[0xff]).unwrap();
+        write_desc(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(1, data_gpa, 512, VRING_DESC_F_WRITE | VRING_DESC_F_NEXT, 2);
+        write_desc(2, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+        mem.write_u16(avail_gpa + 4, 0).unwrap();
+        mem.write_u16(avail_gpa + 2, 1).unwrap();
+        assert!(blk1.handle_queue(0, &mut q, &mem));
+        let mut st = [0u8; 1];
+        mem.read_bytes(status_gpa, &mut st).unwrap();
+        assert_eq!(st[0], VIRTIO_BLK_S_OK);
+        let mut got = [0u8; 12];
+        mem.read_bytes(data_gpa, &mut got).unwrap();
+        assert_eq!(&got, b"erofs-hello!");
+
+        // 2. Write fails with IOERR and does not modify backing file.
+        mem.write_u32(hdr_gpa, VIRTIO_BLK_T_OUT).unwrap();
+        mem.write_bytes(data_gpa, b"corrupted!!!").unwrap();
+        mem.write_bytes(status_gpa, &[0xff]).unwrap();
+        write_desc(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(1, data_gpa, 512, VRING_DESC_F_NEXT, 2);
+        write_desc(2, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+        mem.write_u16(avail_gpa + 6, 0).unwrap();
+        mem.write_u16(avail_gpa + 2, 2).unwrap();
+        assert!(blk1.handle_queue(0, &mut q, &mem));
+        mem.read_bytes(status_gpa, &mut st).unwrap();
+        assert_eq!(st[0], VIRTIO_BLK_S_IOERR);
+
+        // 3. Flush and discard fail with UNSUPP.
+        for (idx, req_type) in [(3u16, VIRTIO_BLK_T_FLUSH), (4u16, VIRTIO_BLK_T_DISCARD)] {
+            mem.write_u32(hdr_gpa, req_type).unwrap();
+            mem.write_bytes(status_gpa, &[0xff]).unwrap();
+            write_desc(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+            write_desc(1, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+            mem.write_u16(avail_gpa + 4 + u64::from(idx - 1) * 2, 0).unwrap();
+            mem.write_u16(avail_gpa + 2, idx).unwrap();
+            assert!(blk1.handle_queue(0, &mut q, &mem));
+            mem.read_bytes(status_gpa, &mut st).unwrap();
+            assert_eq!(st[0], VIRTIO_BLK_S_UNSUPP);
+        }
+
+        assert_eq!(&std::fs::read(&path).unwrap()[0..12], b"erofs-hello!");
+        drop(blk2);
+        drop(blk1);
         let _ = std::fs::remove_file(&path);
     }
 }
