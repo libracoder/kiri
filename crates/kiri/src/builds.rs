@@ -738,6 +738,182 @@ pub fn image_layers(name: &str) -> io::Result<Value> {
     Ok(json!({"name": name, "images": [image(&manifest, &config, Some(&i.platform))], "materials": []}))
 }
 
+/// How many tar entries one layer's file panel may read, and how many
+/// uncompressed tar bytes it may walk, so a huge layer cannot stall the window.
+#[cfg(not(windows))]
+const LAYER_FILES_MAX: usize = 20_000;
+#[cfg(not(windows))]
+const LAYER_FILES_BYTES: u64 = 1 << 30;
+
+/// A reader that stops a layer's inspection once its tar has grown too big.
+#[cfg(not(windows))]
+struct Capped<R> { inner: R, cap: u64, read: u64 }
+
+#[cfg(not(windows))]
+impl<R: std::io::Read> std::io::Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.cap {
+            return Err(io::Error::other("this layer is too large to inspect"));
+        }
+        Ok(n)
+    }
+}
+
+/// One layer's tar entries for the Images/Builds → Layers → Files panel
+/// (#1161). The blob stays compressed in the store: its tar is decoded as a
+/// stream, nothing is unpacked onto disk, and the VM is not woken. Not on
+/// Windows, whose store is inside WSL and whose window asks the engine there.
+#[cfg(not(windows))]
+pub fn image_layer_files(name: &str, digest: &str) -> io::Result<Value> {
+    use std::io::BufReader;
+    let store = kiri_image::Store::open(kiri_image::Store::default_root()?)?;
+    let (_image, manifest, _config, _pins) = stored_pinned(&store, name)?;
+    let found = manifest["layers"].as_array().is_some_and(|ls| ls.iter().any(|l| l["digest"].as_str() == Some(digest)));
+    if !found {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "this image has no layer with that digest"));
+    }
+    let path = store.verified_blob_path(digest)?;
+    if !path.is_file() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "this layer's contents are no longer in Kiri's store"));
+    }
+    let format = kiri_image::diffid::sniff(&path)?;
+    let blob = BufReader::with_capacity(256 << 10, std::fs::File::open(&path)?);
+    let mut out = layer_files_of(kiri_zstd::tar_reader(format, blob))?;
+    out["name"] = json!(name);
+    out["id"] = json!(digest);
+    Ok(out)
+}
+
+/// Tar stream → the entries that layer writes or deletes. Only metadata is
+/// read; the last entry for a path wins, and OCI whiteouts become deletions.
+/// Kept separate from the store so a synthetic tar tests the whole parser.
+#[cfg(not(windows))]
+fn layer_files_of(reader: impl std::io::Read) -> io::Result<Value> {
+    layer_files_of_with(reader, LAYER_FILES_MAX, LAYER_FILES_BYTES)
+}
+
+#[cfg(not(windows))]
+fn layer_files_of_with(reader: impl std::io::Read, max_entries: usize, max_bytes: u64) -> io::Result<Value> {
+    use std::collections::BTreeMap;
+    let mut ar = tar::Archive::new(Capped { inner: reader, cap: max_bytes, read: 0 });
+    let mut files: BTreeMap<String, Value> = BTreeMap::new();
+    let mut truncated = false;
+    for (n, entry) in ar.entries()?.enumerate() {
+        if n >= max_entries {
+            truncated = true;
+            break;
+        }
+        let mut entry = entry?;
+        let h = entry.header();
+        let path = entry.path()?.to_string_lossy().into_owned();
+        let path = path.trim_start_matches("./").trim_start_matches('/').to_owned();
+        if path.is_empty() {
+            continue;
+        }
+        let (dir, base) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+        let kind = match h.entry_type() {
+            tar::EntryType::Regular | tar::EntryType::Continuous => "file",
+            tar::EntryType::Directory => "dir",
+            tar::EntryType::Symlink => "symlink",
+            tar::EntryType::Link => "hardlink",
+            _ => "other",
+        };
+        let link = h.link_name()?.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let (op, shown) = if base == ".wh..wh..opq" {
+            ("delete", if dir.is_empty() { "/".to_owned() } else { format!("{dir}/") })
+        } else if let Some(removed) = base.strip_prefix(".wh.") {
+            ("delete", if dir.is_empty() { removed.to_owned() } else { format!("{dir}/{removed}") })
+        } else {
+            ("write", path.clone())
+        };
+        let row = json!({
+            "path": shown,
+            "size": if op == "delete" { 0 } else { h.size()? },
+            "kind": if op == "delete" { "none" } else { kind },
+            "mode": h.mode()?,
+            "op": op,
+            "link": if link.len() <= 4096 { link } else { String::new() },
+        });
+        files.insert(shown, row);
+    }
+    Ok(json!({"files": files.into_values().collect::<Vec<_>>(), "truncated": truncated}))
+}
+
+/// Synthetic layer tars: the parser is tested apart from any real store.
+#[cfg(all(test, not(windows)))]
+mod layer_files_tests {
+    use std::io::Write as _;
+
+    fn tar(entries: &[(&str, &[u8], Option<&str>)]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for &(path, data, link) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            if let Some(target) = link {
+                h.set_entry_type(tar::EntryType::Symlink);
+                h.set_link_name(target).unwrap();
+                h.set_size(0);
+            }
+            h.set_cksum();
+            b.append_data(&mut h, path, if link.is_some() { &[][..] } else { data }).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    fn files(v: &serde_json::Value, path: &str) -> serde_json::Value {
+        v["files"].as_array().unwrap().iter().find(|f| f["path"] == path).cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn layer_files_lists_writes_whiteouts_and_last_write_wins() {
+        let bytes = tar(&[
+            ("app/bin", b"one", None),
+            ("etc/.wh.old", b"", None),
+            ("etc/.wh..wh..opq", b"", None),
+            ("usr/link", b"", Some("../app/bin")),
+            ("app/bin", b"three", None),
+        ]);
+        let got = super::layer_files_of(bytes.as_slice()).unwrap();
+        assert_eq!(got["truncated"], false);
+        assert_eq!(got["files"].as_array().unwrap().len(), 4, "{}", got);
+        assert_eq!(files(&got, "app/bin")["size"], 5, "last write wins");
+        assert_eq!(files(&got, "app/bin")["op"], "write");
+        assert_eq!(files(&got, "etc/old")["op"], "delete");
+        assert_eq!(files(&got, "etc/")["op"], "delete");
+        assert_eq!(files(&got, "usr/link")["kind"], "symlink");
+        assert_eq!(files(&got, "usr/link")["link"], "../app/bin");
+        let paths: Vec<_> = got["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert!(paths.windows(2).all(|w| w[0] <= w[1]), "sorted by path: {paths:?}");
+    }
+
+    #[test]
+    fn layer_files_reads_gzip_layers_like_a_pulled_image() {
+        use flate2::write::GzEncoder;
+        let raw = tar(&[("opt/data", b"payload", None)]);
+        let mut gz = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&raw).unwrap();
+        let blob = gz.finish().unwrap();
+        let format = kiri_image::diffid::LayerFormat::Gzip;
+        let reader = kiri_zstd::tar_reader(format, std::io::BufReader::new(blob.as_slice()));
+        let got = super::layer_files_of(reader).unwrap();
+        assert_eq!(files(&got, "opt/data")["size"], 7);
+        assert_eq!(files(&got, "opt/data")["op"], "write");
+    }
+
+    #[test]
+    fn layer_files_caps_entries_and_unpacked_bytes() {
+        let bytes = tar(&[("a/one", b"x", None), ("a/two", b"y", None), ("a/three", b"z", None)]);
+        let got = super::layer_files_of_with(bytes.as_slice(), 2, 1 << 30).unwrap();
+        assert_eq!(got["files"].as_array().unwrap().len(), 2);
+        assert_eq!(got["truncated"], true);
+        let e = super::layer_files_of_with(bytes.as_slice(), 100, 600).unwrap_err();
+        assert!(e.to_string().contains("too large to inspect"), "{e}");
+    }
+}
+
 /// An image in the store by name or ID, with a manifest made from its layers
 /// and its config.
 #[cfg(not(windows))]

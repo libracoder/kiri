@@ -53,6 +53,7 @@ tests/ui/empty-chips.js	#1380	an empty list's command chips (docker run, the con
 tests/ui/extshares.js	#1631	folded sidebar Share globes overlapped the icon from three links up, clipped 99+ outside the 60px rail, double-flipped in RTL, and dropped the folded button's accessible name
 tests/ui/gpu.js	#356	Settings GPU tab must ship with macOS, Windows, and Linux parity and wire toggle, live GPU test, inference server detection, and DRA commands
 tests/ui/html-template.js	#1364	untracked template interpolations in Compose and environment views risked HTML injection or double-escaped markup via raw() boundaries
+tests/ui/image-layer-files.js	#1161	Images and Builds Layers could not show a layer's files; clicking a layer asks for its tar entries, shows writes/deletes and a local search, and closes cleanly
 tests/ui/images-columns.js	#1259	Images table starved Repository and Tag while compact ID, Size, Created, Pulled, and Actions columns held excess whitespace
 tests/ui/import-result-layout.js	#1458	global .have::before pull-picker dot bled into .irow.have after import completion, shifting the checkbox and wrapping the Imported status onto a second row in Settings -> Import and the Review Import modal
 tests/ui/linux-mono-font.js	#1500	Linux WebKitGTK resolved ui-monospace through Fontconfig to a proportional font, breaking terminal column alignment for ls and monospace text

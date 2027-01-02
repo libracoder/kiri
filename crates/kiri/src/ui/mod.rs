@@ -4275,6 +4275,20 @@ fn handle_with(
             });
             Ok(())
         }
+        // Images/Builds → Layers → Files: one layer's tar entries (#1161).
+        "imagelayerfiles" => {
+            let (name, id) = (msg.name, msg.id);
+            std::thread::spawn(move || {
+                emit(match crate::builds::image_layer_files(&name, &id) {
+                    Ok(mut f) => {
+                        f["type"] = "imagelayerfiles".into();
+                        f
+                    }
+                    Err(e) => serde_json::json!({"type": "imagelayerfiles", "name": name, "id": id, "error": e.to_string()}),
+                }.to_string())
+            });
+            Ok(())
+        }
         // Builds → Layers: the image a build made.
         "buildlayers" => {
             let (source, builder, id) = (msg.source, msg.name, msg.id);

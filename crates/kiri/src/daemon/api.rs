@@ -546,6 +546,9 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         // inside WSL: its layers and its Grype scans (crate::scan), as the
         // Mac's window reads them itself.
         ("GET", "/kiri/images/layers") => return reply(w, crate::builds::image_layers(req.query("name").unwrap_or_default()).map_err(Error::Io), 200),
+        // One layer's tar entries for kiri-win's window, which reads the
+        // store through the engine in WSL; the Mac/Linux window reads it itself.
+        ("GET", "/kiri/images/layer-files") => return reply(w, crate::builds::image_layer_files(req.query("name").unwrap_or_default(), req.query("id").unwrap_or_default()).map_err(Error::Io), 200),
         ("POST", "/kiri/images/scan") => return image_scan(req, engine, w),
         ("GET", "/kiri/images/scans") => return reply(w, crate::scan::history(req.query("name").unwrap_or_default()).map_err(Error::Io), 200),
         ("GET", "/kiri/images/scan") => {

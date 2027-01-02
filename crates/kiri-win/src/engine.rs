@@ -2533,6 +2533,20 @@ fn on_message_with(msg: &str, spawn_builds_fn: fn(), ready_bg: fn()) {
                 .to_string());
             });
         }
+        // Images/Builds → Layers → Files: one layer's tar entries, read by
+        // the engine in WSL (crate::scan), as the Mac's window reads its store.
+        "imagelayerfiles" => {
+            crate::win::spawn_logged("kiri-image-layer-files", move || {
+                emit(match crate::scan::image_layer_files(&c.name, &c.id) {
+                    Ok(mut f) => {
+                        f["type"] = "imagelayerfiles".into();
+                        f
+                    }
+                    Err(e) => json!({"type": "imagelayerfiles", "name": c.name, "id": c.id, "error": e.to_string()}),
+                }
+                .to_string());
+            });
+        }
         "plugin" => {
             handle_plugin_cmd(c.action, c.id, c.value);
         }

@@ -1894,6 +1894,19 @@ button.st-chip { cursor: pointer; } button.st-chip:hover { border-color: color-m
 .bl-lsz .track { width: 100%; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .bl-lsz .track i { display: block; height: 100%; background: var(--blue-light); }
 .bl-layer.base .bl-lsz .track i { background: var(--faint); }
+/* Images/Builds → Layers → Files: one layer's tar entries (#1161). */
+.bl-layer[data-layerfiles] { cursor: pointer; }
+.bl-layer[data-layerfiles]:hover, .bl-layer.picked { background: color-mix(in srgb, var(--blue-light) 10%, transparent); }
+.lf-bar { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: var(--fs-small); }
+.lf-bar input { flex: 1; min-width: 0; }
+.lf-cols, .lf-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 90px 90px; gap: 10px; align-items: center; padding: 5px 12px; font-size: var(--fs-small); }
+.lf-cols { color: var(--muted); border-bottom: 1px solid var(--line); }
+.lf-row + .lf-row { border-top: 1px solid var(--line); }
+.lf-row .lf-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lf-row .lf-size, .lf-cols span:last-child { text-align: var(--end); }
+.lf-row.del .lf-path { text-decoration: line-through; color: var(--muted); }
+.lf-row.del .lf-op { color: var(--red-text); }
+.bl-lfiles #layer-files-list { max-height: 320px; overflow: auto; }
 .bl-cfg > div:not(.bl-lhead) { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 10px; padding: 6px 12px; font-size: var(--fs); }
 .bl-cfg > div:not(.bl-lhead) + div { border-top: 1px solid var(--line); }
 .bl-cfg .mono { overflow-wrap: anywhere; }
@@ -3846,7 +3859,9 @@ const ui = { acting: new Map(), gacting: new Map(), running: new Set(), launched
   upd: null, updGateLeft: false, engineStale: null, staleHidden: false, restarting: null,
   forgeCheck: null, forgeUpdating: false, forgeUpdatingTarget: "", forgeCardHidden: false, forgeHiddenVer: "", forgeSnoozing: false, forgeJustUpdated: null,
   // The Builds view: the list, the picked build and its detail, and how its steps show.
-  bl: { items: null, error: "", sel: null, d: null, steps: "all", internal: false, open: new Set(), confirm: null, tab: "steps", layers: null, plat: null, page: false } };
+  bl: { items: null, error: "", sel: null, d: null, steps: "all", internal: false, open: new Set(), confirm: null, tab: "steps", layers: null, plat: null, page: false },
+  // Images/Builds → Layers → Files: the picked layer and its tar entries (#1161).
+  layerFiles: { name: "", id: "", q: "", data: null } };
 function resetPicks() { ui.imp.picked = { images: new Set(), volumes: new Set(), containers: new Set() }; ui.imp.steps = {}; ui.imp.summary = ""; }
 // Asleep is ready: the VM sleeps after a minute with nothing running and the next
 // request wakes it in milliseconds, so it reads as Ready with Stop, never as stopped
@@ -9361,7 +9376,7 @@ function renderImageDetail(c = $("content"), inDrawer = false) {
       <button role="tab" data-imgtab="security" aria-selected="${d.tab === "security"}">${tr("Security")}</button>
       ${inDrawer ? `<span class="spacer"></span><div class="acts-row">${runBtn(d.name, false)}${lbtn("pull", tr("Pull"), `data-pull="${esc(d.name)}" ${pulling(d.name) || bare ? "disabled" : ""}`)}${lbtn("trash", tr("Remove"), `data-rmi="${esc(d.name)}"`, "danger")}</div>` : ""}
     </div>
-    ${d.tab === "security" ? scanView(i, { own: tr("this image") }) : layersView(d.layers, null, { own: tr("Added in this image"), base: tr("From its base image"), id: i.Id })}`;
+    ${d.tab === "security" ? scanView(i, { own: tr("this image") }) : layersView(d.layers, null, { own: tr("Added in this image"), base: tr("From its base image"), id: i.Id, name: d.name }, ui.layerFiles)}`;
   const imgdKey = `${d.name}|${d.tab || "layers"}|${inDrawer ? 1 : 0}|${ui.scanf.sev}|${ui.scanf.fix ? 1 : 0}|${ui.scanf.own ? 1 : 0}|${ui.scans.get(i.Id)?.open ?? ""}`;
   if (c.dataset.imgd === imgdKey && c.firstElementChild?.classList.contains("dhead")) {
     if (html === c._imgdHtml || hasSelectionIn(c)) return;
@@ -9868,15 +9883,38 @@ function blLayers() {
   const L = ui.bl.layers;
   if (L && !L.error && L.unavailable) return `<p class="bl-none">${esc(L.unavailable)}</p>`;
   if (L && !L.error && !L.images?.length) return `<p class="bl-none">${tr("This build made no image: it failed before exporting, or its output was the cache only.")}</p>`;
-  return layersView(L, ui.bl.plat, { own: tr("Added by this build"), base: tr("From the base image") });
+  return layersView(L, ui.bl.plat, { own: tr("Added by this build"), base: tr("From the base image") }, ui.layerFiles);
+}
+
+// One layer's tar entries, with a search box that updates only this panel (#1161).
+function layerFilesRows(files) {
+  if (files.data?.error) return `<p class="bl-none">${esc(files.data.error)}</p>`;
+  if (!files.data) return `<p class="bl-none muted">${tr("Loading…")}</p>`;
+  const q = (files.q || "").toLowerCase();
+  const rows = (files.data.files || []).filter((f) => !q || (f.path || "").toLowerCase().includes(q));
+  if (!rows.length) return `<p class="bl-none muted">${tr("No matches")}</p>`;
+  return rows.map((f) => `<div class="lf-row${f.op === "delete" ? " del" : ""}" title="${esc(f.kind === "symlink" || f.kind === "hardlink" ? f.link || "" : "")}">
+    <span class="lf-op">${f.op === "delete" ? "−" : "+"}</span><span class="lf-path mono">${esc(f.path)}</span>
+    <span class="lf-kind muted">${esc(f.kind === "none" ? "" : f.kind)}</span><span class="lf-size muted">${f.op === "delete" ? "" : size(f.size || 0)}</span></div>`).join("");
+}
+function layerFilesPanel(im, files) {
+  if (!files.id || !im.layers.some((l) => l.digest === files.id)) return "";
+  const n = files.data?.files?.length || 0;
+  return `<div class="bl-lgroup bl-lfiles"><div class="bl-lhead"><b>${tr("Files")}</b><span class="muted">${esc(files.id.slice(0, 19))}</span>
+      <span class="spacer"></span>${btn(tr("Close"), "data-layerclose")}</div>
+    <div class="lf-bar"><input id="layer-files-q" class="field" spellcheck="false" autocomplete="off" placeholder="${tr("Search {view}…", { view: tr("Files") })}" value="${esc(files.q || "")}">
+      <span class="muted">${n} ${tr("Files")}${files.data?.truncated ? " …" : ""}</span></div>
+    <div class="lf-cols"><span></span><span>${tr("Path")}</span><span>${tr("Type")}</span><span>${tr("Size")}</span></div>
+    <div id="layer-files-list">${layerFilesRows(files)}</div></div>`;
 }
 
 // An image's layers, newest work first, then what came from its base; used by a
 // build's Layers tab and by an image's own page.
-function layersView(L, plat, words) {
+function layersView(L, plat, words, files = { id: "", name: "", q: "", data: null }) {
   if (!L) return `<div class="bl-loading muted">${tr("Reading the image…")}</div>`;
   if (L.error) return `<p class="bl-none">${esc(L.error)}</p>`;
   const im = L.images.find((i) => i.platform === plat) || L.images[0];
+  const img = words.name || im.config_digest || "";
   const real = im.layers.filter((l) => !l.empty), base = real.filter((l) => l.base), own = real.filter((l) => !l.base);
   const sum = (a) => a.reduce((t, l) => t + (l.size || 0), 0);
   const big = Math.max(...real.map((l) => l.size || 0), 1);
@@ -9884,7 +9922,8 @@ function layersView(L, plat, words) {
   const mat = (L.materials || []).map((m) => (m.URI || "").match(/^pkg:docker\/([^?]+)/)?.[1]).filter(Boolean);
   const row = (l, i) => {
     const pct = Math.round(((l.size || 0) / big) * 100);
-    return `<div class="bl-layer${l.empty ? " cfgline" : ""}${l.base ? " base" : ""}" title="${esc(l.digest || tr("no layer: this line only changes the image's settings"))}">
+    const pick = l.digest ? ` data-layerfiles="${esc(l.digest)}" data-layername="${esc(img)}" role="button" tabindex="0"` : "";
+    return `<div class="bl-layer${l.empty ? " cfgline" : ""}${l.base ? " base" : ""}${l.digest && l.digest === files.id ? " picked" : ""}"${pick} title="${esc(l.digest || tr("no layer: this line only changes the image's settings"))}">
       <span class="bl-ln muted">${i + 1}</span><span class="bl-by mono">${esc(l.by || tr("(no description)"))}</span>
       ${l.empty ? `<span class="bl-lsz muted">${tr("settings")}</span>` : `<span class="bl-lsz"><span>${size(l.size)}</span><span class="track"><i style="width:${Math.max(2, pct)}%"></i></span></span>`}</div>`;
   };
@@ -9909,7 +9948,8 @@ function layersView(L, plat, words) {
       ${kv(tr("Ports"), esc((c.ports || []).join(", ")))}${kv(tr("Volumes"), esc((c.volumes || []).join(", ")))}
       ${kv(tr("Health check"), esc((c.healthcheck || []).join(" ")))}${kv(tr("Stop signal"), esc(c.stopsignal || ""))}
       ${kv(tr("Environment"), env.map(esc).join("<br>"))}${kv(tr("Labels"), labels.map(([k, v]) => `${esc(k)}=${esc(v)}`).join("<br>"))}
-    </div>`;
+    </div>
+    ${layerFilesPanel(im, files)}`;
 }
 
 // Security: the image a build made, scanned with Grype once it's in Kiri.
@@ -10092,6 +10132,12 @@ document.addEventListener("click", (ev) => {
     render();
   }
   else if ((el = t("[data-blplat]"))) { b.plat = el.dataset.blplat; render(); }
+  else if ((el = t("[data-layerfiles]"))) {
+    ui.layerFiles = { name: el.dataset.layername, id: el.dataset.layerfiles, q: "", data: null };
+    send("imagelayerfiles", { name: ui.layerFiles.name, id: ui.layerFiles.id });
+    render();
+  }
+  else if (t("[data-layerclose]")) { ui.layerFiles = { name: "", id: "", q: "", data: null }; render(); }
   else if ((el = t("[data-blstep]"))) { const n = el.dataset.blstep; b.open.has(n) ? b.open.delete(n) : b.open.add(n); render(); }
   else if (t("[data-blall]")) {
     const steps = (b.d?.steps || []).filter((x) => (b.internal || !blInternal(x.name)) && (x.log || x.error));
@@ -11630,6 +11676,14 @@ document.addEventListener("input", (ev) => {
   if (save) save.disabled = !ok;
   document.getElementById("fix-hint")?.classList.toggle("ok", strong(f.value));
 });
+// The layer file list filters in place: a full render would drop the caret.
+document.addEventListener("input", (ev) => {
+  const q = ev.target.closest("#layer-files-q");
+  if (!q) return;
+  ui.layerFiles.q = q.value;
+  const box = document.getElementById("layer-files-list");
+  if (box) box.innerHTML = layerFilesRows(ui.layerFiles);
+});
 document.addEventListener("click", (ev) => {
   const d = ui.detail;
   if (!d) return;
@@ -12441,6 +12495,10 @@ window.kiri = {
       }
       case "scanhistory": { const x = ui.scans.get(e.name) || {}; x.history = e.scans || []; x.histErr = e.error || null; ui.scans.set(e.name, x); rerenderScan(); break; }
       case "imagelayers": if (ui.imgd?.name === e.name) { ui.imgd.layers = e; if (ui.view === "images") render(); } break;
+      case "imagelayerfiles": if (ui.layerFiles.id === e.id && ui.layerFiles.name === e.name) {
+        ui.layerFiles.data = e;
+        if (ui.view === "images" || ui.view === "builds") render();
+      } break;
       case "buildlayers": if (ui.bl.sel?.id === e.id && (!e.source || (ui.bl.sel?.source || "") === e.source)) {
         if (e.status && blKind(e.status) === "run" && blKind(ui.bl.sel.status) !== "run") break;
         ui.bl.layers = e; if (ui.view === "builds") render();
