@@ -1044,6 +1044,16 @@ fn unmount_agent_data() {
     }
 }
 
+/// Command-line arguments for re-executing `kiri daemon` in place, preserving
+/// explicit `--node` mode on Linux hosts that do not rely on `/etc/kiri/cri.toml`.
+fn restart_args(cli_node: bool) -> &'static [&'static str] {
+    if cli_node {
+        &["daemon", "--node"]
+    } else {
+        &["daemon"]
+    }
+}
+
 /// Starts this daemon again in its place (the same process, so launchd
 /// and systemd keep it), on the data folder storage.json now names, with
 /// the containers to start again. Returns only if that failed.
@@ -1058,7 +1068,7 @@ fn restart(running: &[String]) -> io::Error {
     match std::env::current_exe() {
         Ok(exe) => {
             let mut cmd = std::process::Command::new(exe);
-            cmd.arg("daemon");
+            cmd.args(restart_args(crate::node::cli_node_mode()));
             if running.is_empty() {
                 cmd.env_remove(RESTART_ENV);
             } else {
@@ -1942,5 +1952,17 @@ mod auto_reclaim_tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restart_args_preserve_cli_node_flag() {
+        assert_eq!(restart_args(false), &["daemon"]);
+        let node_args = restart_args(true);
+        assert_eq!(node_args, &["daemon", "--node"]);
+        #[cfg(target_os = "linux")]
+        {
+            let tail: Vec<String> = node_args[1..].iter().map(|s| (*s).to_owned()).collect();
+            assert!(super::super::parse_args(&tail).unwrap().node);
+        }
     }
 }

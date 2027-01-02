@@ -171,7 +171,7 @@ kiri machine create dev --distro ubuntu && kiri machine shell dev
 | `kiri engine start \| stop \| restart \| status [--json]` | Control or inspect the engine |
 | `kiri vm [status \| set OPTIONS]` | Show or change macOS VM settings: `--vmm auto\|hvf\|vz`, `--shared-nat on\|off`, `--userspace-nat on\|off`, `--nested-virtualization on\|off`, `--fast-cores on\|off` |
 | `kiri k8s start \| stop \| status [--json] \| delete \| set OPTIONS` | Manage the single-node Kubernetes cluster |
-| `kiri node enable [--yes] \| disable [--yes]` | Enable or disable Linux Kubernetes CRI node mode |
+| `kiri node enable [--yes] \| disable [--yes]` | Enable or disable Linux Kubernetes CRI node mode (systemd or non-systemd Linux; `kiri daemon --node` also activates it directly) |
 | `kiri machine create NAME [--distro D] \| list [--json] \| shell NAME \| stop NAME \| delete NAME` | Manage Linux machines |
 | `kiri box \| kbx ...` | Create and run isolated microVM agent sandboxes (`create`, `run`, `exec`, `cp`, `snapshot`, `policy`, `claude`, `codex`) |
 | `kiri hive \| kiri fleet ...` | Manage Kiri Linux clusters and node fleets (`kiri-node-ctl`) |

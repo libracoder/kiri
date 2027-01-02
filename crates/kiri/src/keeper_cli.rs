@@ -38,6 +38,14 @@ pub fn run(args: &[String]) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn has_cached_cni() -> bool {
+    crate::daemon::cni::cache::list_pod_ids(std::path::Path::new(
+        crate::daemon::cni::cache::DEFAULT_CACHE_DIR,
+    ))
+    .map_or(true, |ids| !ids.is_empty())
+}
+
+#[cfg(target_os = "linux")]
 pub fn stop_node_pods() -> io::Result<()> {
     // SAFETY: geteuid cannot fail.
     if unsafe { libc::geteuid() } != 0 {
@@ -52,9 +60,11 @@ pub fn stop_node_pods() -> io::Result<()> {
     {
         match post_daemon_keeper_stop(&sock) {
             Ok(()) => {
-                // Verify no stray keepers remain; if any do, fall through to cleanup.
+                // Verify no stray keepers or cached CNI entries remain (a Docker-mode
+                // daemon returns 200 without touching /var/lib/kiri/cni); if any do,
+                // fall through to offline cleanup.
                 let root = crate::daemon::keepers::default_root();
-                if crate::daemon::keepers::list_live_keepers(&root).is_empty() {
+                if crate::daemon::keepers::list_live_keepers(&root).is_empty() && !has_cached_cni() {
                     return Ok(());
                 }
             }
@@ -92,8 +102,46 @@ fn post_daemon_keeper_stop(sock: &std::path::Path) -> io::Result<()> {
     }
 }
 
+/// Formats offline CNI `DEL` failures: fatal for `kiri keeper stop` (`strict_cni = true`),
+/// or emitted as warnings naming the kept cache file for `kiri node enable` / `disable`
+/// (`strict_cni = false`) so a removed or broken CNI plugin cannot permanently brick
+/// node mode switching.
+#[cfg(any(target_os = "linux", test))]
+fn handle_cni_del_errors(
+    del_errors: Vec<(String, String)>,
+    cache_dir: &std::path::Path,
+    strict_cni: bool,
+    mut warn: impl FnMut(String),
+) -> Vec<String> {
+    let mut fatal = Vec::new();
+    for (pod_id, why) in del_errors {
+        if strict_cni {
+            fatal.push(format!("CNI DEL {pod_id}: {why}"));
+        } else if pod_id == "*" {
+            warn(format!("kiri: warning: CNI cache cleanup failed in {} ({why})", cache_dir.display()));
+        } else {
+            let cache_file = cache_dir.join(format!("{pod_id}.json"));
+            warn(format!(
+                "kiri: warning: CNI DEL failed for cached pod {pod_id} ({why}); keeping {} for retry",
+                cache_file.display()
+            ));
+        }
+    }
+    fatal
+}
+
 #[cfg(target_os = "linux")]
-fn stop_node_pods_offline() -> io::Result<()> {
+pub(crate) fn stop_node_pods_offline() -> io::Result<()> {
+    stop_node_pods_offline_inner(true)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn stop_node_pods_offline_best_effort_cni() -> io::Result<()> {
+    stop_node_pods_offline_inner(false)
+}
+
+#[cfg(target_os = "linux")]
+fn stop_node_pods_offline_inner(strict_cni: bool) -> io::Result<()> {
     use std::path::Path;
     use std::time::Duration;
 
@@ -141,12 +189,14 @@ fn stop_node_pods_offline() -> io::Result<()> {
     }
 
     // Run CNI DEL from every cache entry (with empty CNI_NETNS now that pins are gone).
-    if let Some(settings) = crate::daemon::cni::node_settings() {
-        let cni = crate::daemon::cni::Cni::new(settings, crate::daemon::cni::config::Trust::root());
-        for (pod_id, why) in crate::daemon::cni::gc::del_all_cached(&cni) {
-            errs.push(format!("CNI DEL {pod_id}: {why}"));
-        }
-    }
+    // Use `cleanup_settings()` so offline cleanup still releases cached attachments
+    // when node mode was activated via `kiri daemon --node` without `cri.toml`.
+    let cni = crate::daemon::cni::Cni::new(
+        crate::daemon::cni::cleanup_settings(),
+        crate::daemon::cni::config::Trust::root(),
+    );
+    let del_errors = crate::daemon::cni::gc::del_all_cached(&cni);
+    errs.extend(handle_cni_del_errors(del_errors, cni.cache_dir(), strict_cni, |msg| eprintln!("{msg}")));
 
     // Unmount any remaining pod rootfs trees (files stay until RemovePodSandbox).
     let proot = pods_data_root();
@@ -284,4 +334,35 @@ fn restart() -> io::Result<()> {
     )?;
     println!("kiri: node keepers restarted cleanly on protocol {}", kiri_proto::KEEPER_PROTOCOL);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_cni_del_errors_are_fatal_for_keeper_stop_and_warnings_for_node_switch() {
+        let dir = std::path::Path::new("/var/lib/kiri/cni");
+        let sample = vec![
+            ("a".repeat(64), "plugin \"fakecni\" is not in /opt/cni/bin".to_owned()),
+            ("*".to_owned(), "permission denied".to_owned()),
+        ];
+
+        // Strict mode (`kiri keeper stop`): every DEL error is returned as fatal.
+        let mut strict_warns = Vec::new();
+        let strict_fatal = handle_cni_del_errors(sample.clone(), dir, true, |w| strict_warns.push(w));
+        assert!(strict_warns.is_empty());
+        assert_eq!(strict_fatal.len(), 2);
+        assert!(strict_fatal[0].contains("CNI DEL") && strict_fatal[0].contains("fakecni"));
+
+        // Best-effort mode (`kiri node enable` / `disable`): warns with pod and kept
+        // cache path instead of bricking node-mode transitions when a plugin is gone.
+        let mut node_warns = Vec::new();
+        let node_fatal = handle_cni_del_errors(sample, dir, false, |w| node_warns.push(w));
+        assert!(node_fatal.is_empty());
+        assert_eq!(node_warns.len(), 2);
+        let expected_cache = dir.join(format!("{}.json", "a".repeat(64))).display().to_string();
+        assert!(node_warns[0].contains(&expected_cache), "unexpected warning: {}", node_warns[0]);
+        assert!(node_warns[1].contains(&dir.display().to_string()) && node_warns[1].contains("permission denied"));
+    }
 }

@@ -116,6 +116,27 @@ mod imp {
         }
     }
 
+    /// Whether `daemon.lock` under `root` is currently held by a running
+    /// node-mode daemon, probed read-only without creating any directory or file.
+    pub fn daemon_lock_held(root: &Path) -> bool {
+        let lock_path = root.join(DAEMON_LOCK_FILE);
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)
+        else {
+            return false;
+        };
+        // SAFETY: non-blocking flock probe on a descriptor we own. Explicitly
+        // unlock before closing so a concurrent fork() in another thread cannot
+        // keep the open file description locked until exec().
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return false;
+        }
+        io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+    }
+
     impl Keepers {
         pub fn new(root: PathBuf) -> Self {
             Self {
@@ -1566,12 +1587,23 @@ mod imp {
         fn daemon_lock_blocks_second_holder() {
             let root = PathBuf::from(format!("/tmp/kd-lock-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
+            assert!(!daemon_lock_held(&root), "missing lock must not report held");
             let k1 = Keepers::new(root.clone());
             k1.ensure_daemon_lock().unwrap();
+            assert!(daemon_lock_held(&root), "active daemon lock must report held");
             let k2 = Keepers::new(root.clone());
             let err = k2.ensure_daemon_lock().unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "second daemon lock must fail: {err}");
             drop(k1);
+            // A parallel test process that forked between ensure_daemon_lock()
+            // and drop(k1) can briefly hold the O_CLOEXEC fd until exec().
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut held = daemon_lock_held(&root);
+            while held && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+                held = daemon_lock_held(&root);
+            }
+            assert!(!held, "released daemon lock must not report held");
             let _ = std::fs::remove_dir_all(&root);
         }
 
@@ -1697,7 +1729,7 @@ pub use imp::Keepers;
 #[allow(unused_imports)]
 pub use imp::{
     ProbeResult, cgroup_equal_or_below, cgroup_kill_checked, check_all_protocols, connect_verified,
-    default_root, is_valid_pod_proc_cgroup, kill_silent_keeper_via_pidfd, list_live_keepers,
-    pods_data_root, probe_keeper_dir, proc_cgroup, proc_starttime, read_pss_kib, read_record,
-    unmount_and_remove_tree, verify_keeper_peer,
+    daemon_lock_held, default_root, is_valid_pod_proc_cgroup, kill_silent_keeper_via_pidfd,
+    list_live_keepers, pods_data_root, probe_keeper_dir, proc_cgroup, proc_starttime, read_pss_kib,
+    read_record, unmount_and_remove_tree, verify_keeper_peer,
 };

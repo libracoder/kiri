@@ -1,16 +1,22 @@
-//! Node mode: Kiri as the runtime of a Kubernetes node, on a systemd Linux
-//! host (design D, "Node mode"). `node = true` in `/etc/kiri/cri.toml`,
-//! written by `kiri node enable`, turns it on.
+//! Node mode: Kiri as the runtime of a Kubernetes node, on Linux hosts
+//! (systemd or standalone init systems such as OpenRC, runit, s6, or
+//! supervisord). Enabled via `node = true` in `/etc/kiri/cri.toml` (written
+//! by `kiri node enable`) or `kiri daemon --node`.
 //!
 //! - The daemon learns the mode from [`node_mode`] alone, and passes
 //!   `--node` to kiri-init, which never reads `cri.toml`.
-//! - `kiri node enable` and `disable` switch `kiri.service` between its two
-//!   layouts. They stop the unit first, so nothing of one layout runs on
-//!   into the other.
-//! - In node mode the unit's own cgroup gets no controllers (kiri-init puts
-//!   containers under `/sys/fs/cgroup/kiri`), and `node.conf` adds
-//!   `KillMode=process`. A daemon that finds controllers there anyway exits
-//!   [`EX_CONFIG`].
+//! - On systemd hosts, `kiri node enable` and `disable` switch `kiri.service`
+//!   between its two layouts (installing/removing `node.conf` with
+//!   `KillMode=process`). They stop the unit first, so nothing of one layout
+//!   runs on into the other.
+//! - On non-systemd Linux hosts, `kiri node enable` and `disable` update
+//!   `/etc/kiri/cri.toml` directly (and `kiri daemon --node` enables node
+//!   mode without needing `cri.toml`). The daemon uses `cgroupfs` under
+//!   `/sys/fs/cgroup/kiri` automatically when `/run/systemd/system` is absent.
+//! - Inside a systemd `*.service` unit in node mode, the unit's own cgroup
+//!   gets no controllers (kiri-init puts containers under `/sys/fs/cgroup/kiri`),
+//!   and `node.conf` adds `KillMode=process`. A daemon that finds controllers
+//!   in its `*.service` unit cgroup anyway exits [`EX_CONFIG`].
 //!
 //! `cri.toml` is read here and nowhere else at startup: its top-level
 //! `key = value` lines and `[[seccomp_trusted_root]]` tables, with the values
@@ -44,7 +50,7 @@ const NODE_CONF: &str = "/etc/systemd/system/kiri.service.d/node.conf";
 #[cfg(target_os = "linux")]
 const NODE_CONF_TEXT: &str = include_str!("../../../packaging/linux/kiri.service.d/node.conf");
 
-const USAGE: &str = "usage: kiri node enable [--yes] | disable [--yes]   Kiri as a Kubernetes node's runtime (Linux hosts with systemd)";
+const USAGE: &str = "usage: kiri node enable [--yes] | disable [--yes]   Kiri as a Kubernetes node's runtime (Linux hosts)";
 
 const TRUSTED_SECCOMP_TABLE: &str = "seccomp_trusted_root";
 
@@ -363,10 +369,34 @@ pub fn cri_toml() -> Result<&'static CriToml, String> {
     .map_err(Clone::clone)
 }
 
+/// Explicit `kiri daemon --node` override (allows non-systemd appliances and
+/// init scripts to enable node mode without `/etc/kiri/cri.toml`).
+#[cfg(target_os = "linux")]
+static CLI_NODE_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or clears the CLI `--node` override before daemon startup checks.
+#[cfg(target_os = "linux")]
+pub fn set_cli_node_mode(on: bool) {
+    CLI_NODE_MODE.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether `kiri daemon` was explicitly started with `--node`.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn cli_node_mode() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        CLI_NODE_MODE.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Whether this daemon runs a node: the one place the daemon asks.
 #[cfg(target_os = "linux")]
 pub fn node_mode() -> bool {
-    cri_toml().is_ok_and(CriToml::node)
+    cli_node_mode() || cri_toml().is_ok_and(CriToml::node)
 }
 
 /// Configured `kubelet_root` when running in node mode, or `None`.
@@ -381,7 +411,7 @@ pub fn kubelet_root() -> Option<&'static str> {
 /// The cgroup of the unit a process runs in, from its `/proc/<pid>/cgroup`:
 /// the deepest `*.service` on its path (below it, today's layout keeps the
 /// daemon in `kiri-host`), or its own cgroup outside systemd.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 fn unit_cgroup(proc_cgroup: &str) -> String {
     let own = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("/").trim();
     let parts: Vec<&str> = own.split('/').collect();
@@ -389,6 +419,43 @@ fn unit_cgroup(proc_cgroup: &str) -> String {
         Some(i) => parts[..=i].join("/"),
         None => own.to_owned(),
     }
+}
+
+/// The deepest `*.service` unit cgroup on the process's cgroup v2 path, or
+/// `None` when the process is not running inside a systemd service unit (for
+/// example Alpine/OpenRC, runit, s6, Buildroot, or a standalone shell).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn service_unit_cgroup(proc_cgroup: &str) -> Option<String> {
+    let own = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("").trim();
+    let parts: Vec<&str> = own.split('/').collect();
+    parts.iter().rposition(|p| p.ends_with(".service")).map(|i| parts[..=i].join("/"))
+}
+
+/// Pure startup cgroup check for node mode:
+/// - Skips the systemd `219/CGROUP` check when not in node mode, when systemd
+///   is not PID 1 (`/run/systemd/system` absent), or when the daemon is not
+///   running inside a `*.service` unit cgroup.
+/// - Inside a systemd `*.service` unit, rejects non-empty
+///   `cgroup.subtree_control` so systemd can always restart the unit under
+///   `KillMode=process`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn check_unit_cgroup_for_node(
+    node: bool,
+    systemd_running: bool,
+    proc_cgroup: &str,
+    read_subtree: impl FnOnce(&str) -> String,
+) -> Result<(), (String, String)> {
+    if !node || !systemd_running {
+        return Ok(());
+    }
+    let Some(unit) = service_unit_cgroup(proc_cgroup) else {
+        return Ok(());
+    };
+    let enabled = read_subtree(&unit);
+    if enabled.is_empty() {
+        return Ok(());
+    }
+    Err((unit, enabled))
 }
 
 /// The controllers enabled in a cgroup (relative to the cgroup2 root) for
@@ -404,23 +471,28 @@ fn subtree_control(cgroup: &str) -> String {
 }
 
 /// What a daemon checks before anything else: that it can read `cri.toml`,
-/// and, on a node, that its unit's cgroup hands down no controllers. With
-/// those and `KillMode=process`, systemd cannot start the next daemon in
-/// that cgroup (cgroup v2's no-internal-process rule: 219/CGROUP), so
-/// the daemon stops here, saying what to do.
+/// and, when running inside a systemd `*.service` unit in node mode, that
+/// its unit's cgroup hands down no controllers. With those and
+/// `KillMode=process`, systemd cannot start the next daemon in that cgroup
+/// (cgroup v2's no-internal-process rule: 219/CGROUP), so the daemon stops
+/// here, saying what to do. Non-systemd hosts (OpenRC, runit, s6, Buildroot)
+/// and standalone `kiri daemon --node` skip the unit-cgroup guard.
 #[cfg(target_os = "linux")]
 pub fn check_at_start() -> Result<(), String> {
-    if !cri_toml()?.node() {
+    let _ = cri_toml()?;
+    if !node_mode() {
+        return Ok(());
+    }
+    let systemd_running = std::path::Path::new("/run/systemd/system").is_dir();
+    if !systemd_running {
         return Ok(());
     }
     let own = std::fs::read_to_string("/proc/self/cgroup").map_err(|e| format!("/proc/self/cgroup: {e}"))?;
-    let unit = unit_cgroup(&own);
-    let enabled = subtree_control(&unit);
-    if enabled.is_empty() {
-        return Ok(());
+    if let Err((unit, enabled)) = check_unit_cgroup_for_node(true, true, &own, subtree_control) {
+        crate::diag::error!("controllers in the unit's cgroup", cgroup = &unit, controllers = &enabled);
+        return Err("kiri.service has controllers enabled in its own cgroup: run `kiri node enable` again".into());
     }
-    crate::diag::error!("controllers in the unit's cgroup", cgroup = &unit, controllers = &enabled);
-    Err("kiri.service has controllers enabled in its own cgroup: run `kiri node enable` again".into())
+    Ok(())
 }
 
 /// `kiri node enable | disable [--yes]`.
@@ -445,15 +517,89 @@ pub fn run(args: &[String]) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (on, yes);
-        Err(io::Error::other("node mode is for Linux hosts with systemd. Here Kiri's engine runs in a VM, where `kiri k8s start` runs Kubernetes"))
+        Err(io::Error::other("node mode is for Linux hosts. Here Kiri's engine runs in a VM, where `kiri k8s start` runs Kubernetes"))
     }
+}
+
+/// Non-systemd `kiri node enable | disable`: updates `cri_path` without
+/// `systemctl` and returns the user-facing status message.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn switch_standalone_at(
+    cri_path: &str,
+    on: bool,
+    yes: bool,
+    running: usize,
+    alive: bool,
+    stop_pods: impl FnOnce() -> io::Result<()>,
+) -> io::Result<String> {
+    let verb = if on { "enable" } else { "disable" };
+    let text = match std::fs::read_to_string(cri_path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{cri_path}: {e}"))),
+    };
+    let new = with_node(text.as_deref(), on).map_err(io::Error::other)?;
+    if !on && alive {
+        let flag = if running > 0 { " --yes" } else { "" };
+        return Err(io::Error::other(format!(
+            "kiri daemon is running: stop your kiri daemon service first (for example `rc-service kiri stop`), then run `kiri node disable{flag}`. If your service passes `--node` (such as KIRI_OPTS in /etc/conf.d/kiri), remove it before starting Kiri again"
+        )));
+    }
+    if running > 0 && !yes {
+        return Err(io::Error::other(format!(
+            "{running} container(s) run here (pod sandboxes count): {} stops them. Run `kiri node {verb} --yes` to update {cri_path}{}",
+            if on { "restarting Kiri to turn node mode on" } else { "turning node mode off" },
+            if on { ", then restart your kiri daemon service" } else { " and stop live pod keepers" }
+        )));
+    }
+    if !on {
+        stop_pods()?;
+    }
+    write_file(cri_path, new.as_deref())?;
+    Ok(if on {
+        if alive {
+            format!("Node mode is on in {cri_path} (non-systemd host): restart your kiri daemon service (for example `rc-service kiri restart`) so containers run under /sys/fs/cgroup/kiri, CRI pods under /sys/fs/cgroup/kiri-pods, and ports 80 and 443 stay free")
+        } else {
+            format!("Node mode is on in {cri_path} (non-systemd host): start kiri daemon via your init system (for example `rc-service kiri start` or `kiri daemon --node`); containers will run under /sys/fs/cgroup/kiri, CRI pods under /sys/fs/cgroup/kiri-pods, and ports 80 and 443 stay free")
+        }
+    } else {
+        format!("Node mode is off in {cri_path} (non-systemd host). If your init script or supervisor passes `--node` (such as KIRI_OPTS=\"--node\" in /etc/conf.d/kiri), set KIRI_OPTS=\"\" or remove `--node` before starting Kiri again")
+    })
 }
 
 #[cfg(target_os = "linux")]
 fn switch(on: bool, yes: bool) -> io::Result<()> {
-    use crate::hostaccess::{must, tool_cmd};
     let verb = if on { "enable" } else { "disable" };
-    let systemctl = preflight(verb)?;
+    // SAFETY: geteuid cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("run it as root: sudo kiri node {verb}")));
+    }
+    if crate::daemon::rofs::is_wsl() {
+        return Err(io::Error::other("in WSL, Kiri's engine belongs to Kiri for Windows: node mode is for Linux hosts"));
+    }
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        let keeper_root = crate::daemon::keepers::default_root();
+        let alive = crate::client::alive() || crate::daemon::keepers::daemon_lock_held(&keeper_root);
+        let msg = switch_standalone_at(CRI_TOML, on, yes, running_containers(), alive, || {
+            let has_keepers = !crate::daemon::keepers::list_live_keepers(&keeper_root).is_empty();
+            if has_keepers || crate::keeper_cli::has_cached_cni() {
+                crate::keeper_cli::stop_node_pods_offline_best_effort_cni()?;
+            }
+            Ok(())
+        })?;
+        if on {
+            ensure_selinux_runtime_exec_label();
+        }
+        println!("{msg}");
+        return Ok(());
+    }
+    switch_systemd(on, yes, verb)
+}
+
+#[cfg(target_os = "linux")]
+fn switch_systemd(on: bool, yes: bool, verb: &str) -> io::Result<()> {
+    use crate::hostaccess::{must, tool_cmd};
+    let systemctl = preflight_systemd()?;
     let sc = |args: &[&str]| must(tool_cmd(&systemctl).args(args).stdin(std::process::Stdio::null()), &format!("systemctl {}", args.join(" ")));
     let text = match std::fs::read_to_string(CRI_TOML) {
         Ok(t) => Some(t),
@@ -470,13 +616,23 @@ fn switch(on: bool, yes: bool) -> io::Result<()> {
     }
     // Taken before the stop: an inactive unit shows none.
     let cgroup = Some(show(&systemctl, "ControlGroup")).filter(|c| c.starts_with('/')).unwrap_or_else(|| "/system.slice/kiri.service".into());
-    // Piece 3s-2 (design.md K12): run the node stop path (stopping pod keepers
-    // and releasing CNI leases via DEL) before stopping kiri.service or killing
-    // leftovers — covers `kiri node disable` and repeated `kiri node enable`.
-    if !crate::daemon::keepers::list_live_keepers(&crate::daemon::keepers::default_root()).is_empty() {
-        crate::keeper_cli::stop_node_pods()?;
-    }
     sc(&["stop", "kiri"])?;
+    // Piece 3s-2 (design.md K12): now that kiri.service is stopped (releasing
+    // daemon.lock so kubelet cannot recreate pods) and BEFORE unit_empty's
+    // SIGKILL fallback (since pod keepers live in kiri.service's cgroup under
+    // KillMode=process), shut down surviving keepers and release cached CNI
+    // leases via DEL. Keeper shutdown errors remain fatal; missing or broken
+    // CNI plugins warn and preserve their cache file rather than blocking
+    // `kiri node enable` / `disable`.
+    let has_keepers = !crate::daemon::keepers::list_live_keepers(&crate::daemon::keepers::default_root()).is_empty();
+    if has_keepers || crate::keeper_cli::has_cached_cni() {
+        crate::keeper_cli::stop_node_pods_offline_best_effort_cni().map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("{e} (kiri.service is stopped; run `systemctl start kiri` after resolving)"),
+            )
+        })?;
+    }
     // With node.conf already in place (enable run again), what the daemon
     // left keeps running after the stop: it gets a moment, then SIGKILL.
     if !unit_empty(&cgroup, 10) {
@@ -566,20 +722,9 @@ fn ensure_selinux_runtime_exec_label() {
     let _ = cmd.stdin(std::process::Stdio::null()).output();
 }
 
-/// Root, systemd and `kiri.service`; on WSL the engine is Kiri for
-/// Windows'. Returns systemctl.
+/// Verifies `systemctl` and `kiri.service` on a systemd host.
 #[cfg(target_os = "linux")]
-fn preflight(verb: &str) -> io::Result<std::path::PathBuf> {
-    // SAFETY: geteuid cannot fail.
-    if unsafe { libc::geteuid() } != 0 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("run it as root: sudo kiri node {verb}")));
-    }
-    if crate::daemon::rofs::is_wsl() {
-        return Err(io::Error::other("in WSL, Kiri's engine belongs to Kiri for Windows: node mode is for Linux hosts with systemd"));
-    }
-    if !std::path::Path::new("/run/systemd/system").is_dir() {
-        return Err(io::Error::other("node mode needs systemd, which does not run this host"));
-    }
+fn preflight_systemd() -> io::Result<std::path::PathBuf> {
     let systemctl = crate::hostaccess::find_tool("systemctl").ok_or_else(|| io::Error::other("systemctl not found in system directories"))?;
     if show(&systemctl, "LoadState") != "loaded" {
         return Err(io::Error::other("kiri.service is not installed: install the kiri package first"));
@@ -598,24 +743,77 @@ fn show(systemctl: &std::path::Path, property: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Verifies that `cg` lies strictly beneath `cgroup_root` with only normal path
+/// components and no symlink at any intermediate or final component.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn is_safe_cgroup_under_root(cg: &std::path::Path, cgroup_root: &std::path::Path) -> bool {
+    let Ok(rel) = cg.strip_prefix(cgroup_root) else {
+        return false;
+    };
+    let mut cur = cgroup_root.to_path_buf();
+    let mut depth = 0usize;
+    for comp in rel.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return false;
+        };
+        cur.push(part);
+        if !std::fs::symlink_metadata(&cur).is_ok_and(|m| !m.file_type().is_symlink()) {
+            return false;
+        }
+        depth += 1;
+    }
+    depth > 0
+}
+
+/// Counts populated agent container cgroups from `<data_root>/agent.cgroup`
+/// (64-hex child dirs) and `<data_root>/agent.cgroups` (custom cgroup parents
+/// recorded one path per line), deduplicating paths and confining reads to
+/// non-symlink paths strictly beneath `cgroup_root`.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn count_agent_containers_at(data_root: &std::path::Path, cgroup_root: &std::path::Path) -> usize {
+    use std::collections::HashSet;
+    let is_populated = |cg: &std::path::Path| -> bool {
+        std::fs::read_to_string(cg.join("cgroup.events")).is_ok_and(|s| s.lines().any(|l| l == "populated 1"))
+    };
+    let mut seen = HashSet::new();
+    if let Ok(dir_str) = std::fs::read_to_string(data_root.join("agent.cgroup")) {
+        let dir = std::path::Path::new(dir_str.trim());
+        if is_safe_cgroup_under_root(dir, cgroup_root)
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                if !entry.file_name().to_str().is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit())) {
+                    continue;
+                }
+                let p = entry.path();
+                if is_safe_cgroup_under_root(&p, cgroup_root) && is_populated(&p) {
+                    seen.insert(p);
+                }
+            }
+        }
+    }
+    if let Ok(extra) = std::fs::read_to_string(data_root.join("agent.cgroups")) {
+        for line in extra.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let p = std::path::PathBuf::from(line);
+            if is_safe_cgroup_under_root(&p, cgroup_root) && is_populated(&p) {
+                seen.insert(p);
+            }
+        }
+    }
+    seen.len()
+}
+
 /// Containers running on this engine, pod sandboxes among them: populated
-/// node-agent container cgroups plus live per-pod keepers (Piece 3s-2, K12).
+/// node-agent container cgroups (default and custom cgroup parents) plus live
+/// per-pod keepers (Piece 3s-2, K12).
 #[cfg(target_os = "linux")]
 fn running_containers() -> usize {
     let keepers = crate::daemon::keepers::list_live_keepers(&crate::daemon::keepers::default_root()).len();
-    let agent_ctrs = (|| -> usize {
-        let Ok(dir) = std::fs::read_to_string("/var/lib/kiri/agent.cgroup") else { return 0 };
-        let dir = std::path::Path::new(dir.trim());
-        if !dir.starts_with("/sys/fs/cgroup/") {
-            return 0;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
-        entries
-            .flatten()
-            .filter(|e| e.file_name().to_str().is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit())))
-            .filter(|e| std::fs::read_to_string(e.path().join("cgroup.events")).is_ok_and(|s| s.lines().any(|l| l == "populated 1")))
-            .count()
-    })();
+    let agent_ctrs = count_agent_containers_at(std::path::Path::new("/var/lib/kiri"), std::path::Path::new("/sys/fs/cgroup"));
     keepers + agent_ctrs
 }
 
@@ -654,7 +852,7 @@ fn wait_up(systemctl: &std::path::Path) -> io::Result<()> {
 
 /// Writes a root-owned 0644 file whole (temporary file, fsync, rename), or
 /// removes it (`None`).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn write_file(path: &str, text: Option<&str>) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -730,6 +928,106 @@ mod tests {
         assert_eq!(unit_cgroup("12:pids:/x\n0::/user.slice/user-1000.slice/session-3.scope\n"), "/user.slice/user-1000.slice/session-3.scope");
         assert_eq!(unit_cgroup("0::/system.slice/kiri.services-x\n"), "/system.slice/kiri.services-x");
         assert_eq!(unit_cgroup(""), "/");
+    }
+
+    #[test]
+    fn non_systemd_node_mode_skips_service_unit_cgroup_guard_and_updates_cri_toml() {
+        // Non-systemd hosts (Alpine/OpenRC, runit, s6, Buildroot) run in `/` or
+        // non-.service cgroups where root subtree_control is always populated.
+        assert_eq!(service_unit_cgroup("0::/\n"), None);
+        assert_eq!(service_unit_cgroup("0::/openrc.kiri\n"), None);
+        assert_eq!(service_unit_cgroup("0::/user.slice/user-0.slice/session-1.scope\n"), None);
+        assert_eq!(service_unit_cgroup("0::/system.slice/kiri.service/kiri-host\n").as_deref(), Some("/system.slice/kiri.service"));
+
+        // Outside systemd or outside a *.service cgroup: check passes without touching subtree_control.
+        assert_eq!(check_unit_cgroup_for_node(true, false, "0::/\n", |_| panic!("must not check outside systemd")), Ok(()));
+        assert_eq!(check_unit_cgroup_for_node(true, false, "0::/system.slice/kiri.service\n", |_| panic!("must not check outside systemd")), Ok(()));
+        assert_eq!(check_unit_cgroup_for_node(true, true, "0::/user.slice/user-0.slice/session-1.scope\n", |_| panic!("must not check outside *.service")), Ok(()));
+        assert_eq!(check_unit_cgroup_for_node(false, true, "0::/system.slice/kiri.service\n", |_| panic!("must not check outside node mode")), Ok(()));
+
+        // Inside a systemd *.service unit: empty subtree_control passes, populated fails.
+        assert_eq!(check_unit_cgroup_for_node(true, true, "0::/system.slice/kiri.service\n", |_| String::new()), Ok(()));
+        assert_eq!(
+            check_unit_cgroup_for_node(true, true, "0::/system.slice/kiri.service/kiri-host\n", |_| "cpu memory pids".into()),
+            Err(("/system.slice/kiri.service".into(), "cpu memory pids".into()))
+        );
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("kiri-node-standalone-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cri = dir.join("etc/kiri/cri.toml");
+            let cri_str = cri.to_str().unwrap();
+
+            // Enable writes node = true and preserves other settings.
+            let msg = switch_standalone_at(cri_str, true, false, 0, false, || Ok(())).unwrap();
+            assert!(msg.contains("non-systemd host") && msg.contains("kiri daemon --node") && msg.contains("kiri-pods"), "{msg}");
+            assert_eq!(std::fs::read_to_string(&cri).unwrap(), "node = true\n");
+
+            // Disable refuses while the daemon is still running (even with --yes)
+            // so kubelet cannot recreate pods before the supervisor stops Kiri.
+            let err = switch_standalone_at(cri_str, false, true, 2, true, || panic!("must not stop pods while daemon is alive")).unwrap_err();
+            assert!(err.to_string().contains("stop your kiri daemon service first") && err.to_string().contains("kiri node disable --yes"), "{err}");
+            assert!(cri.exists(), "cri.toml must remain untouched when disable refuses");
+
+            // Once stopped, disable still requires --yes when containers/keepers run.
+            let err = switch_standalone_at(cri_str, false, false, 2, false, || panic!("must not stop without --yes")).unwrap_err();
+            assert!(err.to_string().contains("kiri node disable --yes"), "{err}");
+
+            // Disable with --yes while stopped stops keepers, removes empty cri.toml,
+            // and reminds the user to drop `--node` / KIRI_OPTS if configured.
+            let mut stopped = false;
+            let msg = switch_standalone_at(cri_str, false, true, 2, false, || {
+                stopped = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(stopped, "disable --yes must stop live keepers");
+            assert!(msg.contains("Node mode is off") && msg.contains("KIRI_OPTS=\"\""), "{msg}");
+            assert!(!cri.exists(), "empty cri.toml should be removed on disable");
+
+            // count_agent_containers_at counts both default agent.cgroup containers
+            // and custom cgroup parents recorded in agent.cgroups, deduplicating
+            // overlaps and ignoring unpopulated, out-of-tree, or symlink paths.
+            let data = dir.join("var/lib/kiri");
+            let cg_root = dir.join("sys/fs/cgroup");
+            let default_dir = cg_root.join("kiri");
+            let id1 = "a".repeat(64);
+            let id2 = "b".repeat(64);
+            let c1 = default_dir.join(&id1);
+            let c2 = default_dir.join(&id2);
+            let custom = cg_root.join("custom.slice").join(&id2);
+            let outside = dir.join("outside-cg");
+            let outside_nested = outside.join("nested-ctr");
+            let link_cg = cg_root.join("link-cg");
+            std::fs::create_dir_all(&data).unwrap();
+            for p in [&c1, &c2, &custom, &outside, &outside_nested] {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            std::fs::write(c1.join("cgroup.events"), "populated 1\n").unwrap();
+            std::fs::write(c2.join("cgroup.events"), "populated 0\n").unwrap();
+            std::fs::write(custom.join("cgroup.events"), "populated 1\n").unwrap();
+            std::fs::write(outside.join("cgroup.events"), "populated 1\n").unwrap();
+            std::fs::write(outside_nested.join("cgroup.events"), "populated 1\n").unwrap();
+            std::os::unix::fs::symlink(&outside, &link_cg).unwrap();
+            std::fs::write(data.join("agent.cgroup"), format!("{}\n", default_dir.display())).unwrap();
+            std::fs::write(
+                data.join("agent.cgroups"),
+                format!(
+                    "{}\n{}\n{}\n{}\n{}\n{}/../outside-cg\n",
+                    c1.display(),
+                    custom.display(),
+                    custom.display(),
+                    link_cg.display(),
+                    link_cg.join("nested-ctr").display(),
+                    cg_root.display(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(count_agent_containers_at(&data, &cg_root), 2);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

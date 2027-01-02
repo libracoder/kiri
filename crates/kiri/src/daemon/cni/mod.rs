@@ -61,6 +61,19 @@ pub fn node_settings() -> Option<Settings> {
     None
 }
 
+/// CNI settings for offline node cleanup (`kiri keeper stop` / `kiri node disable`),
+/// independent of whether `/etc/kiri/cri.toml` sets `node = true` (since a
+/// non-systemd daemon may have enabled node mode via `kiri daemon --node`).
+#[cfg(target_os = "linux")]
+pub fn cleanup_settings() -> Settings {
+    let toml = crate::node::cri_toml().ok();
+    Settings::new(
+        |k| std::env::var(k).ok(),
+        toml.and_then(|t| t.string("cni_conf_dir")),
+        toml.and_then(|t| t.string("cni_bin_dirs")),
+    )
+}
+
 /// A network Kiri may run: its conflist and each plugin's checked binary,
 /// in the list's order.
 #[derive(Debug)]

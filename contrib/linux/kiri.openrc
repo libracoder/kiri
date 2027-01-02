@@ -1,0 +1,56 @@
+#!/sbin/openrc-run
+# Kiri container engine for OpenRC (Alpine Linux and other non-systemd hosts).
+#
+# Install:
+#   install -m 0755 kiri.openrc /etc/init.d/kiri
+#   rc-update add kiri default
+#   rc-service kiri start
+#
+# Optional overrides in /etc/conf.d/kiri:
+#   KIRI_BIN="/usr/local/bin/kiri"
+#   KIRI_OPTS="--node"             # set "" for standalone Docker mode or to let /etc/kiri/cri.toml control node mode
+#   KIRI_SOCKET="/run/kiri/docker.sock"
+#   KIRI_SOCKET_GROUP="kiri"       # unset by default; create the group first (for example `addgroup -S kiri`) if set
+#   KIRI_HOME="/var/lib/kiri-daemon"
+#   rc_ulimit="-n 1048576 -u unlimited -c unlimited"
+
+name="kiri"
+description="Kiri container engine"
+
+: "${KIRI_BIN:=/usr/local/bin/kiri}"
+: "${KIRI_OPTS=--node}"
+: "${KIRI_SOCKET:=/run/kiri/docker.sock}"
+: "${KIRI_SOCKET_GROUP=}"
+: "${KIRI_HOME:=/var/lib/kiri-daemon}"
+: "${rc_ulimit=-n 1048576 -u unlimited -c unlimited}"
+
+supervisor="supervise-daemon"
+command="${KIRI_BIN}"
+command_args="daemon${KIRI_OPTS:+ ${KIRI_OPTS}}"
+pidfile="/run/kiri/daemon.pid"
+retry="TERM/30/KILL/5"
+respawn_delay=5
+respawn_max=5
+respawn_period=300
+# Keep per-pod kiri-keeper processes alive across daemon restarts even when
+# /etc/rc.conf enables rc_cgroup_cleanup="yes" (OpenRC equivalent of systemd
+# KillMode=process).
+rc_cgroup_cleanup="no"
+
+export KIRI_SOCKET
+if [ -n "${KIRI_SOCKET_GROUP}" ]; then
+    export KIRI_SOCKET_GROUP
+else
+    unset KIRI_SOCKET_GROUP
+fi
+export HOME="${KIRI_HOME}"
+
+depend() {
+    need net localmount cgroups
+    after firewall
+}
+
+start_pre() {
+    checkpath --directory --owner root:root --mode 0755 /run/kiri || return 1
+    checkpath --directory --owner root:root --mode 0700 "${KIRI_HOME}" || return 1
+}

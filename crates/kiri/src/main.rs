@@ -168,7 +168,9 @@ const USAGE_LINES: &[&str] = &[
     "                             logs, stop, rm, images, pull, build, compose…",
     "       kiri start                 start Kiri after a Stop (the window's Start)",
     "       kiri engine start | stop | restart | status [--json]   start, stop, restart or inspect Kiri's engine",
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    "       kiri daemon [--node]",
+    #[cfg(all(unix, not(target_os = "linux")))]
     "       kiri daemon",
     #[cfg(target_os = "linux")]
     "       kiri bridge [--socket PATH]   (WSL2: the end of kiri-win.exe)",
@@ -213,7 +215,7 @@ const USAGE_LINES: &[&str] = &[
     #[cfg(any(unix, windows))]
     "       kiri box | kbx create | exec | shell | run | ls | stop | rm | policy | export | snapshot | pool ...   isolated agent sandboxes",
     #[cfg(target_os = "linux")]
-    "       kiri node enable [--yes] | disable [--yes]   Kiri as a Kubernetes node's runtime (systemd hosts)",
+    "       kiri node enable [--yes] | disable [--yes]   Kiri as a Kubernetes node's runtime (systemd or non-systemd Linux)",
     #[cfg(target_os = "macos")]
     "       kiri vm [status | set [--vmm auto|hvf|vz] [--shared-nat on|off] [--userspace-nat on|off] [--nested-virtualization on|off] [--fast-cores on|off]]   macOS VM settings",
     #[cfg(target_os = "macos")]
@@ -238,7 +240,9 @@ fn usage() -> String {
 const WINDOWS_DAEMON_ERROR: &str = "on Windows, Kiri's engine runs in WSL without `kiri daemon`: run `kiri start` or open Kiri";
 
 const START_USAGE: &str = "usage: kiri start                 start Kiri after a Stop (the window's Start)";
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+const DAEMON_USAGE: &str = "usage: kiri daemon [--node]";
+#[cfg(all(unix, not(target_os = "linux")))]
 const DAEMON_USAGE: &str = "usage: kiri daemon";
 #[cfg(unix)]
 const RAW_USAGE: &str = "usage: kiri raw run [--rm] [-e KEY=VALUE]... [-u USER] [-w DIR] [-p [HOST_IP:]HOST_PORT:GUEST_PORT]... [--network bridge|host|none] [--timings] IMAGE [COMMAND...]\n       kiri raw pull <image> | raw images | raw rmi <image>...";
@@ -595,7 +599,7 @@ fn main() -> ExitCode {
             fontconfig::reexec_if_bypassed(&raw_args);
         }
         diag::init(match args.first().map(String::as_str) {
-            Some("daemon") if !asking_help && args.len() == 1 => diag::Part::Daemon,
+            Some("daemon") if !asking_help && daemon::parse_args(&args[1..]).is_ok() => diag::Part::Daemon,
             // Only a build with the window: elsewhere `kiri ui` is a plain
             // command whose message must reach the terminal, not the log's pipe.
             #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window")))]
@@ -614,8 +618,6 @@ fn main() -> ExitCode {
             {
                 println!("{DAEMON_USAGE}");
                 Ok(())
-            } else if !rest.is_empty() {
-                Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, DAEMON_USAGE))
             } else {
                 daemon::run(rest)
             }

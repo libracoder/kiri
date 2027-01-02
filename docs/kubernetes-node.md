@@ -1,8 +1,8 @@
 # Kiri as a Linux Kubernetes Node Runtime
 
-Kiri runs natively on Linux hosts (`x86_64` and `arm64`, Debian/Ubuntu and Fedora/RHEL/Rocky) as a standalone Kubernetes CRI v1 container runtime on `unix:///run/kiri/cri.sock`.
+Kiri runs natively on Linux hosts (`x86_64` and `arm64`, Debian/Ubuntu, Fedora/RHEL/Rocky, Alpine/OpenRC, Buildroot, and other cgroup v2 Linux distributions) as a standalone Kubernetes CRI v1 container runtime on `unix:///run/kiri/cri.sock`.
 
-## Setup
+## Setup (systemd Linux)
 
 1. Install Kiri (`kiri-lite` or `kiri` `.deb`/`.rpm`, or `/usr/bin/kiri` + `/usr/bin/kiri-init` + `kiri.service`).
 2. Install CNI plugins into `/opt/cni/bin` and configure a CNI network in `/etc/cni/net.d` (for example Cilium, Calico, Flannel, or bridge/portmap/loopback).
@@ -16,8 +16,9 @@ sudo kiri node enable --yes
 
 In node mode, Kiri leaves its `*.kiri.local` HTTP/HTTPS domain routers off by default so host ports `80` and `443` remain free for Kubernetes `hostNetwork` ingress controllers (Traefik, NGINX, Envoy). Run `sudo kiri domains on` or `sudo kiri domains set --http 8080 --https 8443` to opt back in.
 
-4. Point kubelet (`kubeadm`, `k3s`, `RKE2`, `k0s`, `MicroK8s`, AWS EKS custom AMI / nodeadm, or standalone kubelet) at Kiri's CRI socket:
+4. Point kubelet (`kubeadm`, `KubeSolo`, `k3s`, `RKE2`, `k0s`, `MicroK8s`, AWS EKS custom AMI / nodeadm, or standalone kubelet) at Kiri's CRI socket:
 
+- **KubeSolo**: `kubesolo --container-runtime-endpoint=unix:///run/kiri/cri.sock`
 - **kubeadm**: `kubeadm init --cri-socket=unix:///run/kiri/cri.sock` (or `nodeRegistration.criSocket: unix:///run/kiri/cri.sock` in `InitConfiguration`/`JoinConfiguration`)
 - **k3s**: `k3s server --container-runtime-endpoint=unix:///run/kiri/cri.sock`
 - **RKE2**: `container-runtime-endpoint: unix:///run/kiri/cri.sock` in `/etc/rancher/rke2/config.yaml`
@@ -29,6 +30,40 @@ Verify runtime readiness and advertised features:
 ```sh
 sudo crictl -r unix:///run/kiri/cri.sock info
 ```
+
+## Setup (non-systemd Linux: Alpine / OpenRC, runit, s6, Buildroot)
+
+Kiri does not require systemd to run a Kubernetes node. When `/run/systemd/system` is absent, Kiri automatically uses the `cgroupfs` driver (Docker/agent containers under `/sys/fs/cgroup/kiri`, CRI pod keepers under `/sys/fs/cgroup/kiri-pods` or the kubelet-supplied `cgroup_parent`), leaves ports `80` and `443` free in node mode, and runs per-pod `kiri-keeper` processes independently of the daemon supervisor.
+
+### Quick start (`kiri daemon --node`)
+
+1. Install the static `kiri` and `kiri-init` binaries onto the host (for example `/usr/local/bin/kiri` and `/usr/local/bin/kiri-init`, extracted from the `kiri-lite` `.deb`/`.rpm` package or built from source with `cargo xtask linux`) and make sure cgroup v2 is mounted at `/sys/fs/cgroup`.
+2. Install CNI plugins into `/opt/cni/bin` and configure a CNI network in `/etc/cni/net.d` (otherwise CRI reports `NetworkPluginNotReady`; KubeSolo installs its own CNI configuration automatically).
+3. Start the daemon directly in node mode under your supervisor (runit, s6, supervisord, sysvinit, or OpenRC):
+
+```sh
+sudo KIRI_SOCKET=/run/kiri/docker.sock HOME=/var/lib/kiri-daemon kiri daemon --node
+```
+
+Alternatively, persist `node = true` in `/etc/kiri/cri.toml` with `sudo kiri node enable --yes` and start `kiri daemon` without `--node`. Note that `--node` takes precedence over `/etc/kiri/cri.toml`.
+
+4. Point KubeSolo (or kubelet) at `unix:///run/kiri/cri.sock`:
+
+```sh
+kubesolo --container-runtime-endpoint=unix:///run/kiri/cri.sock
+```
+
+### Alpine Linux (OpenRC)
+
+A sample OpenRC service script ships at `contrib/linux/kiri.openrc`:
+
+```sh
+sudo install -m 0755 contrib/linux/kiri.openrc /etc/init.d/kiri
+sudo rc-update add kiri default
+sudo rc-service kiri start
+```
+
+Override defaults (`KIRI_BIN`, `KIRI_OPTS`, `KIRI_SOCKET`, `KIRI_SOCKET_GROUP`, `KIRI_HOME`, `rc_ulimit`) in `/etc/conf.d/kiri`. `KIRI_SOCKET_GROUP` is unset by default so the service starts cleanly on stock Alpine (create a group with `addgroup -S kiri` and set `KIRI_SOCKET_GROUP="kiri"` in `/etc/conf.d/kiri` if non-root users need Docker socket access). Because the script sets `rc_cgroup_cleanup="no"` and uses `supervise-daemon`, running per-pod `kiri-keeper` processes survive daemon restarts without restarting pods even when `/etc/rc.conf` enables `rc_cgroup_cleanup="yes"`. To run standalone Docker mode or let `/etc/kiri/cri.toml` control node mode, set `KIRI_OPTS=""` in `/etc/conf.d/kiri` and restart the service.
 
 ## Node Configuration (`/etc/kiri/cri.toml`)
 
@@ -180,7 +215,7 @@ Cilium installs `/opt/cni/bin/cilium-cni` and `/etc/cni/net.d/05-cilium.conflist
 
 - **Per-pod keepers (`kiri-keeper`)**: Each pod runs under an isolated keeper process with `CLONE_PIDFD` process tracking, zero-allocation CRI log streaming, and daemon restart adoption with zero pod restarts.
 - **CNI networking**: Full CNI v0.3.1 through v1.0.0 lifecycle (`ADD`, `DEL`, `CHECK`, `STATUS`, `GC`, `VERSION`), dual-stack IPv4/IPv6, `portMappings`, bandwidth annotations, and Cilium/Calico/Flannel compatibility.
-- **Systemd cgroup v2 driver**: Transient systemd scopes per container and pod sandbox (`cgroup_parent`, `cpu`, `memory`, `pids`, `oom_score_adj`, `cpuset.cpus`, `cpuset.mems`, and `hugetlb.<size>.max`).
+- **Systemd and cgroupfs cgroup v2 drivers**: Transient systemd scopes per container and pod sandbox on systemd hosts (`cgroup_parent`, `cpu`, `memory`, `pids`, `oom_score_adj`, `cpuset.cpus`, `cpuset.mems`, and `hugetlb.<size>.max`), with automatic fallback to `cgroupfs` under `/sys/fs/cgroup/kiri` on non-systemd Linux hosts (Alpine/OpenRC, runit, s6, Buildroot) or when `KIRI_CGROUP_DRIVER=cgroupfs` is set.
 - **User Namespaces (`hostUsers: false`, KEP-127)**:
   - Advertised via `RuntimeHandlerFeatures.user_namespaces: true` when the host kernel supports `open_tree`, `move_mount`, and `mount_setattr(MOUNT_ATTR_IDMAP)`.
   - Zero-copy ID-mapped overlayfs lower layers (`MOUNT_ATTR_IDMAP`), container-owned `upper`/`work`, ID-mapped volume bind mounts (`uid_mappings`/`gid_mappings`), and `exec` into user-namespace containers.

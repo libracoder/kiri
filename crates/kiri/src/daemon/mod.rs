@@ -219,12 +219,49 @@ fn cleanup_docker_sock_symlink(link: &std::path::Path, target: &std::path::Path)
     }
 }
 
-pub fn run(_args: &[String]) -> io::Result<()> {
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DaemonOpts {
+    pub(crate) node: bool,
+}
+
+pub(crate) fn parse_args(args: &[String]) -> io::Result<DaemonOpts> {
+    parse_args_for(args, cfg!(target_os = "linux"))
+}
+
+fn parse_args_for(args: &[String], linux: bool) -> io::Result<DaemonOpts> {
+    let usage = if linux { "usage: kiri daemon [--node]" } else { "usage: kiri daemon" };
+    match args {
+        [] => Ok(DaemonOpts { node: false }),
+        [flag] if flag == "--node" => {
+            if linux {
+                Ok(DaemonOpts { node: true })
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--node is for Linux hosts only. Here Kiri's engine runs in a VM, where `kiri k8s start` runs Kubernetes",
+                ))
+            }
+        }
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, usage)),
+    }
+}
+
+pub fn run(args: &[String]) -> io::Result<()> {
+    let opts = parse_args(args)?;
     // On Linux, fail fast before binding any socket when invoked without root
     // (inside a rootless user namespace such as `unshare -r`, geteuid() == 0).
     // SAFETY: geteuid cannot fail.
     #[cfg(target_os = "linux")]
     ensure_linux_root(unsafe { libc::geteuid() })?;
+    #[cfg(target_os = "linux")]
+    if opts.node {
+        if rofs::is_wsl() {
+            return Err(io::Error::other("in WSL, Kiri's engine belongs to Kiri for Windows: --node is for Linux hosts"));
+        }
+        crate::node::set_cli_node_mode(true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = opts;
     // A cri.toml it cannot read, or a node's unit with controllers in its
     // own cgroup: exit 78, which node.conf keeps systemd from retrying.
     #[cfg(target_os = "linux")]
@@ -1978,5 +2015,21 @@ mod tests {
         assert!(!is_daemon_locked(&sock));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_parse_args_accepts_node_on_linux_and_rejects_bad_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_args_for(&s(&[]), true).unwrap(), DaemonOpts { node: false });
+        assert_eq!(parse_args_for(&s(&[]), false).unwrap(), DaemonOpts { node: false });
+        assert_eq!(parse_args_for(&s(&["--node"]), true).unwrap(), DaemonOpts { node: true });
+        let non_linux = parse_args_for(&s(&["--node"]), false).unwrap_err();
+        assert_eq!(non_linux.kind(), io::ErrorKind::InvalidInput);
+        assert!(non_linux.to_string().contains("Linux hosts only"), "{non_linux}");
+        for bad in [&["--bogus"][..], &["--node", "--node"][..], &["extra"][..]] {
+            let err = parse_args_for(&s(bad), true).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), "usage: kiri daemon [--node]");
+        }
     }
 }
