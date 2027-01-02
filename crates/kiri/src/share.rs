@@ -780,6 +780,9 @@ pub struct LoginAccount {
 pub enum DeviceLoginPoll {
     /// Not approved yet; `slow_down` is true when the server asked to back off.
     Pending { slow_down: bool },
+    /// Kiri Cloud couldn't be reached, or was too busy to answer (429, 5xx). The code
+    /// is still good: ask again, rather than ending a sign-in the person may be approving.
+    Unreachable(String),
     Done(LoginAccount),
 }
 
@@ -807,6 +810,9 @@ fn handle_device_poll_response_to(path: &std::path::Path, cfg: &mut Config, stat
     if status == 202 {
         return Ok(DeviceLoginPoll::Pending { slow_down: v["slow_down"].as_bool() == Some(true) });
     }
+    if status == 429 || status >= 500 {
+        return Ok(DeviceLoginPoll::Unreachable(format!("Kiri Cloud answered {status}")));
+    }
     let login = sanitize_terminal_text(&finish_login_to(path, cfg, status, v)?, 80);
     let team = device_poll_team(v, &login);
     Ok(DeviceLoginPoll::Done(LoginAccount { login, team }))
@@ -832,7 +838,11 @@ pub fn login_device_poll(code: &DeviceCode) -> io::Result<DeviceLoginPoll> {
         return Err(io::Error::other("the sign-in code expired; run `kiri share login` again"));
     }
     let mut cfg = load()?;
-    let (status, v) = api(&server(&cfg), "POST", "/v1/login/device/poll", Some(&json!({ "device_code": code.device_code })), None)?;
+    let (status, v) = match api(&server(&cfg), "POST", "/v1/login/device/poll", Some(&json!({ "device_code": code.device_code })), None) {
+        Ok(answer) => answer,
+        // A dropped or timed-out connection says nothing about the code: the caller asks again.
+        Err(e) => return Ok(DeviceLoginPoll::Unreachable(sanitize_terminal_text(&e.to_string(), 120))),
+    };
     handle_device_poll_response(&mut cfg, status, &v)
 }
 
@@ -3787,13 +3797,25 @@ fn login_cli(args: &[String]) -> io::Result<()> {
     open_browser(open_url);
     println!("     {}", p.dim("Waiting for you to approve…"));
     let mut wait = code.interval;
+    // Said once per outage, not on every try.
+    let mut told_unreachable = false;
     loop {
         let Some(sleep_for) = poll_sleep_duration(wait, Instant::now(), code.expires) else {
             return Err(io::Error::other("the sign-in code expired; run `kiri share login` again"));
         };
         std::thread::sleep(sleep_for);
         match login_device_poll(&code)? {
-            DeviceLoginPoll::Pending { slow_down } => wait = next_poll_wait(wait, slow_down),
+            DeviceLoginPoll::Pending { slow_down } => {
+                told_unreachable = false;
+                wait = next_poll_wait(wait, slow_down);
+            }
+            DeviceLoginPoll::Unreachable(why) => {
+                if !told_unreachable {
+                    println!("     {}", p.dim(&format!("Can't reach Kiri Cloud right now ({why}). Still waiting…")));
+                    told_unreachable = true;
+                }
+                wait = next_poll_wait(wait, true);
+            }
             DeviceLoginPoll::Done(acc) => {
                 if let Some(team) = acc.team {
                     println!("  {}  Signed in as {} ({}).", p.accent("●"), p.bold(&acc.login), p.dim(&team));
@@ -4314,6 +4336,14 @@ mod tests {
         let w4 = next_poll_wait(Duration::from_secs(58), true);
         assert_eq!((w1, w2, w3, w4), (Duration::from_secs(10), Duration::from_secs(10), Duration::from_secs(15), Duration::from_secs(60)));
         assert!(handle_device_poll_response_to(&path, &mut cfg, 401, &json!({"error": "the sign-in was denied"})).is_err());
+        // A busy or failing edge keeps the sign-in waiting: the code is still good, and nothing is saved.
+        for busy in [429, 500, 502, 503, 504] {
+            assert_eq!(
+                handle_device_poll_response_to(&path, &mut cfg, busy, &json!({"error": "upstream timed out"})).unwrap(),
+                DeviceLoginPoll::Unreachable(format!("Kiri Cloud answered {busy}"))
+            );
+        }
+        assert_eq!(cfg.token, None);
         let done = handle_device_poll_response_to(&path, &mut cfg, 200, &json!({
             "token": "kiri_tok_xyz",
             "login": "alice",
