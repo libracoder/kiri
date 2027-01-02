@@ -60,6 +60,7 @@ tests/ui/logs-5000-lines.js	#1211	with 5,000 lines in a container's Logs tab, ea
 tests/ui/logs-sort-order.js	#1081	Container and Compose log views could only display lines oldest-first without a toggle to view newest lines at the top
 tests/ui/nav-icons.js	#1693	Compose and Images shared one sidebar icon, so the folded sidebar showed the same icon twice
 tests/ui/network-remove.js	#1545	a successful network removal left the deleted row in the list and showed no confirmation
+tests/ui/networks-sort.js	#1552	Networks table had no column sorting for Name, Driver, Used by, Subnet, or Created unlike every other resource table
 tests/ui/plugins.js	#1648	the add-plugin box looked frozen while a plugin downloaded or started: nothing moved and its text never changed
 tests/ui/pod-kubernetes-icons.js	#1693	Settings > Kubernetes and the page that starts Kubernetes wore the pods' icon
 tests/ui/ports-dialog-scroll.js	#1494	the Ports dialog grew past the window height without scrolling when a container had many ports, pushing the header and Save/Cancel buttons off-screen

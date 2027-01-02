@@ -9603,12 +9603,19 @@ function usbUse(d, kind) {
 const usbPaths = (paths) => paths.length ? `<div class="h4">${tr("Inside Linux")}</div><dl class="usb-paths">${paths.map((p) =>
   `<dt class="mono">${esc(p.path)}</dt><dd>${USB_WHAT[p.what] || esc(p.what)}</dd>`).join("")}</dl>` : "";
 
+const NETWORK_SORT = {
+  name: (n) => n.Name || "",
+  driver: (n) => n.Driver || "",
+  used: (n) => networkUsers(n).length,
+  subnet: (n) => n.IPAM?.Config?.[0]?.Subnet || "",
+  created: (n) => (n.Created && !n.Created.startsWith("1970") ? Date.parse(n.Created) || 0 : 0),
+};
 function renderNetworks() {
-  const items = listed("networks");
+  const items = sortBy(listed("networks"), "networks", NETWORK_SORT);
   if (!kept("networks").length) return renderEmpty("networks");
   if (!items.length) return noMatch();
   const lit = { n: 0 };
-  table([[tr("Name")], [tr("Driver")], [tr("Used by")], [tr("Subnet"), "col-subnet"], [tr("Created")]], items.map((n) => `<tr class="row${chosen("networks", n)}" data-rowopen="net" data-key="${esc(n.Id)}"${pickAt("networks", n)}>
+  table([[tr("Name"), "", "name"], [tr("Driver"), "", "driver"], [tr("Used by"), "", "used"], [tr("Subnet"), "col-subnet", "subnet"], [tr("Created"), "", "created"]], items.map((n) => `<tr class="row${chosen("networks", n)}" data-rowopen="net" data-key="${esc(n.Id)}"${pickAt("networks", n)}>
     ${pickCell("networks", n)}<td><div class="name">${tile(null, "network")}${esc(n.Name)}</div></td>
     <td class="muted">${esc(n.Driver)}</td>
     ${usedByCell(networkUsers(n), lit, "", true)}
@@ -12671,7 +12678,7 @@ $("ws-split").addEventListener("click", (ev) => {
   else if ((el = t("[data-sort]"))) {
     // A new column sorts names A→Z and numbers biggest first; a second click flips it.
     const view = el.dataset.sortview, key = el.dataset.sort, cur = ui.sort[view];
-    ui.sort[view] = cur?.key === key ? { key, desc: !cur.desc } : { key, desc: !["repo", "tag", "id", "name", "image", "state", "ports"].includes(key) };
+    ui.sort[view] = cur?.key === key ? { key, desc: !cur.desc } : { key, desc: !["repo", "tag", "id", "name", "image", "state", "ports", "subnet"].includes(key) };
     render();
   }
   else if ((el = t("[data-rmi]"))) removeImage(el.dataset.rmi);
