@@ -2889,8 +2889,15 @@ fn compose_cli() -> io::Result<std::process::Command> {
     #[cfg(target_os = "macos")]
     crate::setup::ensure_cred_helper_installed();
     let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found"))?;
-    let mut cmd = std::process::Command::new(docker);
-    cmd.env("DOCKER_HOST", format!("unix://{}", client::socket()?.display())).env_remove("DOCKER_CONTEXT");
+    let host = format!("unix://{}", client::socket()?.display());
+    #[cfg(unix)]
+    let mut cmd = crate::docker::compose_command(&docker, &host, crate::docker::resolve_compose(&docker, &host))?;
+    #[cfg(not(unix))]
+    let mut cmd = {
+        let mut cmd = std::process::Command::new(docker);
+        cmd.env("DOCKER_HOST", host).env_remove("DOCKER_CONTEXT");
+        cmd
+    };
     crate::dockerctx::ensure_cred_helper_path(&mut cmd, crate::flavor::STATE.get());
     Ok(cmd)
 }
