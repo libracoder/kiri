@@ -3871,6 +3871,47 @@ enum ExitLog {
     },
 }
 
+/// Snapshot of an exited container collected under `self.state` for
+/// lock-free diagnostic logging in `Engine::log_exit`.
+struct ExitedContainer {
+    name: String,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    spec_platform: String,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    image_id: String,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    image: String,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    stopped_by_user: bool,
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    engine_stop: bool,
+}
+
+/// Actionable hint logged when an `amd64` container crashes with a fatal
+/// CPU/abort signal (SIGILL, SIGABRT, SIGBUS, SIGFPE, or SIGSEGV) under
+/// Apple Silicon `hvf` QEMU emulation (and was not OOM-killed, stopped by
+/// the user, stopped by a Kiri operation, or stopped during engine shutdown).
+/// Workloads such as SQL Server 2022 rely on Apple Rosetta, which Apple
+/// restricts to Virtualization.framework (`vz`).
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+pub(super) fn hvf_amd64_exit_hint_for(
+    macos_arm64: bool,
+    vmm_backend: &str,
+    platform: &str,
+    exit_code: i32,
+    stopped_by_user: bool,
+    engine_stop: bool,
+) -> Option<&'static str> {
+    let is_crash_signal = matches!(exit_code, 132 | 134 | 135 | 136 | 139);
+    if !macos_arm64 || vmm_backend != "hvf" || !is_crash_signal || stopped_by_user || engine_stop {
+        return None;
+    }
+    let is_amd64 = super::qemu::parse_os_arch(platform, "aarch64").is_some_and(|(os, arch)| os == "linux" && arch == "amd64");
+    is_amd64.then_some(
+        "For amd64 workloads that need Apple Rosetta instead of QEMU (such as SQL Server), switch to vz: `kiri vm set --vmm vz && kiri engine restart`",
+    )
+}
+
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Engine")
@@ -6767,7 +6808,7 @@ impl Engine {
                 // rules wiped by a delayed `Forwards::drop` -> `Unpublish`
                 // (#649). Loop in case a concurrent `start`/`connect`/
                 // `set_ports` installed forwards while the lock was released.
-                let (restart_in, persist, exited_name, actor, start_owed, remove, anon, removed_log, removed_layers, touched_volumes) = loop {
+                let (restart_in, persist, exited, actor, start_owed, remove, anon, removed_log, removed_layers, touched_volumes) = loop {
                     let mut st = self.lock();
                     if let Some(tx) = st.steps.remove(id) {
                         let _ = tx.send(StepEvent::Exited { code, oom });
@@ -6800,7 +6841,7 @@ impl Engine {
                     }
                     let mut restart_in = None;
                     let mut persist = false;
-                    let mut exited_name = None;
+                    let mut exited = None;
                     let actor = st.containers.get(id).map(|c| (c.spec.image.clone(), container_attrs(c), c.pid, c.spec.owner.clone()));
                     // Exited before its start made it live: its `start` first.
                     let start_owed = st.containers.get_mut(id).is_some_and(|c| std::mem::take(&mut c.start_owed));
@@ -6818,7 +6859,6 @@ impl Engine {
                             c.oom_killed = oom;
                             // Stopped by the daemon's shutdown, not by the app.
                             c.vm_stopped = SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst);
-                            exited_name = Some(c.name.clone());
                             c.exits += 1;
                             c.live = false;
                             c.early_input.clear();
@@ -6847,6 +6887,14 @@ impl Engine {
                             // Not for the engine's own stop (Stop, the VM's sleep on
                             // request): Start brings those back.
                             let engine_stop = SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) || self.parking.load(std::sync::atomic::Ordering::SeqCst) || self.is_stopped();
+                            exited = Some(ExitedContainer {
+                                name: c.name.clone(),
+                                spec_platform: c.spec.platform.clone(),
+                                image_id: c.spec.image_id.clone(),
+                                image: c.spec.image.clone(),
+                                stopped_by_user: c.stopped_by_user,
+                                engine_stop,
+                            });
                             if wants && !c.spec.auto_remove && !engine_stop {
                                 let backoff = restart_backoff(c.restart_count);
                                 c.restart_count = c.restart_count.saturating_add(1);
@@ -6873,7 +6921,7 @@ impl Engine {
                         drop_unstarted_execs(&mut st.execs, id);
                     }
                     drop(st);
-                    break (restart_in, persist, exited_name, actor, start_owed, remove, anon, removed_log, removed_layers, touched_volumes);
+                    break (restart_in, persist, exited, actor, start_owed, remove, anon, removed_log, removed_layers, touched_volumes);
                 };
                 self.clear_machine_ports(id);
                 if remove {
@@ -6882,8 +6930,8 @@ impl Engine {
                 // Relieve the balloon and log the exit outside `self.state` so
                 // neither `memory_target`, `link` nor `stopping_ops` is ever
                 // nested under it, and before the exit is reported to waiters.
-                if let Some(name) = exited_name {
-                    self.log_exit(id, &name, code, oom);
+                if let Some(exited) = exited {
+                    self.log_exit(id, &exited, code, oom);
                 } else {
                     self.clear_stopping_op(id);
                 }
@@ -7506,8 +7554,8 @@ impl Engine {
         }
     }
 
-    fn log_exit(&self, id: &str, name: &str, code: i32, oom: bool) {
-        match self.classify_exit(id, name, code, oom) {
+    fn log_exit(&self, id: &str, exited: &ExitedContainer, code: i32, oom: bool) {
+        match self.classify_exit(id, &exited.name, code, oom) {
             Some(ExitLog::MemoryKill { name, exit_code, mem_available_mib, psi_full_avg10, balloon: Some((target_mib, ceiling_mib)) }) => {
                 crate::diag::warn!(
                     "container killed for memory",
@@ -7534,7 +7582,21 @@ impl Engine {
             Some(ExitLog::OpStop { kind, name, exit_code, op }) => {
                 crate::diag::info!(format!("container stopped by {kind}"), name = name, exit_code = exit_code, killed_by = "kiri", op = op);
             }
-            None => {}
+            None => {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if matches!(code, 132 | 134 | 135 | 136 | 139) && !exited.stopped_by_user && !exited.engine_stop && self.vmm_backend() == "hvf" {
+                    let platform = self.resolve_container_platform(&exited.spec_platform, &exited.image_id, &exited.image);
+                    if let Some(hint) = hvf_amd64_exit_hint_for(true, "hvf", &platform, code, exited.stopped_by_user, exited.engine_stop) {
+                        crate::diag::warn!(
+                            "amd64 container exited under hvf QEMU emulation",
+                            name = exited.name,
+                            exit_code = code,
+                            platform = platform,
+                            hint = hint,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -19926,6 +19988,33 @@ mod exit_log_tests {
         assert_eq!(engine.classify_exit(&id, "ops", 137, false), None);
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hvf_amd64_exit_hint_matches_only_unexpected_hvf_amd64_exits() {
+        // Fatal CPU/abort signal exits of an amd64 container under Apple Silicon HVF QEMU.
+        for (platform, code) in [
+            ("linux/amd64", 132),
+            ("linux/amd64/v2", 134),
+            ("amd64", 135),
+            ("linux/x86_64", 136),
+            ("linux/amd64", 139),
+        ] {
+            let hint = hvf_amd64_exit_hint_for(true, "hvf", platform, code, false, false);
+            assert!(hint.is_some_and(|h| h.contains("kiri vm set --vmm vz && kiri engine restart")), "expected hint for {platform} exit {code}");
+        }
+        // Clean exits, ordinary app failures, Ctrl-C/TERM/KILL, user/engine stops, VZ, non-macOS/Intel, or non-amd64 must not hint.
+        for code in [0, 1, 2, 130, 137, 143, 255] {
+            assert_eq!(hvf_amd64_exit_hint_for(true, "hvf", "linux/amd64", code, false, false), None, "unexpected hint for exit {code}");
+        }
+        assert_eq!(hvf_amd64_exit_hint_for(true, "hvf", "linux/amd64", 139, true, false), None);
+        assert_eq!(hvf_amd64_exit_hint_for(true, "hvf", "linux/amd64", 139, false, true), None);
+        assert_eq!(hvf_amd64_exit_hint_for(true, "vz", "linux/amd64", 139, false, false), None);
+        assert_eq!(hvf_amd64_exit_hint_for(false, "hvf", "linux/amd64", 139, false, false), None);
+        assert_eq!(hvf_amd64_exit_hint_for(true, "hvf", "linux/arm64", 139, false, false), None);
+        assert_eq!(hvf_amd64_exit_hint_for(true, "hvf", "linux/arm/v7", 139, false, false), None);
+        assert_eq!(hvf_amd64_exit_hint_for(true, "hvf", "linux", 139, false, false), None);
+        assert_eq!(hvf_amd64_exit_hint_for(true, "hvf", "", 139, false, false), None);
     }
 
     #[test]

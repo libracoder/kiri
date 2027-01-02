@@ -1,0 +1,177 @@
+# Header: On arm64 with 48-bit virtual addresses (CONFIG_ARM64_VA_BITS_48),
+# Linux places user stacks and top-down mmap allocations up to 1<<48
+# (0x0000_ffff_xxxx_xxxx, with bit 47 set). Real x86-64 Linux limits user
+# virtual addresses to 47 bits ((1<<47) - PAGE_SIZE, bit 47 clear) because
+# x86-64 canonical addresses sign-extend bit 47 into bits 48..63. When
+# qemu-x86_64 runs an x86-64 binary via binfmt_misc on arm64 without
+# reserved_va, host mmap() returns bit-47-set addresses that crash x86-64
+# allocators and runtimes which pack or sign-extend 48-bit canonical pointers
+# (such as jemalloc, LuaJIT, and the initial jemalloc SIGSEGV in SQL Server
+# 2022 before SQLPAL hits further QEMU user-mode limits).
+#
+# Cap DEFAULT_MAP_WINDOW, STACK_TOP, ELF_ET_DYN_BASE, and arch_get_mmap_end
+# to 47 bits (128 TiB, matching x86-64 Linux) for processes launched through
+# non-Rosetta binfmt_misc handlers for ELF64 x86-64 binaries. Native arm64
+# processes and Rosetta keep their default 48-bit layout untouched, and
+# execve() into a native arm64 binary clears TIF_VA47 automatically.
+--- a/arch/arm64/include/asm/thread_info.h
++++ b/arch/arm64/include/asm/thread_info.h
+@@ -86,6 +86,7 @@
+ #define TIF_TSC_SIGSEGV		30	/* SIGSEGV on counter-timer access */
+ #define TIF_LAZY_MMU		31	/* Task in lazy mmu mode */
+ #define TIF_LAZY_MMU_PENDING	32	/* Ops pending for lazy mmu mode exit */
++#define TIF_VA47		33	/* Limit user VA window to 47 bits (x86_64 binfmt) */
+ 
+ #define _TIF_SIGPENDING		(1 << TIF_SIGPENDING)
+ #define _TIF_NEED_RESCHED	(1 << TIF_NEED_RESCHED)
+--- a/arch/arm64/include/asm/processor.h
++++ b/arch/arm64/include/asm/processor.h
+@@ -53,6 +53,13 @@
+  */
+ 
+ #define DEFAULT_MAP_WINDOW_64	(UL(1) << VA_BITS_MIN)
++#if VA_BITS_MIN > 47
++#define DEFAULT_MAP_WINDOW_47	((UL(1) << 47) - PAGE_SIZE)
++#else
++#define DEFAULT_MAP_WINDOW_47	DEFAULT_MAP_WINDOW_64
++#endif
++#define DEFAULT_MAP_WINDOW_TASK	(test_thread_flag(TIF_VA47) ? \
++				DEFAULT_MAP_WINDOW_47 : DEFAULT_MAP_WINDOW_64)
+ #define TASK_SIZE_64		(UL(1) << vabits_actual)
+ #define TASK_SIZE_MAX		(UL(1) << VA_BITS)
+ 
+@@ -71,35 +78,43 @@
+ #define TASK_SIZE_OF(tsk)	(test_tsk_thread_flag(tsk, TIF_32BIT) ? \
+ 				TASK_SIZE_32 : TASK_SIZE_64)
+ #define DEFAULT_MAP_WINDOW	(test_thread_flag(TIF_32BIT) ? \
+-				TASK_SIZE_32 : DEFAULT_MAP_WINDOW_64)
++				TASK_SIZE_32 : DEFAULT_MAP_WINDOW_TASK)
+ #else
+ #define TASK_SIZE		TASK_SIZE_64
+-#define DEFAULT_MAP_WINDOW	DEFAULT_MAP_WINDOW_64
++#define DEFAULT_MAP_WINDOW	DEFAULT_MAP_WINDOW_TASK
+ #endif /* CONFIG_COMPAT */
+
+ #ifdef CONFIG_ARM64_FORCE_52BIT
+ #define STACK_TOP_MAX		TASK_SIZE_64
+-#define TASK_UNMAPPED_BASE	(PAGE_ALIGN(TASK_SIZE / 4))
++#define TASK_UNMAPPED_BASE	(PAGE_ALIGN((test_thread_flag(TIF_VA47) ? \
++				DEFAULT_MAP_WINDOW : TASK_SIZE) / 4))
+ #else
+ #define STACK_TOP_MAX		DEFAULT_MAP_WINDOW_64
+ #define TASK_UNMAPPED_BASE	(PAGE_ALIGN(DEFAULT_MAP_WINDOW / 4))
+ #endif /* CONFIG_ARM64_FORCE_52BIT */
+
+ #ifdef CONFIG_COMPAT
+ #define AARCH32_VECTORS_BASE	0xffff0000
+ #define STACK_TOP		(test_thread_flag(TIF_32BIT) ? \
+-				AARCH32_VECTORS_BASE : STACK_TOP_MAX)
++				AARCH32_VECTORS_BASE : \
++				(test_thread_flag(TIF_VA47) ? \
++				DEFAULT_MAP_WINDOW_47 : STACK_TOP_MAX))
+ #else
+-#define STACK_TOP		STACK_TOP_MAX
++#define STACK_TOP		(test_thread_flag(TIF_VA47) ? \
++				DEFAULT_MAP_WINDOW_47 : STACK_TOP_MAX)
+ #endif /* CONFIG_COMPAT */
+
+ #ifndef CONFIG_ARM64_FORCE_52BIT
+ #define arch_get_mmap_end(addr, len, flags) \
+-		(((addr) > DEFAULT_MAP_WINDOW) ? TASK_SIZE : DEFAULT_MAP_WINDOW)
++		((!test_thread_flag(TIF_VA47) && (addr) > DEFAULT_MAP_WINDOW) ? \
++		 TASK_SIZE : DEFAULT_MAP_WINDOW)
+
+-#define arch_get_mmap_base(addr, base) ((addr > DEFAULT_MAP_WINDOW) ? \
+-					base + TASK_SIZE - DEFAULT_MAP_WINDOW :\
++#define arch_get_mmap_base(addr, base) ((!test_thread_flag(TIF_VA47) && (addr) > DEFAULT_MAP_WINDOW) ? \
++					base + TASK_SIZE - DEFAULT_MAP_WINDOW : \
+ 					base)
++#else
++#define arch_get_mmap_end(addr, len, flags) \
++		(test_thread_flag(TIF_VA47) ? DEFAULT_MAP_WINDOW : TASK_SIZE)
+ #endif /* CONFIG_ARM64_FORCE_52BIT */
+
+ extern phys_addr_t arm64_dma_phys_limit;
+ 
+--- a/arch/arm64/include/asm/elf.h
++++ b/arch/arm64/include/asm/elf.h
+@@ -130,7 +130,8 @@
+ #ifdef CONFIG_ARM64_FORCE_52BIT
+-#define ELF_ET_DYN_BASE		(2 * TASK_SIZE_64 / 3)
++#define ELF_ET_DYN_BASE		(2 * (test_thread_flag(TIF_VA47) ? \
++				DEFAULT_MAP_WINDOW_47 : TASK_SIZE_64) / 3)
+ #else
+-#define ELF_ET_DYN_BASE		(2 * DEFAULT_MAP_WINDOW_64 / 3)
++#define ELF_ET_DYN_BASE		(2 * DEFAULT_MAP_WINDOW / 3)
+ #endif /* CONFIG_ARM64_FORCE_52BIT */
+ 
+ #ifndef __ASSEMBLY__
+@@ -161,6 +162,7 @@
+ #define SET_PERSONALITY(ex)						\
+ ({									\
+ 	clear_thread_flag(TIF_32BIT);					\
++	clear_thread_flag(TIF_VA47);					\
+ 	current->personality &= ~READ_IMPLIES_EXEC;			\
+ })
+ 
+@@ -224,6 +226,7 @@
+ #define COMPAT_SET_PERSONALITY(ex)					\
+ ({									\
+ 	set_thread_flag(TIF_32BIT);					\
++	clear_thread_flag(TIF_VA47);					\
+  })
+ #ifdef CONFIG_COMPAT_VDSO
+ #define COMPAT_ARCH_DLINFO						\
+ 
+--- a/include/linux/binfmts.h
++++ b/include/linux/binfmts.h
+@@ -49,7 +49,9 @@
+ 		 * Set by user space to check executability according to the
+ 		 * caller's environment.
+ 		 */
+-		is_check:1;
++		is_check:1,
++		/* Limit user VA window to 47 bits for emulated x86_64 binaries. */
++		va47:1;
+ 	struct file *executable; /* Executable to pass to the interpreter */
+ 	struct file *interpreter;
+ 	struct file *file;
+--- a/fs/binfmt_misc.c
++++ b/fs/binfmt_misc.c
+@@ -16,6 +16,7 @@
+ #include <linux/sched/mm.h>
+ #include <linux/magic.h>
+ #include <linux/binfmts.h>
++#include <linux/elf.h>
+ #include <linux/slab.h>
+ #include <linux/ctype.h>
+ #include <linux/string_helpers.h>
+@@ -269,6 +270,15 @@
+ 	if (fmt->flags & MISC_FMT_CREDENTIALS)
+ 		bprm->execfd_creds = 1;
+ 
++#ifdef CONFIG_ARM64
++	if (strcmp(fmt->name, "rosetta") != 0 &&
++	    memcmp(bprm->buf, ELFMAG, SELFMAG) == 0 &&
++	    bprm->buf[EI_CLASS] == ELFCLASS64 &&
++	    bprm->buf[EI_DATA] == ELFDATA2LSB &&
++	    (unsigned char)bprm->buf[18] == (EM_X86_64 & 0xff) &&
++	    (unsigned char)bprm->buf[19] == ((EM_X86_64 >> 8) & 0xff))
++		bprm->va47 = 1;
++#endif
+ 	retval = 0;
+ ret:
+ 
+--- a/fs/binfmt_elf.c
++++ b/fs/binfmt_elf.c
+@@ -1016,6 +1016,10 @@
+ 	/* Do this immediately, since STACK_TOP as used in setup_arg_pages
+ 	   may depend on the personality.  */
+ 	SET_PERSONALITY2(*elf_ex, &arch_state);
++#if defined(CONFIG_ARM64) && !ELF_COMPAT
++	if (bprm->va47)
++		set_thread_flag(TIF_VA47);
++#endif
+ 	if (elf_read_implies_exec(*elf_ex, executable_stack))
+ 		current->personality |= READ_IMPLIES_EXEC;
+ 

@@ -159,6 +159,7 @@ hostnet-published-loopback	#732	a port published on 127.0.0.1 was unreachable fr
 http10-ping-closes	#588	an HTTP/1.0 ping stayed open after its answer (#479)
 http10-start-closes	#588	an HTTP/1.0 request stayed open after its answer (#479)
 hub-downgrade-refused	#329	Docker Hub must stay on verified HTTPS when its name resolves into a listed network, with a plain-HTTP registry on port 80 there
+hvf-qemu-amd64-va47	#1769	on Apple Silicon HVF, arm64 48-bit user VA placed qemu-x86_64 stacks and top-down mmaps above 1<<47 (bit 47 set), crashing x86-64 runtimes that rely on 47-bit canonical user addresses; amd64 QEMU processes must stay within 47-bit VA while native arm64 keeps 48-bit VA
 icc-off-connect-no-peer	#213	a container joined via network connect to an enable_icc=false network still reached peer containers on that bridge
 icc-off-l3-hairpin-blocked	#213	enable_icc=false allowed L3 hairpin traffic through the bridge gateway on Linux
 icc-off-no-l3-hairpin	#213	containers on an enable_icc=false network could bypass L2 isolation via L3 hairpin routing through the bridge gateway

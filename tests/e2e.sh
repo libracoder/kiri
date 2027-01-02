@@ -3288,6 +3288,44 @@ t rosetta-inspect "linux/amd64" $D image inspect -f '{{.Os}}/{{.Architecture}}' 
 AMD64_ONLY=$(kiri_image_remote amd64/alpine:3.22)
 hvf_or_amd64 t rosetta-amd64-only-repo "x86_64" $D run --rm "$AMD64_ONLY" uname -m
 hvf_or_amd64 t rosetta-node "v22" $D run --rm --platform linux/amd64 node:22-alpine node --version
+# On Apple Silicon HVF, qemu-x86_64 runs x86-64 binaries inside an arm64 Linux
+# guest whose default 48-bit VA places stacks and top-down mmaps above 1<<47
+# (bit 47 set). The guest kernel caps non-Rosetta binfmt_misc x86-64 processes
+# to 47-bit user VA (matching real x86-64 Linux) while leaving native arm64
+# processes at 48-bit VA (#1769).
+if [ "$SYS" = mac ] && [ "$($D version -f '{{.Server.Arch}}')" = arm64 ] && [ "$VM_BACKEND" = hvf ]; then
+  hvf_or_amd64 t hvf-qemu-amd64-va47 "va47-ok" bash -c '
+    amd64_hi=$('"$D"' run --rm --pull never --network none --platform linux/amd64 alpine awk '\''
+      $NF == "[vsyscall]" { next }
+      $1 !~ /^[0-9a-fA-F]+-[0-9a-fA-F]+$/ {
+        print "MALFORMED:" $0
+        bad++
+        next
+      }
+      {
+        seen++
+        split($1, r, "-")
+        e = tolower(r[2])
+        if (length(e) > 12 || (length(e) == 12 && substr(e, 1, 1) ~ /[89a-f]/ && e != "800000000000")) {
+          print $0
+          bad++
+        }
+      }
+      END { if (seen > 0 && !bad) print "NONE" }
+    '\'' /proc/self/maps)
+    arm64_stack=$('"$D"' run --rm --network none python:3.13-alpine awk '\''
+      /\[stack\]/ && $1 ~ /^[0-9a-fA-F]+-[0-9a-fA-F]+$/ {
+        split($1, r, "-")
+        s = tolower(r[1])
+        if (length(s) > 12 || (length(s) == 12 && substr(s, 1, 1) ~ /[89a-f]/)) print "VA48"
+        else print "LOW:" $1
+      }
+    '\'' /proc/self/maps)
+    [ "$amd64_hi" = "NONE" ] && [ "$arm64_stack" = "VA48" ] && echo "va47-ok" || echo "amd64_hi=$amd64_hi arm64_stack=$arm64_stack"
+  '
+else
+  skip hvf-qemu-amd64-va47 "Apple Silicon HVF only"
+fi
 # Rosetta on macOS 15 stops on startup entries it doesn't know ("unhandled
 # auxillary vector type 29", #199): the kernel gives AT_HWCAP3 (29) only when
 # it says something, which it never does in Kiri's VM. alpine is the amd64
