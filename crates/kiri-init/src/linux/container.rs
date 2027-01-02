@@ -3083,7 +3083,12 @@ fn embedded_dns_if(spec: &RunSpec<'_>, through_agent: impl FnOnce() -> bool) -> 
 /// names would stop resolving. Nor does the agent then hold anything in
 /// the container's namespace.
 fn embedded_address(spec: &RunSpec<'_>) -> [u8; 4] {
-    if spec.flags & run_flags::DNS_GATEWAY == 0 && spec.net.gateway != [0; 4] { spec.net.gateway } else { super::dns::EMBEDDED }
+    let prefer_gw = net_opts::values(spec.net.opts, net_opts::DNS_PREFER_GATEWAY).any(|v| v == "1");
+    if (spec.flags & run_flags::DNS_GATEWAY == 0 || prefer_gw) && spec.net.gateway != [0; 4] {
+        spec.net.gateway
+    } else {
+        super::dns::EMBEDDED
+    }
 }
 
 /// Where a container that uses the agent's resolver sends its lookups,
@@ -8763,6 +8768,9 @@ mod tests {
         spec_with(0, &[], &|s| assert_eq!(super::resolv_conf(s, &gateway, Some(super::embedded_address(s))), "nameserver 172.17.0.1\n"));
         // A user network keeps Docker's 127.0.0.11, as does a Linux host.
         spec_with(run_flags::DNS_GATEWAY, &[], &|s| assert_eq!(super::embedded_address(s), super::super::dns::EMBEDDED));
+        spec_with(run_flags::DNS_GATEWAY, &[&format!("{}=1", kiri_proto::net_opts::DNS_PREFER_GATEWAY)], &|s| {
+            assert_eq!(super::embedded_address(s), [172, 17, 0, 1]);
+        });
     }
 
     #[test]

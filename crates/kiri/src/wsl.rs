@@ -216,13 +216,15 @@ fn diag_report(rest: &[String]) -> io::Result<bool> {
 /// combining `["--flag", ""]` into `["--flag="]` so `wsl.exe` on Windows never
 /// receives a bare empty string token that its command-line splitter could drop.
 pub(crate) fn forward_args(args: &[String]) -> Vec<String> {
-    if args.first().map(String::as_str) != Some("k8s") || args.get(1).map(String::as_str) != Some("set") {
+    if args.first().map(String::as_str) != Some("k8s")
+        || !matches!(args.get(1).map(String::as_str), Some("set" | "start"))
+    {
         return args.to_vec();
     }
     let mut out = vec![args[0].clone(), args[1].clone()];
     let mut it = args[2..].iter();
     while let Some(a) = it.next() {
-        if matches!(a.as_str(), "--version" | "--k3s-arg" | "--tls-san" | "--port" | "--lan") {
+        if matches!(a.as_str(), "--version" | "--k3s-arg" | "--tls-san" | "--port" | "--lan" | "--nodes") {
             if let Some(val) = it.next() {
                 if val.is_empty() {
                     out.push(format!("{a}="));
@@ -876,10 +878,10 @@ pub(crate) fn help_for(args: &[String]) -> Option<&'static str> {
     match cmd {
         "start" => Some("usage: kiri start                 start Kiri after a Stop (the window's Start)"),
         "k8s" if sub.first().map(String::as_str) == Some("set") => Some(
-            "usage: kiri k8s set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
+            "usage: kiri k8s set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--nodes N] [--force] [--k3s-arg ARG]… [--clear-k3s-args]",
         ),
         "k8s" => Some(
-            "usage: kiri k8s start [--use] | stop | status [--json] | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
+            "usage: kiri k8s start [--use] [--nodes N] | stop | status [--json] | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--nodes N] [--force] [--k3s-arg ARG]… [--clear-k3s-args]",
         ),
         "machine" => Some(
             "usage: kiri machine create NAME [--distro ubuntu|debian|alpine|fedora|arch|rocky|opensuse[:VER] | --image IMAGE|FILE] [--config|--cloud-init FILE] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64|arm64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--host-bridge] [--systemd (elevated privileges)]\n       kiri machine list [--json] | shell NAME [-- CMD...] | code NAME [PATH] [--editor code|cursor|windsurf|zed] | start NAME | stop NAME | restart NAME | update NAME [--cpus N] [--memory SIZE] [--storage SIZE] [--auto on|off] [--autoports on|off] [--mount HOST:GUEST[:ro|rw]]... [--unmount GUEST]... [--systemd on|off] [--docker on|off] [--ssh-agent on|off] [--host-bridge on|off] [--rename NEW] | clone SRC DST [--home host|local|DIR] [--cpus N] [--memory SIZE] [--storage SIZE] | snapshot <create NAME SNAP [--force]|list NAME [--json]|restore NAME SNAP|rm NAME SNAP> | export NAME OUT.tar[.gz] | import NAME IN.tar[.gz|.zst] [--home host|local|DIR] [--folder DIR] [--mount HOST:GUEST[:ro|rw]]... [--cpus N] [--memory SIZE] [--storage SIZE] [--arch amd64|arm64] [--setup node|python|rust|SCRIPT] [--docker] [--ssh-agent] [--host-bridge] [--systemd (elevated privileges)] | ssh-config [--enable|--disable|--status] | delete NAME",
@@ -3195,8 +3197,16 @@ mod tests {
         // Empty string values (`--version ""`, `--tls-san ""`, `--k3s-arg ""`) are combined into
         // `--flag=` so wsl.exe on Windows cannot drop a bare empty token.
         assert_eq!(
-            forward_args(&s(&["k8s", "set", "--version", "", "--tls-san", ""])),
-            s(&["k8s", "set", "--version=", "--tls-san="])
+            forward_args(&s(&["k8s", "set", "--version", "", "--tls-san", "", "--nodes", ""])),
+            s(&["k8s", "set", "--version=", "--tls-san=", "--nodes="])
+        );
+        assert_eq!(
+            forward_args(&s(&["k8s", "start", "--nodes", ""])),
+            s(&["k8s", "start", "--nodes="])
+        );
+        assert_eq!(
+            forward_args(&s(&["k8s", "set", "--nodes", "3", "--force"])),
+            s(&["k8s", "set", "--nodes", "3", "--force"])
         );
         assert_eq!(
             forward_args(&s(&["k8s", "set", "--version", "default"])),

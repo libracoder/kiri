@@ -3895,9 +3895,80 @@ if [ "${K8S:-0}" = 1 ]; then
   t k8s-service-dns "Welcome to nginx" bash -c "env HOME=$KH kubectl --context $KCTX expose deploy web --port 80 >/dev/null; for i in 1 2 3 4 5 6; do out=\$(env HOME=$KH kubectl --context $KCTX run t\$i --rm -i --restart=Never --image=$KIRI_REG/alpine:latest -- wget -qO- -T 5 http://web.default.svc.cluster.local 2>/dev/null); echo \"\$out\" | grep -q Welcome && break; sleep 3; done; echo \"\$out\""
   t k8s-loadbalancer "Welcome to nginx" bash -c "env HOME=$KH kubectl --context $KCTX expose deploy web --name web-lb --type=LoadBalancer --port 18091 --target-port 80 >/dev/null; for i in \$(seq 60); do curl -s -m 2 http://localhost:18091 | grep -q Welcome && break; sleep 2; done; curl -s -m 2 http://localhost:18091"
   t k8s-loadbalancer-gone "gone" bash -c "env HOME=$KH kubectl --context $KCTX delete svc web-lb >/dev/null; sleep 7; curl -s -m 2 http://localhost:18091 || echo gone"
+  # Multi-node k3s (#1225): scale 1 -> 3, verify cross-worker Pod IP + Service DNS,
+  # externalTrafficPolicy: Local LoadBalancer on a worker, scale down 3 -> 2, stop/resume, delete.
+  t k8s-scale-up-3 "is ready" bash -c "$KK set --nodes 3"
+  t k8s-3-nodes-ready "3" bash -c "env HOME=$KH kubectl --context $KCTX get nodes --no-headers | grep -c ' Ready '"
+  t k8s-status-json-nodes '"nodes":3' bash -c "$KK status --json"
+  t k8s-cross-worker-traffic "cross-worker-ok" bash -c "env HOME=$KH kubectl --context $KCTX apply -f - <<EOF >/dev/null
+apiVersion: v1
+kind: Pod
+metadata:
+  name: xw-srv
+  labels:
+    app: xw-srv
+spec:
+  nodeName: kiri-worker-1
+  containers:
+  - name: web
+    image: $KIRI_REG/nginx:alpine
+    ports:
+    - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: xw-srv
+spec:
+  selector:
+    app: xw-srv
+  ports:
+  - port: 80
+    targetPort: 80
+EOF
+env HOME=$KH kubectl --context $KCTX wait --for=condition=Ready pod/xw-srv --timeout=120s >/dev/null
+pod_ip=\$(env HOME=$KH kubectl --context $KCTX get pod xw-srv -o jsonpath='{.status.podIP}')
+env HOME=$KH kubectl --context $KCTX run xw-cli --rm -i --restart=Never --image=$KIRI_REG/alpine:latest --overrides='{\"spec\":{\"nodeName\":\"kiri-worker-2\"}}' -- sh -c \"wget -qO- -T 10 http://\$pod_ip | grep -q Welcome && wget -qO- -T 10 http://xw-srv.default.svc.cluster.local | grep -q Welcome && echo cross-worker-ok\""
+  t k8s-worker-local-lb "Welcome to nginx" bash -c "env HOME=$KH kubectl --context $KCTX apply -f - <<EOF >/dev/null
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lb-w2
+  labels:
+    app: lb-w2
+spec:
+  nodeName: kiri-worker-2
+  containers:
+  - name: web
+    image: $KIRI_REG/nginx:alpine
+    ports:
+    - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-w2
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app: lb-w2
+  ports:
+  - port: 18092
+    targetPort: 80
+EOF
+env HOME=$KH kubectl --context $KCTX wait --for=condition=Ready pod/lb-w2 --timeout=120s >/dev/null
+for i in \$(seq 60); do curl -s -m 2 http://localhost:18092 | grep -q Welcome && break; sleep 2; done
+curl -s -m 2 http://localhost:18092"
+  t k8s-scale-down-2 "is ready" bash -c "$KK set --nodes 2"
+  t k8s-2-nodes-ready "2" bash -c "env HOME=$KH kubectl --context $KCTX get nodes --no-headers | grep -c ' Ready '"
+  t k8s-worker2-removed "0" bash -c "$D ps -a --format '{{.Names}}' | grep -cx kiri-k8s-worker-2 || true"
   t k8s-stop "exited" bash -c "$KK stop >/dev/null && $KK status"
+  t k8s-stopped-scaledown-refused "stopped" bash -c "$KK set --nodes 1 2>&1 || true"
   t k8s-resume "is ready" bash -c "$KK start"
+  t k8s-resume-2-nodes "2" bash -c "env HOME=$KH kubectl --context $KCTX get nodes --no-headers | grep -c ' Ready '"
   t k8s-delete "deleted" bash -c "$KK delete"
+  t k8s-delete-clean "0" bash -c "c=\$($D ps -a --format '{{.Names}}' | grep -c '^kiri-k8s' || true); n=\$($D network ls --format '{{.Name}}' | grep -cx kiri-k8s || true); v=\$($D volume ls --format '{{.Name}}' | grep -c '^kiri-k8s' || true); echo \$((c + n + v))"
   t k8s-context-gone "0" bash -c "env HOME=$KH kubectl config get-contexts -o name | grep -c kiri"
   rm -rf "$KH"
 fi

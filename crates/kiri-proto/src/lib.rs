@@ -1242,6 +1242,12 @@ pub mod net_opts {
     /// forwards this container's queries there; otherwise it goes into
     /// resolv.conf.
     pub const NAMESERVER: &str = "nameserver";
+    /// `dns_gw=1`: even on a user-defined network (`DNS_GATEWAY`), write the
+    /// bridge gateway address instead of `127.0.0.11` into `/etc/resolv.conf`
+    /// when the agent's gateway DNS listener is active. Used by multi-node k3s
+    /// containers so k3s does not reject loopback resolvers and fall back to
+    /// `8.8.8.8` (#1225).
+    pub const DNS_PREFER_GATEWAY: &str = "dns_gw";
     /// `search=example.com` (`--dns-search`), one per domain.
     pub const SEARCH: &str = "search";
     /// `option=ndots:2` (`--dns-option`), one per option.

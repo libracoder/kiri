@@ -2194,6 +2194,10 @@ body.sway .is-art .load { animation: sway 1.2s ease-in-out; }
 .ksan .field { width: 240px; font-size: var(--fs); }
 .ksan .field.kport { width: 90px; }
 .kaddr { color: var(--text); user-select: text; -webkit-user-select: text; }
+.knodes { grid-column: 1 / -1; display: grid; gap: 6px; margin-top: 8px; }
+.knode { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px; border-radius: 8px; background: color-mix(in srgb, var(--text) 4%, transparent); font-size: var(--fs); }
+.knode-l { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.knode-r { display: flex; align-items: center; gap: 8px; flex: none; color: var(--muted); }
 .pref .kdelete, .pref .pact { grid-row: 1 / span 2; grid-column: 2; }
 .pane .seg button:disabled { opacity: .5; cursor: default; }
 
@@ -7214,6 +7218,18 @@ function renderSettings() {
     const v = ev.target.value, c = k8s.config || {};
     if (v !== (c.version || "")) k8sDo("set", { lan: !!c.lan, tls_san: c.tls_san || [], version: v || "default" });
   });
+  $("k8s-nodes")?.addEventListener("change", (ev) => {
+    const next = Math.max(1, Math.min(5, +ev.target.value || 1));
+    const c = k8s.config || {};
+    const liveNodes = k8s.state === "running" && k8s.nodes?.length ? Math.min(5, k8s.nodes.length) : 0;
+    const cur = Math.max(1, Math.min(5, Math.max(Number(c.nodes) || 1, liveNodes)));
+    if (next === cur) return;
+    if (next < cur && (k8sNode() || liveNodes > next)) {
+      scaleDownCluster(next, cur, ev.target);
+    } else {
+      k8sDo("set", { lan: !!c.lan, tls_san: c.tls_san || [], nodes: next });
+    }
+  });
 }
 /* i18n */ void [tr("Blue"), tr("Purple"), tr("Orange"), tr("Teal"), tr("Pink"), tr("Green"), tr("Small"), tr("Medium"), tr("Large")];
 
@@ -9212,9 +9228,12 @@ function containerAction(action, id) {
   }
   const c = ui.containers.find((x) => x.Id === id), name = c ? cname(c) : short(id);
   const act = () => { if (action !== "start") ctrActing(action, id); send("container", { action, id }); };
-  // kiri-k8s is Kiri's Kubernetes: stopping or removing it turns Kubernetes off.
+  // kiri-k8s (and its workers) are Kiri's Kubernetes: stopping any of them turns Kubernetes off.
+  // Single-node kiri-k8s keeps stopping its container directly; multi-node or worker containers stop the whole cluster.
+  const k8sStop = () => { if (prefs.sideK8s === true) setPref("sideK8s", null); k8sDo("stop"); };
   const k8sAct = () => { if (prefs.sideK8s === true) setPref("sideK8s", null); act(); };
-  if (isKiriK8s(c) && action === "stop") return confirmRemove(tr("Stop Kubernetes?"), tr("{k8s} is Kiri's Kubernetes cluster. Stopping it turns Kubernetes off, and its pods stop until it starts again.", { k8s: "<span class=\"mono\">kiri-k8s</span>" }), tr("Stop"), k8sAct);
+  const stopWholeCluster = isKiriK8sWorker(c) || ui.containers.some(isKiriK8sWorker);
+  if (isKiriK8s(c) && action === "stop") return confirmRemove(tr("Stop Kubernetes?"), tr("{k8s} is Kiri's Kubernetes cluster. Stopping it turns Kubernetes off, and its pods stop until it starts again.", { k8s: "<span class=\"mono\">kiri-k8s</span>" }), tr("Stop"), stopWholeCluster ? k8sStop : k8sAct);
   if (isKiriK8s(c) && action === "remove") return confirmRemove(tr("Remove Kubernetes' container?"), tr("{k8s} is Kiri's Kubernetes cluster. Removing it turns Kubernetes off. The cluster's data stays in the {k8s} volume; Delete cluster in Settings → Kubernetes removes everything.", { k8s: "<span class=\"mono\">kiri-k8s</span>" }), tr("Remove"), k8sAct);
   if (action !== "remove") return act();
   const up = c && (c.State === "running" || c.State === "paused");
@@ -10897,8 +10916,9 @@ function setVm(state, error) {
     if (state === "stopped" || state === "stopping") ["vm-mem"].forEach((id) => ($(id).textContent = "—")), ($("vm-meter").style.width = "0");
     if (state === "stopped") {
       ui.volSizesInFlight = 0; ui.volSizesLoading = false; ui.volSizesAt = 0; ui.resSaved = false; ui.vmNetSaved = false;
-      const kn = k8sNode(); if (kn && kn.State === "running") kn.State = "exited";
-      k8s.state = kn ? "stopped" : "absent"; k8s.ready = false; k8sCounts();
+      for (const n of ui.containers) if (isKiriK8s(n) && n.State === "running") n.State = "exited";
+      const kn = k8sNode();
+      k8s.state = kn ? "stopped" : "absent"; k8s.ready = false; k8s.nodes = []; k8sCounts();
     }
     k8sSide();
     if (state === "running" && was !== "running") { ui.volSizesAt = 0; if (ui.view === "volumes") { requestVolumeSizes(); render(); } }
@@ -11217,7 +11237,8 @@ function runWatchCheck() {
    copy that would stop at once; it points to the one Kiri runs. */
 const K8S_IMAGES = /^(?:docker\.io\/)?(?:rancher\/k3s|k3s|kindest\/node|rancher\/k3d-[\w-]+|kicbase\/stable|gcr\.io\/k8s-minikube\/kicbase)$/;
 const isK8sImage = (image) => K8S_IMAGES.test(repoOf(image));
-const isKiriK8s = (c) => c?.Names?.[0] === "/kiri-k8s";
+const isKiriK8sWorker = (c) => /^\/kiri-k8s-worker-[1-4]$/.test(c?.Names?.[0] || "") && !!c?.Labels?.["dev.kiri.k8s"];
+const isKiriK8s = (c) => c?.Names?.[0] === "/kiri-k8s" || isKiriK8sWorker(c);
 function k8sRunNote(image) {
   const on = ui.containers.some((c) => isKiriK8s(c) && c.State === "running");
   confirmRemove(tr("This is Kubernetes. Kiri runs it for you"), `${tr("{image} is a whole Kubernetes cluster in a container.", { image: esc(image) })} ${on
@@ -12239,7 +12260,7 @@ window.kiri = {
         else if (ui.view === "volumes") requestVolumeSizes();
         shPublished(); ctrActed(); groupActed();
         fixWatch();
-        if (hadK8sNode && k8s.state === "running" && k8sNode()?.State !== "running") { k8s.state = k8sNode()?.State || "absent"; k8s.ready = false; k8sCounts(); }
+        if (hadK8sNode && k8s.state === "running" && k8sNode()?.State !== "running") { k8s.state = k8sNode()?.State || "absent"; k8s.ready = false; k8s.nodes = []; k8sCounts(); }
         k8sSide();
         if (ui.view === "compose") cmpAsk();
         render();
@@ -13094,7 +13115,7 @@ document.addEventListener("click", (ev) => {
    the sidebar's counts, every 30 s, and only while the node runs (the VM is
    awake for it then anyway). Nothing here starts the cluster but Start. */
 const K8S_VIEWS = new Set(["pods", "services"]);
-const k8s = { state: null, ready: false, pods: [], services: [], icon: null, asked: 0, sig: "", detail: null, svc: null, partial: { false: "", true: "" }, logN: 0,
+const k8s = { state: null, ready: false, nodes: [], pods: [], services: [], icon: null, asked: 0, sig: "", detail: null, svc: null, partial: { false: "", true: "" }, logN: 0,
   op: "", opAt: 0, opLine: "", context: "", config: null, sanDraft: null, port: null, wantPort: 6443, portDraft: null, argsDraft: null, defaultVer: "", manifestsDir: "" };
 empty.pods = { title: "No pods", body: "Pods you create with <code>kubectl</code> show up here, grouped by namespace.", art: "pods" };
 empty.services = { title: "No services", body: "Services you create with <code>kubectl expose</code> show up here. LoadBalancer services answer on <code>localhost</code>.", art: "services" };
@@ -13161,7 +13182,7 @@ setInterval(() => {
   if (k8sShown()) { if (!document.hidden) k8sAsk(); return; }
   const node = k8sNode();
   if (node?.State === "running") { if (Date.now() - k8s.asked > 30000) k8sAsk(); }
-  else if (k8s.state === "running") { k8s.state = node?.State || "absent"; k8s.ready = false; k8sCounts(); }
+  else if (k8s.state === "running") { k8s.state = node?.State || "absent"; k8s.ready = false; k8s.nodes = []; k8sCounts(); }
 }, 3000);
 // Ages count on without a redraw.
 setInterval(() => {
@@ -13183,11 +13204,12 @@ function k8sOn(e) {
       if (e.want_port) k8s.wantPort = e.want_port;
       if (e.default_version) k8s.defaultVer = e.default_version;
       if (e.manifests_dir) k8s.manifestsDir = e.manifests_dir;
-      if (e.ready) { Object.assign(k8s, { pods: e.pods || [], services: e.services || [], icon: e.icon }); kGone(); }
+      if (e.ready) { Object.assign(k8s, { nodes: e.nodes || [], pods: e.pods || [], services: e.services || [], icon: e.icon }); kGone(); }
+      else if (e.state !== "running") { k8s.nodes = []; }
       k8sCounts();
       k8sSide();
       // Only a change redraws, so hovering a row or typing in the filter is left alone.
-      const sig = JSON.stringify([e.state, e.ready, k8s.op, e.config, k8s.port, e.pods, e.services]);
+      const sig = JSON.stringify([e.state, e.ready, k8s.op, e.config, k8s.port, e.nodes, e.pods, e.services]);
       if (sig === k8s.sig || !k8sShown()) { k8s.sig = sig; break; }
       k8s.sig = sig;
       render();
@@ -13210,10 +13232,10 @@ function k8sOn(e) {
           k8s.state = "running";
           const n = k8sNode(); if (n) n.State = "running";
         } else if (e.op === "stop") {
-          k8s.state = "stopped"; k8s.ready = false; k8sCounts();
-          const n = k8sNode(); if (n) n.State = "exited";
+          k8s.state = "stopped"; k8s.ready = false; k8s.nodes = []; k8sCounts();
+          for (const n of ui.containers) if (isKiriK8s(n)) n.State = "exited";
         } else if (e.op === "deletecluster") {
-          k8s.state = "absent"; k8s.ready = false; k8sCounts();
+          k8s.state = "absent"; k8s.ready = false; k8s.nodes = []; k8sCounts();
           ui.containers = ui.containers.filter((c) => !isKiriK8s(c));
           ui.allContainers = ui.allContainers.filter((c) => !isKiriK8s(c));
         }
@@ -13240,8 +13262,16 @@ function k8sDo(op, value) {
   if (k8s.op) return;
   if (op === "start" && prefs.sideK8s === false) setPref("sideK8s", null);
   if ((op === "stop" || op === "deletecluster") && prefs.sideK8s === true) setPref("sideK8s", null);
-  Object.assign(k8s, { op, opAt: Date.now(), opLine: op === "start" ? tr("Starting Kubernetes…") : tr(OP_WORDS[op]) });
-  if (op === "set" && (k8sNode()?.State === "running" || k8s.state === "running")) {
+  const cfg = k8s.config || {};
+  const curNodes = Math.max(1, Number(cfg.nodes) || 1);
+  const nextNodes = value?.nodes != null ? Number(value.nodes) : curNodes;
+  const nodesOnlyScale = op === "set" && value?.nodes != null && nextNodes !== curNodes
+    && (curNodes > 1) === (nextNodes > 1)
+    && !!value.lan === !!cfg.lan
+    && JSON.stringify(value.tls_san || []) === JSON.stringify(cfg.tls_san || [])
+    && value.port == null && value.version == null && value.k3s_args == null;
+  Object.assign(k8s, { op, opAt: Date.now(), opLine: op === "start" ? tr("Starting Kubernetes…") : nodesOnlyScale ? tr("Scaling…") : tr(OP_WORDS[op]) });
+  if (op === "set" && !nodesOnlyScale && (k8sNode()?.State === "running" || k8s.state === "running")) {
     startRestartOverlay("k8s", esc(tr("Kiri's Kubernetes cluster")), tr("Restarting…"));
   }
   send("k8s", { action: op, value });
@@ -13265,19 +13295,23 @@ function renderK8s() {
   if (ui.view === "pods") renderPods(); else renderServices();
 }
 
-/* Kubernetes wants about 2 GB. When the VM can't give it that, or its memory
-   is nearly all used, say so on every Kubernetes view: a starved API server
-   just stops answering, which otherwise looks like Kiri being flaky. */
+/* Kubernetes wants about 2 GB for the control plane plus ~512 MB per worker. */
 const K8S_MIB = 2048;
+const K8S_WORKER_MIB = 512;
+const k8sNeedMib = () => {
+  const n = Math.max(1, k8s.nodes?.length || Number(k8s.config?.nodes) || 1);
+  return K8S_MIB + (n - 1) * K8S_WORKER_MIB;
+};
 function k8sMem() {
   const m = ui.mem, node = k8sNode();
   if (!m?.ceiling || node?.State !== "running") return "";
   if (memOut()) return oomLine(tr("Kubernetes is out of memory"), tr("Its API server stalls or stops answering · {free}", { free: memFree() }));
-  const small = m.ceiling < K8S_MIB, full = m.used && m.used / m.ceiling >= 0.9;
+  const need = k8sNeedMib();
+  const small = m.ceiling < need, full = m.used && m.used / m.ceiling >= 0.9;
   if (!small && !full) return "";
   const why = small
-    ? (m.used ? tr("Kubernetes needs about {need}, and this VM can use {max}, of which {used} is in use.", { need: memText(K8S_MIB), max: memText(m.ceiling), used: memText(m.used) })
-      : tr("Kubernetes needs about {need}, and this VM can use {max}.", { need: memText(K8S_MIB), max: memText(m.ceiling) }))
+    ? (m.used ? tr("Kubernetes needs about {need}, and this VM can use {max}, of which {used} is in use.", { need: memText(need), max: memText(m.ceiling), used: memText(m.used) })
+      : tr("Kubernetes needs about {need}, and this VM can use {max}.", { need: memText(need), max: memText(m.ceiling) }))
     : tr("The VM's memory is nearly full: {used} of {max}.", { used: memText(m.used), max: memText(m.ceiling) });
   return `<div class="kmem" role="status"><svg class="i" viewBox="0 0 256 256"><path d="${PH.warning}"/></svg>
     <span><b>${tr("Kubernetes is short of memory.")}</b> ${why} ${tr("Short of memory, its API server slows down or stops answering.")}</span>
@@ -13295,9 +13329,9 @@ function k8sOff() {
   const body = k8s.state === null ? ""
     : stuck ? (k8s.error ? tr("Its node runs, but the API server doesn't answer: {error}. A busy or memory-starved VM can do this; Kiri keeps asking.", { error: `<span class="mono">${esc(k8s.error)}</span>` })
       : tr("Its node runs, but the API server doesn't answer. A busy or memory-starved VM can do this; Kiri keeps asking."))
-    : starting || (busy && !k8s.op) ? tr("A single-node cluster (k3s) in one container. It takes about 20 s, longer the first time, while k3s downloads.")
+    : starting || (busy && !k8s.op) ? tr("A k3s cluster, one container per node. It takes about 20 s, longer the first time, while k3s downloads.")
     : busy ? ""
-    : tr("Start a single-node cluster (k3s) in one Kiri container. Its API is on {api} (or the next free port), and kubectl gets the {context} context, as with <code>kiri k8s start</code>.", { api: `<code>127.0.0.1:${k8s.wantPort}</code>`, context: `<code>${esc(k8sContext())}</code>` });
+    : tr("Start a k3s cluster in Kiri containers. Its API is on {api} (or the next free port), and kubectl gets the {context} context, as with <code>kiri k8s start</code>.", { api: `<code>127.0.0.1:${k8s.wantPort}</code>`, context: `<code>${esc(k8sContext())}</code>` });
   const settings = `<p class="kstep"><button class="linkish" data-ksettings>${tr("Kubernetes settings")}</button></p>`;
   const action = k8s.state === null ? ""
     : stuck ? settings
@@ -13322,7 +13356,7 @@ function kubernetesPane() {
   return `<div class="pane"><h3>Kubernetes</h3>
     <div class="pref"><span class="t">${tr("Kubernetes cluster")}</span>
       <span class="d"><span class="kstate"><i class="${op ? "busy" : on ? "on" : ""}"></i>${state}</span>${op && k8s.opLine ? ` · <span id="k8s-step">${esc(k8s.opLine)}</span>` : ""}<br>
-        ${tr("A single-node cluster (k3s) in one container, for kubectl's {context} context. Off stops it and keeps its state.", { context: `<span class="mono">${esc(k8sContext())}</span>` })}</span>
+        ${tr("A k3s cluster, one container per node, for kubectl's {context} context. Off stops it and keeps its state.", { context: `<span class="mono">${esc(k8sContext())}</span>` })}</span>
       ${seg("data-k8son", op ? op === "start" || op === "set" : on, tr("Kubernetes cluster"))}</div>
     ${node && k8s.port ? `<div class="pref"><span class="t">${tr("API server")}</span><span class="d"><span class="mono kaddr">https://${esc(k8sApi())}</span>${esc(k8sMoved())}</span>
       <button class="btn" data-kcopy="https://${esc(k8sApi())}">${tr("Copy")}</button></div>` : ""}
@@ -13351,10 +13385,27 @@ function kubernetesPane() {
         const lbl = i === 0 ? `${v} (${tr("default")})` : v;
         return `<option value="${esc(val)}"${savedVer === val ? " selected" : ""}>${esc(lbl)}</option>`;
       }).join("");
+      const liveNodes = on && k8s.nodes?.length ? Math.min(5, k8s.nodes.length) : 0;
+      const savedNodes = Math.max(1, Math.min(5, Math.max(Number(cfg.nodes) || 1, liveNodes)));
+      const nodesOpts = [1, 2, 3, 4, 5].map((n) => {
+        const lbl = n === 1 ? `1 (${tr("default")})` : String(n);
+        return `<option value="${n}"${savedNodes === n ? " selected" : ""}>${esc(lbl)}</option>`;
+      }).join("");
+      const nodesListHtml = (on && k8s.nodes && k8s.nodes.length)
+        ? `<div class="knodes" data-k8snodes>${k8s.nodes.map((nd) => {
+            const roleLbl = nd.role === "control-plane" ? tr("Control plane") : tr("Worker");
+            const pill = nd.ready
+              ? `<span class="pill running">${tr("Ready")}</span>`
+              : `<span class="pill paused">${tr("Not ready")}</span>`;
+            return `<div class="knode"><span class="knode-l"><span class="mono">${esc(nd.name || "")}</span><span class="muted">${esc(roleLbl)}</span></span><span class="knode-r">${pill}${nd.version ? `<span class="mono">${esc(nd.version)}</span>` : ""}</span></div>`;
+          }).join("")}</div>`
+        : "";
       const savedArgs = (cfg.k3s_args || []).join(" ");
       const argsDraft = k8s.argsDraft ?? savedArgs;
       const mdir = k8s.manifestsDir || (WIN ? "%LOCALAPPDATA%\\Kiri\\k8s-manifests" : "~/.kiri/k8s-manifests");
-      return `<div class="pref"><span class="t">${tr("k3s version")}</span><span class="d">${tr("Image version for the cluster node ({cmd}). Applies when recreated.", { cmd: '<span class="mono">kiri k8s set --version</span>' })}</span>
+      return `<div class="pref"><span class="t">${tr("Nodes")}</span><span class="d">${tr("Total cluster nodes (1 control plane plus worker nodes, {cmd}).", { cmd: '<span class="mono">kiri k8s set --nodes</span>' })}</span>
+        <select id="k8s-nodes" aria-label="${tr("Nodes")}"${dis}>${nodesOpts}</select>${nodesListHtml}</div>
+      <div class="pref"><span class="t">${tr("k3s version")}</span><span class="d">${tr("Image version for the cluster nodes ({cmd}). Applies when recreated.", { cmd: '<span class="mono">kiri k8s set --version</span>' })}</span>
         <select id="k8s-ver" aria-label="${tr("k3s version")}"${dis}>${optsHtml}</select></div>
       <div class="pref"><span class="t">${tr("Extra server flags")}</span><span class="d">${tr("Passed to {srv} ({flag}), separated by spaces.", { srv: '<span class="mono">k3s server</span>', flag: '<span class="mono">--k3s-arg</span>' })}</span>
         <div class="ksan"><input class="field mono" id="k8s-args" value="${esc(argsDraft)}" placeholder="--disable=servicelb" spellcheck="false" autocomplete="off"${dis}>
@@ -13362,9 +13413,34 @@ function kubernetesPane() {
       <div class="pref"><span class="t">${tr("Startup manifests")}</span><span class="d">${tr("YAML files in {path} are applied whenever the cluster starts.", { path: `<span class="mono">${esc(mdir)}</span>` })}</span>
         <span class="pact"><button class="btn" data-k8smanifests>${tr("Open folder")}</button></span></div>`;
     })()}
-    <div class="pref"><span class="t">${tr("Delete cluster")}</span><span class="d">${tr("Removes the cluster's container, everything in it (the {volume} volume) and the {context} kubectl context, as {cmd} does.", { volume: '<span class="mono">kiri-k8s</span>', context: `<span class="mono">${esc(k8sContext())}</span>`, cmd: '<span class="mono">kiri k8s delete</span>' })}</span>
+    <div class="pref"><span class="t">${tr("Delete cluster")}</span><span class="d">${tr("Removes the cluster's containers, everything in them (the {volume} volumes) and the {context} kubectl context, as {cmd} does.", { volume: '<span class="mono">kiri-k8s</span>', context: `<span class="mono">${esc(k8sContext())}</span>`, cmd: '<span class="mono">kiri k8s delete</span>' })}</span>
       <button class="btn danger kdelete" data-k8sdelete${dis || !node ? " disabled" : ""}>${tr("Delete cluster")}</button></div>
   </div>`;
+}
+
+function scaleDownCluster(nextNodes, curNodes, selectEl) {
+  const scrim = document.createElement("div");
+  scrim.className = "scrim";
+  scrim.innerHTML = `<div class="dialog alert" role="alertdialog" aria-modal="true">${alertIco("remove")}<h3>${tr("Remove worker nodes?")}</h3>
+      <p>${tr("Scaling down from {from} to {to} nodes drains workloads from the removed workers and deletes their local volumes.", { from: curNodes, to: nextNodes })}</p>
+      <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Cancel")}</button> <button class="btn danger" data-go>${tr("Scale down")}</button></span></div></div>`;
+  document.body.append(scrim);
+  const close = (revert) => {
+    if (revert && selectEl) selectEl.value = String(curNodes);
+    scrim.remove();
+    document.removeEventListener("keydown", onKey);
+  };
+  const onKey = (ev) => { if (ev.key === "Escape") close(true); };
+  document.addEventListener("keydown", onKey);
+  scrim.addEventListener("click", (ev) => {
+    if (ev.target === scrim || ev.target.closest("[data-close]")) return close(true);
+    if (ev.target.closest("[data-go]")) {
+      const c = k8s.config || {};
+      close(false);
+      k8sDo("set", { lan: !!c.lan, tls_san: c.tls_san || [], nodes: nextNodes, force: true });
+    }
+  });
+  scrim.querySelector("[data-close]")?.focus();
 }
 
 function deleteCluster() {
@@ -13403,7 +13479,7 @@ const nsRank = (n) => (n === "default" ? 0 : n.startsWith("kube-") ? 2 : 1);
 const nsOrder = (a, b) => nsRank(a) - nsRank(b) || a.localeCompare(b);
 const POD_SORT = {
   name: (p) => p.name, status: (p) => p.status, ready: (p) => p.ready, restarts: (p) => p.restarts,
-  age: (p) => Date.now() - Date.parse(p.created || 0),
+  node: (p) => p.node || "", age: (p) => Date.now() - Date.parse(p.created || 0),
 };
 
 function renderPods() {
@@ -13413,6 +13489,8 @@ function renderPods() {
   if (!kept("pods").length) return renderEmpty("pods", mem);
   const items = sortBy(listed("pods"), "pods", POD_SORT);
   if (!items.length) return noMatch(mem);
+  const multiNode = (k8s.nodes?.length || 0) > 1;
+  const colspan = (shareOn() ? 6 : 5) + (multiNode ? 1 : 0);
   const rows = [];
   for (const ns of [...new Set(items.map((p) => p.ns))].sort(nsOrder)) {
     const pods = items.filter((p) => p.ns === ns), key = `ns:${ns}`;
@@ -13420,20 +13498,21 @@ function renderPods() {
     const open = !ui.collapsed.has(key) || !!ui.filter;
     const up = pods.filter((p) => p.status === "Running").length;
     rows.push(`<tr class="row group" data-group="${esc(key)}" aria-expanded="${open}">${CK0}
-      <td colspan="${shareOn() ? 6 : 5}" data-fill><div class="name">${foldBtn(open, open ? tr("Hide {name}'s pods", { name: esc(ns) }) : tr("Show {name}'s pods", { name: esc(ns) }))}${tile(k8s.icon, "pods")}
+      <td colspan="${colspan}" data-fill><div class="name">${foldBtn(open, open ? tr("Hide {name}'s pods", { name: esc(ns) }) : tr("Show {name}'s pods", { name: esc(ns) }))}${tile(k8s.icon, "pods")}
         <div><b>${esc(ns)}</b><div class="sub-name">${tr("Namespace · {up} of {all} running", { up, all: pods.length })}</div></div></div></td><td class="actions"></td></tr>`);
-    if (open) rows.push(...pods.map(podRow));
+    if (open) rows.push(...pods.map((p) => podRow(p, multiNode)));
   }
-  table([[tr("Name"), "", "name"], [tr("Status"), "col-state", "status"], [tr("Ready"), "", "ready"], [tr("Restarts"), "r", "restarts"], ...(shareOn() ? [[tr("Share"), "col-share"]] : []), [tr("Age"), "", "age"]], rows, "pods", undefined, "", mem);
+  table([[tr("Name"), "", "name"], [tr("Status"), "col-state", "status"], [tr("Ready"), "", "ready"], [tr("Restarts"), "r", "restarts"], ...(multiNode ? [[tr("Node"), "", "node"]] : []), ...(shareOn() ? [[tr("Share"), "col-share"]] : []), [tr("Age"), "", "age"]], rows, "pods", undefined, "", mem);
 }
 
-function podRow(p) {
+function podRow(p, multiNode = false) {
   const key = esc(`${p.ns}/${p.name}`);
   return `<tr class="row member${chosen("pods", p)}" data-rowopen="pod" data-key="${key}"${pickAt("pods", p)}>
     ${pickCell("pods", p)}<td><div class="name" data-kpod="${key}">${tile(p.icon, "pods")}<div title="${esc(p.name)}"><span class="link">${esc(p.name)}</span></div></div></td>
     <td class="clip col-state">${podPill(p)}</td>
     <td class="num">${esc(p.ready)}</td>
     <td class="r num">${p.restarts ? p.restarts : '<span class="muted">0</span>'}</td>
+    ${multiNode ? `<td class="mono muted">${esc(p.node || "")}</td>` : ""}
     ${shareOn() ? `<td class="col-share">${kCell("pod", p)}</td>` : ""}
     <td class="muted" data-kage="${esc(p.created || "")}">${podAge(p)}</td>
     <td class="actions"><div class="acts-row">${ibtn("logs", tr("Logs"), `data-kpod="${key}" data-ktab="logs"`)}${ibtn("trash", tr("Delete"), `data-kdel="${key}"`, "danger")}</div></td></tr>`;
@@ -15513,7 +15592,7 @@ function shShareDialog(containerId, customConfirm = null, labelName = "") {
    page; `label` adds Share, Sharing… or Shared beside it. Empty when the
    container can't be shared. */
 function shareBtn(c, name, label = false) {
-  if (!shareOn() || c.State !== "running" || c.Names?.[0] === "/kiri-k8s") return "";
+  if (!shareOn() || c.State !== "running" || isKiriK8s(c)) return "";
   const it = shFor(name), icon = `<svg class="i" viewBox="0 0 256 256"><path d="${PH.globe}"/></svg>`;
   const say = (t) => (label ? `<span>${t}</span>` : ""), lbl = label ? " lbl" : "";
   if (sh.starting.has(name) || (it && it.state !== "live")) return `<span class="sh-ico busy${lbl}" role="status" title="${tr(shWaitWord(it))}"><i class="sh-spin"></i>${say(tr(shWaitWord(it)))}</span>`;
@@ -15530,7 +15609,7 @@ function shAt(c, name) {
    port) is a grey, disabled Share; a link that failed is red for a few seconds (the Share
    view keeps why), then it offers Share again. */
 function shareCell(c, name) {
-  if (!shareBtn(c, name)) return c.Names?.[0] === "/kiri-k8s" ? "" : `<span class="shc off" title="${tr("Start it to share it")}" aria-label="${tr("Can't be shared yet")}">${shSvg("globe")}<span class="shw">${tr("Share")}</span></span>`;
+  if (!shareBtn(c, name)) return isKiriK8s(c) ? "" : `<span class="shc off" title="${tr("Start it to share it")}" aria-label="${tr("Can't be shared yet")}">${shSvg("globe")}<span class="shw">${tr("Share")}</span></span>`;
   const it = shFor(name), g = shSvg("globe");
   if (sh.starting.has(name) || (it && it.state !== "live")) return `<span class="shc wait" role="status"><i class="sh-spin"></i><span class="shw">${tr(shWaitWord(it))}</span></span>`;
   if (it) return `<button class="shc live" data-shmodal="${it.id}" title="${tr("Shared · {url}", { url: esc((it.url || "").replace(/^https:\/\//, "")) })}" aria-label="${tr("{name} is shared", { name: esc(name) })}">${g}<i class="led"></i><span class="shw">${tr("Live")}</span></button>`;

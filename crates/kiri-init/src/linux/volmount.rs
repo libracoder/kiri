@@ -133,9 +133,19 @@ pub fn mounted(path: &str) -> bool {
     mounted_in(&info, path)
 }
 
-/// Whether `path` is the `kiri-k8s` named volume's `_data` directory.
+/// Whether `path` is a managed `kiri-k8s` cluster volume's `_data` directory
+/// (`kiri-k8s` control plane or `kiri-k8s-worker-1..4` workers, #607, #1225).
 pub fn is_k8s_volume_data(path: &str) -> bool {
-    path == K8S_VOLUME_DATA
+    if path == K8S_VOLUME_DATA {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/var/lib/kiri/volumes/kiri-k8s-worker-") else {
+        return false;
+    };
+    let Some(num) = rest.strip_suffix("/_data") else {
+        return false;
+    };
+    matches!(num, "1" | "2" | "3" | "4")
 }
 
 /// Path of the sparse ext4 image stored beside a volume's `_data` directory.
@@ -900,14 +910,21 @@ pub fn unmount_container_disk(base: &Path) -> bool {
     unmount_clean(s)
 }
 
-/// Unmounts the `kiri-k8s` loopback ext4 image if mounted on agent startup or
-/// shutdown sweep so no orphaned loop mount stays active on the Linux host.
+/// Unmounts `kiri-k8s` and any `kiri-k8s-worker-1..4` loopback ext4 images if
+/// mounted on agent startup or shutdown sweep so no orphaned loop mount stays
+/// active on the Linux host.
 pub fn release_k8s_ext4_if_mounted() {
-    let data = Path::new(K8S_VOLUME_DATA);
-    let Some(img) = k8s_ext4_image_path(data) else { return };
-    if img.exists() && mounted(K8S_VOLUME_DATA) {
-        loop_refs().lock().unwrap_or_else(|e| e.into_inner()).clear(K8S_VOLUME_DATA);
-        let _ = unmount_clean(K8S_VOLUME_DATA);
+    let mut paths = vec![K8S_VOLUME_DATA.to_owned()];
+    for i in 1..=4 {
+        paths.push(format!("/var/lib/kiri/volumes/kiri-k8s-worker-{i}/_data"));
+    }
+    for p in paths {
+        let data = Path::new(&p);
+        let Some(img) = k8s_ext4_image_path(data) else { continue };
+        if img.exists() && mounted(&p) {
+            loop_refs().lock().unwrap_or_else(|e| e.into_inner()).clear(&p);
+            let _ = unmount_clean(&p);
+        }
     }
 }
 
@@ -983,6 +1000,11 @@ mod tests {
     #[test]
     fn k8s_ext4_paths_and_loop_info_layout() {
         assert!(is_k8s_volume_data("/var/lib/kiri/volumes/kiri-k8s/_data"));
+        assert!(is_k8s_volume_data("/var/lib/kiri/volumes/kiri-k8s-worker-1/_data"));
+        assert!(is_k8s_volume_data("/var/lib/kiri/volumes/kiri-k8s-worker-4/_data"));
+        assert!(!is_k8s_volume_data("/var/lib/kiri/volumes/kiri-k8s-worker-0/_data"));
+        assert!(!is_k8s_volume_data("/var/lib/kiri/volumes/kiri-k8s-worker-5/_data"));
+        assert!(!is_k8s_volume_data("/var/lib/kiri/volumes/kiri-k8s-worker-01/_data"));
         assert!(!is_k8s_volume_data("/var/lib/kiri/volumes/other/_data"));
         assert!(!is_k8s_volume_data("/var/lib/kiri/volumes/kiri-k8s/_data/sub"));
         assert!(!is_k8s_volume_data("/var/lib/kiri/volumes/kiri-k8s"));

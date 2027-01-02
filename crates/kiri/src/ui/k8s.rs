@@ -67,6 +67,12 @@ pub fn handle(action: &str, value: &Value) {
                 let raw = ver.as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("default");
                 args.extend(["--version".into(), raw.to_owned()]);
             }
+            if let Some(nodes) = value["nodes"].as_u64() {
+                args.extend(["--nodes".into(), nodes.to_string()]);
+            }
+            if value["force"] == true {
+                args.push("--force".into());
+            }
             if let Some(kargs) = value.get("k3s_args").and_then(Value::as_array) {
                 let list: Vec<String> = kargs.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
                 if list.is_empty() {
@@ -282,7 +288,7 @@ fn read_running(state: &str, starting: bool) -> Value {
     }
     // Warnings go to stderr, which the terminal mixes in: the JSON starts at
     // the first line that opens an object.
-    let parsed = kubectl(&["get", "pods,services", "--all-namespaces", "-o", "json", "--request-timeout=20s"]).and_then(|(code, out)| {
+    let parsed = kubectl(&["get", "nodes,pods,services", "--all-namespaces", "-o", "json", "--request-timeout=20s"]).and_then(|(code, out)| {
         let at = out.find("\n{").map(|i| i + 1).or_else(|| out.starts_with('{').then_some(0));
         match at.and_then(|i| serde_json::from_str::<Value>(&out[i..]).ok()) {
             Some(v) if code == 0 => Ok(v),

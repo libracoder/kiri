@@ -14,13 +14,44 @@ pub(super) fn valid(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
 }
 
-/// What the page shows of `kubectl get pods,services -A -o json`.
+/// What the page shows of `kubectl get nodes,pods,services -A -o json`.
 pub(super) fn summarize(list: &Value, starting: bool) -> Value {
     let items = list["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut nodes: Vec<Value> = items.iter().filter(|i| i["kind"] == "Node").map(node).collect();
+    nodes.sort_by(|a, b| {
+        let ra = a["role"].as_str() != Some("control-plane");
+        let rb = b["role"].as_str() != Some("control-plane");
+        ra.cmp(&rb).then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+    });
     let pods: Vec<Value> = items.iter().filter(|i| i["kind"] == "Pod").map(pod).collect();
     let services: Vec<Value> = items.iter().filter(|i| i["kind"] == "Service").map(service).collect();
     let logo = brands::BRANDS.binary_search_by_key(&"kubernetes", |(s, _, _)| s).ok().map(|i| [brands::BRANDS[i].1, brands::BRANDS[i].2]);
-    json!({"type": "k8s", "state": "running", "ready": true, "starting": starting, "icon": logo, "pods": pods, "services": services})
+    json!({"type": "k8s", "state": "running", "ready": true, "starting": starting, "icon": logo, "nodes": nodes, "pods": pods, "services": services})
+}
+
+fn node(n: &Value) -> Value {
+    let (meta, st) = (&n["metadata"], &n["status"]);
+    let labels = &meta["labels"];
+    let is_cp = labels.get("node-role.kubernetes.io/control-plane").is_some()
+        || labels.get("node-role.kubernetes.io/master").is_some();
+    let ready = st["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["type"] == "Ready" && c["status"] == "True");
+    let ip = st["addresses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["type"] == "InternalIP")
+        .and_then(|a| a["address"].as_str());
+    json!({
+        "name": meta["name"],
+        "role": if is_cp { "control-plane" } else { "worker" },
+        "ready": ready,
+        "version": st["nodeInfo"]["kubeletVersion"],
+        "ip": ip,
+    })
 }
 
 /// One pod, with the status `kubectl get pods` would print for it.
@@ -142,6 +173,10 @@ mod tests {
     #[test]
     fn summarizes_pods_and_services() {
         let list = json!({"items": [
+            {"kind": "Node", "metadata": {"name": "kiri-worker-1", "labels": {"dev.kiri.k8s.worker": "true"}},
+             "status": {"conditions": [{"type": "Ready", "status": "True"}], "addresses": [{"type": "InternalIP", "address": "172.19.0.3"}], "nodeInfo": {"kubeletVersion": "v1.37.1+k3s1"}}},
+            {"kind": "Node", "metadata": {"name": "kiri", "labels": {"node-role.kubernetes.io/control-plane": "true"}},
+             "status": {"conditions": [{"type": "Ready", "status": "True"}], "addresses": [{"type": "InternalIP", "address": "172.19.0.2"}], "nodeInfo": {"kubeletVersion": "v1.37.1+k3s1"}}},
             {"kind": "Pod", "metadata": {"namespace": "default", "name": "web-1", "labels": {"app": "web"}, "ownerReferences": [{"kind": "ReplicaSet"}]},
              "spec": {"nodeName": "kiri", "containers": [{"name": "nginx", "image": "nginx"}, {"name": "side", "image": "busybox"}]},
              "status": {"phase": "Running", "podIP": "10.42.0.9", "containerStatuses": [
@@ -151,6 +186,12 @@ mod tests {
              "ports": [{"port": 8080, "targetPort": 80, "protocol": "TCP"}]}, "status": {"loadBalancer": {"ingress": [{"ip": "172.17.0.2"}]}}},
         ]});
         let v = super::summarize(&list, false);
+        assert_eq!(v["nodes"].as_array().map(Vec::len), Some(2));
+        assert_eq!(v["nodes"][0]["name"].as_str(), Some("kiri"));
+        assert_eq!(v["nodes"][0]["role"].as_str(), Some("control-plane"));
+        assert_eq!(v["nodes"][1]["name"].as_str(), Some("kiri-worker-1"));
+        assert_eq!(v["nodes"][1]["role"].as_str(), Some("worker"));
+        assert_eq!(v["nodes"][1]["ready"].as_bool(), Some(true));
         let p = &v["pods"][0];
         assert_eq!((p["ready"].as_str(), p["restarts"].as_u64(), p["status"].as_str()), (Some("1/2"), Some(3), Some("CrashLoopBackOff")));
         assert_eq!((p["owner"].as_str(), p["containers"][1]["reason"].as_str()), (Some("ReplicaSet"), Some("CrashLoopBackOff")));

@@ -16,6 +16,7 @@ crates/kiri/src/ui/containerfiles.rs::paths_and_links_stay_in_the_container	#134
 crates/kiri/src/ui/detail.rs::live_linux_files_tab	#1346	on a Linux host the window's Files tab read ~/Kiri/<container>, which only the Mac's Finder mount makes, so it failed with ENOENT for every container (run by tests/linux-files.sh against the Linux engine)
 crates/kiri/src/ui/gtk.rs::fontconfig_replacement_replays_acknowledged_launch_flags	#1323	a `--start`/`--view` handed to a Linux window stalled in fontconfig was lost when the watchdog restarted it
 crates/kiri/src/ui/gtk.rs::termination_reasons_reload_crashes_and_oom_but_not_explicit_api_stop	#1272	Linux WebKitGTK WebView did not connect web-process-terminated to reload crashes and memory-limit kills while skipping explicit API termination
+crates/kiri/src/ui/k8s_items.rs::summarizes_pods_and_services	#1225	Kubernetes UI summary must include sorted cluster nodes alongside pods and services for multi-node clusters
 crates/kiri/src/ui/lastlogs.rs::log_batcher_coalesces_caps_bytes_and_paces_5000_line_bursts	#1317	live container and Kubernetes log emitters flushed every 400 frames with no minimum interval, no byte cap, and no same-stream coalescing, flooding WebView2/WebKit during 5,000-line bursts
 crates/kiri/src/ui/linux.rs::restart_mismatch_warns_when_etc_systemd_overrides_package	#1500	Linux engine restart error did not explain when a leftover AppImage /etc/systemd/system/kiri.service was shadowing the packaged systemd unit
 crates/kiri/src/ui/linux_activation.rs::live_owner_that_refuses_a_launch_keeps_the_one_window	#1323	a later Linux `kiri ui` whose launch the open window did not answer opened a second window and tray icon
@@ -55,6 +56,7 @@ tests/ui/gpu.js	#356	Settings GPU tab must ship with macOS, Windows, and Linux p
 tests/ui/html-template.js	#1364	untracked template interpolations in Compose and environment views risked HTML injection or double-escaped markup via raw() boundaries
 tests/ui/images-columns.js	#1259	Images table starved Repository and Tag while compact ID, Size, Created, Pulled, and Actions columns held excess whitespace
 tests/ui/import-result-layout.js	#1458	global .have::before pull-picker dot bled into .irow.have after import completion, shifting the checkbox and wrapping the Imported status onto a second row in Settings -> Import and the Review Import modal
+tests/ui/k8s-nodes.js	#1225	Desktop UI had no multi-node Kubernetes selector (1-5 nodes), cluster node list, scale-down confirmation, conditional Node column in Pods, or worker container guards across macOS, Windows, and Linux
 tests/ui/linux-mono-font.js	#1500	Linux WebKitGTK resolved ui-monospace through Fontconfig to a proportional font, breaking terminal column alignment for ls and monospace text
 tests/ui/logs-5000-lines.js	#1211	with 5,000 lines in a container's Logs tab, each new line restyled every line (a :has() rule on #content), lagging the whole machine on Windows
 tests/ui/logs-sort-order.js	#1081	Container and Compose log views could only display lines oldest-first without a toggle to view newest lines at the top

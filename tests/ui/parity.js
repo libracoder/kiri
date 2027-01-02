@@ -42,6 +42,8 @@ kiri.on({ type: "status", version: "0.1.4", dev: false, share: true, app: "Kiri"
 kiri.on({ type: "dockersock", path: "/var/run/docker.sock", owner: "kiri", engine: null, target: null, hint: "DOCKER_HOST=unix:///kiri", take: false });
 show("settings");
 for (const t of document.querySelectorAll("#content .pref .t")) items.push(`network ${t.textContent.trim()}`);
+prefs.tab = "kubernetes"; show("settings");
+for (const el of document.querySelectorAll(".settings .pref > .t")) if (seen(el)) items.push(`setting kubernetes: ${el.textContent.trim()}`);
 const gear = document.getElementById("strip-settings");
 if (!gear || gear.getAttribute("aria-label") !== "Settings" || gear.title !== "Settings") fails.push("FAIL strip-settings missing label/title");
 if (gear?.getAttribute("aria-pressed") !== "true") fails.push("FAIL strip-settings not pressed when viewing settings");

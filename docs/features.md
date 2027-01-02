@@ -488,11 +488,14 @@ macOS, Windows and Linux. Build pages show the same results.
 
 ## Kubernetes
 
-- `kiri k8s start` runs a single-node k3s cluster in one container, ready in about
-  20 seconds, and adds the `kiri` kubectl context.
-- LoadBalancer services are published on `localhost`.
-- `kiri k8s set` configures LAN access, TLS names, the API port, the k3s version and
-  extra k3s arguments.
+- `kiri k8s start` runs a k3s cluster (1 to 5 nodes: one control plane plus up to
+  four workers via `--nodes N`), ready in about 20 seconds, and adds the `kiri`
+  kubectl context.
+- LoadBalancer services are published on `localhost`, routing across both the
+  control plane and worker nodes (including `externalTrafficPolicy: Local`).
+- `kiri k8s set` configures node count (`--nodes 1..5`, with `--force` to remove
+  workers that hold pinned local volumes), LAN access, TLS names, the API port,
+  the k3s version and extra k3s arguments.
 - On Linux, Kiri can also run as a node's CRI runtime. See
   [Kiri as a Linux Kubernetes Node Runtime](kubernetes-node.md).
 

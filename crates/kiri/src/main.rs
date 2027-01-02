@@ -94,6 +94,8 @@ mod hostaccess;
 mod import;
 #[cfg(unix)]
 mod k8s;
+#[cfg(unix)]
+mod k8s_nodes;
 // kubectl's own file, which `kiri k8s` puts its context in.
 #[cfg(unix)]
 mod kubeconfig;
@@ -206,7 +208,7 @@ const USAGE_LINES: &[&str] = &[
     "       kiri diag report [--out PATH] [--send]   (a file to send us, tokens taken out)",
     "       kiri PORT [NAME]           share a local port on the internet (same as kiri share PORT)",
     "       kiri share PORT|CONTAINER [--name N] [--auth USER:PASS|PASSCODE] | share login | logout | status",
-    "       kiri k8s start [--use] | stop | status | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
+    "       kiri k8s start [--use] [--nodes N] | stop | status [--json] | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--nodes N] [--force] [--k3s-arg ARG]… [--clear-k3s-args]",
     "       kiri hive deploy | list | status | plan | scale | rollback | migrate | secret | routes | rm   deploy and manage Kiri Hive applications on a Kiri Fleet",
     "       kiri fleet login | logout | whoami | overview | machines | cluster | node | observe | audit   manage Kiri Linux clusters and Fleet nodes",
     "       kiri usb [list] | attach DEVICE | detach DEVICE   USB devices for containers, beta (Mac: pass through to the VM)",

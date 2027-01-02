@@ -32,6 +32,13 @@ use items::{summarize, valid};
 // kubectl's own file, as the Mac's `kiri k8s` writes it.
 #[path = "../../kiri/src/kubeconfig.rs"]
 mod kubeconfig;
+// Shared multi-node topology, naming, argument filtering, and planning.
+#[path = "../../kiri/src/k8s_nodes.rs"]
+mod k8s_nodes;
+use k8s_nodes::{
+    JOIN_MOUNT, JOIN_VOLUME, LABEL, MAX_NODES, NETWORK_NAME, ROLE_LABEL, ROLE_SERVER, ROLE_WORKER,
+    SERVER_HOSTNAME, SERVER_NAME,
+};
 
 const IMAGE: (&str, &str) = ("rancher/k3s", "v1.37.1-k3s1");
 const DEFAULT_IMAGE: &str = "rancher/k3s:v1.37.1-k3s1";
@@ -46,6 +53,7 @@ const VOLUME: &str = "kiri-k8s";
 /// Removes `kiri-k8s` along with the three anonymous volumes `rancher/k3s`
 /// declares (`/var/lib/cni`, `/var/lib/kubelet`, `/var/log`), while leaving the
 /// named `kiri-k8s` state volume intact (#1103).
+#[cfg_attr(not(test), allow(dead_code))]
 const DELETE_NODE_PATH: &str = "/containers/kiri-k8s?force=1&v=1";
 const DELETE_VOLUME_PATH: &str = "/volumes/kiri-k8s?force=1";
 /// The API server's port in the node, and the port it is published on by default.
@@ -113,7 +121,9 @@ pub fn handle(action: &str, value: &Value) {
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
             });
-            op("set", move |say| set(lan, sans, port, version, k3s_args, say));
+            let nodes = value["nodes"].as_u64().and_then(|n| u8::try_from(n).ok());
+            let force = value["force"] == true;
+            op("set", move |say| set(lan, sans, port, version, k3s_args, nodes, force, say));
         }
         "manifests" => {
             if let Ok(dir) = manifests_dir() {
@@ -163,6 +173,9 @@ struct Config {
     /// Extra arguments appended to `k3s server`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     k3s_args: Vec<String>,
+    /// Total cluster node count (1 to 5, control plane included; omitted when 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nodes: Option<u8>,
 }
 
 /// Maximum byte length of a single custom `--k3s-arg` value.
@@ -175,6 +188,14 @@ impl Config {
 
     fn version_tag(&self) -> &str {
         self.version.as_deref().filter(|v| valid_version(v)).unwrap_or(IMAGE.1)
+    }
+
+    fn node_count(&self) -> u8 {
+        k8s_nodes::clamp_nodes(self.nodes)
+    }
+
+    fn is_multi_node(&self) -> bool {
+        self.node_count() > 1
     }
 }
 
@@ -208,6 +229,9 @@ fn server_cmd(cfg: &Config) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec();
+    if cfg.is_multi_node() {
+        cmd.extend(["--tls-san".to_owned(), SERVER_NAME.to_owned()]);
+    }
     for name in cfg.tls_san.iter().filter(|n| valid_san(n)) {
         cmd.extend(["--tls-san".to_owned(), name.clone()]);
     }
@@ -234,15 +258,43 @@ fn config() -> Config {
     config_path().ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
+/// Loads `k8s.json` strictly for editing/saving: returns defaults only when the
+/// file does not exist yet, and refuses to overwrite a malformed or unreadable
+/// settings file.
+fn load_config_for_edit_from(path: &std::path::Path) -> io::Result<Config> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not valid Kubernetes settings ({e}); fix or remove it", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(io::Error::new(e.kind(), format!("could not read {}: {e}", path.display()))),
+    }
+}
+
+fn load_config_for_edit() -> io::Result<Config> {
+    load_config_for_edit_from(&config_path()?)
+}
+
 /// What of the settings a node is made with, as its label keeps them. The
 /// drives' folder is in it too, so a node made before it had it is made
 /// again at its next start.
 fn made_with(cfg: &Config) -> String {
-    if cfg.version.is_none() && cfg.k3s_args.is_empty() {
+    let multi = cfg.is_multi_node();
+    if !multi && cfg.version.is_none() && cfg.k3s_args.is_empty() {
         serde_json::to_string(&(cfg.lan, &cfg.tls_san, cfg.api_port(), drives())).unwrap_or_default()
-    } else {
+    } else if !multi {
         serde_json::to_string(&(cfg.lan, &cfg.tls_san, cfg.api_port(), drives(), cfg.version_tag(), &cfg.k3s_args)).unwrap_or_default()
+    } else {
+        serde_json::to_string(&(cfg.lan, &cfg.tls_san, cfg.api_port(), drives(), cfg.version_tag(), &cfg.k3s_args, "multi-node")).unwrap_or_default()
     }
+}
+
+fn worker_made_with(cfg: &Config) -> String {
+    let filtered = k8s_nodes::filter_worker_k3s_args(&cfg.k3s_args);
+    serde_json::to_string(&(drives(), cfg.version_tag(), filtered)).unwrap_or_default()
 }
 
 /// Where WSL puts this PC's drives (`/mnt`, unless `[automount] root` in
@@ -273,8 +325,29 @@ fn drives_root(c: &str) -> Option<String> {
 }
 
 /// The node's binds: its state, then the drives' folder.
+#[cfg_attr(not(test), allow(dead_code))]
 fn binds() -> Vec<String> {
-    std::iter::once(format!("{VOLUME}:/var/lib/rancher/k3s")).chain(drives().map(|d| format!("{d}:{d}"))).collect()
+    server_binds(false)
+}
+
+fn server_binds(multi_node: bool) -> Vec<String> {
+    let mut out = vec![format!("{VOLUME}:/var/lib/rancher/k3s")];
+    if multi_node {
+        out.push(format!("{JOIN_VOLUME}:{JOIN_MOUNT}"));
+    }
+    if let Some(d) = drives() {
+        out.push(format!("{d}:{d}"));
+    }
+    out
+}
+
+fn worker_binds(idx: u8) -> Vec<String> {
+    let vol = k8s_nodes::worker_volume(idx);
+    let mut out = vec![format!("{vol}:/var/lib/rancher/k3s"), format!("{JOIN_VOLUME}:{JOIN_MOUNT}:ro")];
+    if let Some(d) = drives() {
+        out.push(format!("{d}:{d}"));
+    }
+    out
 }
 
 /// The port a node container publishes its API server on: its live binding
@@ -339,10 +412,6 @@ fn node_state() -> io::Result<(String, Option<u16>)> {
         return Ok(("absent".into(), None));
     }
     Ok((info["State"]["Status"].as_str().unwrap_or("unknown").to_owned(), bound_port(&info)))
-}
-
-fn exists() -> io::Result<bool> {
-    Ok(client::request("GET", &format!("/containers/{NAME}/json"), None)?.ok())
 }
 
 /// `kubectl …` in the node: its exit code and output. A starved API server
@@ -435,7 +504,7 @@ fn read_running(state: &str, starting: bool) -> Value {
     }
     // Warnings go to stderr, which the terminal mixes in: the JSON starts at
     // the first line that opens an object.
-    let parsed = kubectl(&["get", "pods,services", "--all-namespaces", "-o", "json", "--request-timeout=20s"]).and_then(|(code, out)| {
+    let parsed = kubectl(&["get", "nodes,pods,services", "--all-namespaces", "-o", "json", "--request-timeout=20s"]).and_then(|(code, out)| {
         let at = out.find("\n{").map(|i| i + 1).or_else(|| out.starts_with('{').then_some(0));
         match at.and_then(|i| serde_json::from_str::<Value>(&out[i..]).ok()) {
             Some(v) if code == 0 => Ok(v),
@@ -508,39 +577,458 @@ fn op(name: &'static str, run: impl FnOnce(&dyn Fn(&str)) -> io::Result<()> + Se
     });
 }
 
-/// `kiri k8s start`: the node container, made if need be, started and
-/// waited for; then the kubeconfig.
-fn start(say: &dyn Fn(&str)) -> io::Result<()> {
-    let t0 = Instant::now();
-    let cfg = config();
-    let want = cfg.api_port();
-    // A stopped node keeps its port unless something else has taken it since;
-    // then it is made again (its state is in the volume) on a free one.
-    let mut moved_to = None;
-    if exists()? {
-        let info = client::get(&format!("/containers/{NAME}/json"))?;
-        let image = format!("{}:{}", IMAGE.0, cfg.version_tag());
-        if image == DEFAULT_IMAGE && !is_pinned_config(info["Image"].as_str()) {
-            say(&format!("recreating the node from the verified {DEFAULT_IMAGE} image…"));
-            ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
-        } else if info["State"]["Running"] != true {
-            // Settings changed while it was stopped (a node from before the label: its port).
-            let stale = match info["Config"]["Labels"][CONFIG_LABEL].as_str() {
-                Some(made) => made != made_with(&cfg),
-                None => bound_port(&info) != Some(want),
-            };
-            if stale {
-                say("applying the changed settings (the cluster's state is kept)…");
-                ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
-            } else if let Some(held) = bound_port(&info).filter(|&p| !port_free(p, cfg.lan)) {
-                let port = pick_port(want, cfg.lan)?;
-                say(&format!("port {held} is in use now; moving the API server to {port}…"));
-                ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
-                moved_to = Some(port);
+fn save_config(cfg: &Config) -> io::Result<()> {
+    let path = config_path()?;
+    std::fs::create_dir_all(path.parent().expect("has a parent"))?;
+    std::fs::write(&path, serde_json::to_vec(cfg).map_err(io::Error::other)?)
+}
+
+fn live_workers() -> io::Result<Vec<(u8, String)>> {
+    let r = client::request("GET", "/containers/json?all=1", None)?;
+    if !r.ok() {
+        return Err(io::Error::other(r.error()));
+    }
+    let mut out = Vec::new();
+    for c in r.json().as_array().into_iter().flatten() {
+        if c["Labels"][LABEL].is_null() {
+            continue;
+        }
+        for name in c["Names"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            if let Some(idx) = k8s_nodes::worker_index(name) {
+                let wname = k8s_nodes::worker_name(idx);
+                let del_path = k8s_nodes::container_delete_path_by_id(c["Id"].as_str(), &wname)
+                    .map_err(io::Error::other)?;
+                out.push((idx, del_path));
             }
         }
     }
-    if !exists()? {
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out.dedup_by(|a, b| a.0 == b.0);
+    Ok(out)
+}
+
+fn live_worker_indices() -> io::Result<Vec<u8>> {
+    Ok(live_workers()?.into_iter().map(|(idx, _)| idx).collect())
+}
+
+fn ensure_k8s_network() -> io::Result<()> {
+    let r = client::request("GET", &format!("/networks/{NETWORK_NAME}"), None)?;
+    if r.ok() {
+        if r.json()["Labels"][LABEL].is_null() {
+            return Err(io::Error::other(format!(
+                "a Docker network named `{NETWORK_NAME}` already exists without Kiri's `{LABEL}` label; remove or rename it before starting a multi-node cluster"
+            )));
+        }
+        return Ok(());
+    }
+    if r.status != 404 {
+        return Err(io::Error::other(r.error()));
+    }
+    let body = json!({
+        "Name": NETWORK_NAME,
+        "Driver": "bridge",
+        "Labels": {LABEL: "1"},
+    });
+    ok(client::request("POST", "/networks/create", Some(&body)))?;
+    Ok(())
+}
+
+fn cleanup_multinode_shared_resources() {
+    if let Ok(r) = client::request("GET", &format!("/networks/{NETWORK_NAME}"), None)
+        && r.ok()
+        && !r.json()["Labels"][LABEL].is_null()
+    {
+        let _ = client::request("DELETE", &format!("/networks/{NETWORK_NAME}"), None);
+    }
+    if let Ok(r) = client::request("GET", &format!("/volumes/{JOIN_VOLUME}"), None)
+        && r.ok()
+        && !r.json()["Labels"][LABEL].is_null()
+    {
+        let _ = client::request("DELETE", &format!("/volumes/{JOIN_VOLUME}?force=1"), None);
+    }
+}
+
+fn write_join_token() -> io::Result<()> {
+    let script = format!(
+        "set -e; umask 077; \
+         for i in $(seq 60); do [ -s /var/lib/rancher/k3s/server/node-token ] && break; sleep 0.5; done; \
+         [ -s /var/lib/rancher/k3s/server/node-token ] || {{ echo 'node-token not ready'; exit 1; }}; \
+         mkdir -p {JOIN_MOUNT}; \
+         cp /var/lib/rancher/k3s/server/node-token {JOIN_MOUNT}/.token.tmp; \
+         chmod 600 {JOIN_MOUNT}/.token.tmp; \
+         mv -f {JOIN_MOUNT}/.token.tmp {JOIN_MOUNT}/token"
+    );
+    let (code, out) = client::exec(NAME, &["sh", "-c", &script])?;
+    if code != 0 {
+        return Err(io::Error::other(format!("could not publish cluster join token: {}", out.trim())));
+    }
+    Ok(())
+}
+
+fn inspect_existing_container(name: &str) -> io::Result<Option<Value>> {
+    let r = client::request("GET", &format!("/containers/{name}/json"), None)?;
+    if r.ok() {
+        Ok(Some(r.json()))
+    } else if r.status == 404 {
+        Ok(None)
+    } else {
+        Err(io::Error::other(format!("{name}: {}", r.error())))
+    }
+}
+
+fn verify_owned_container(info: &Value, name: &str) -> io::Result<()> {
+    if info["Config"]["Labels"][LABEL].is_null() {
+        return Err(io::Error::other(format!(
+            "container `{name}` exists without Kiri's `{LABEL}` label; remove or rename it first"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_k8s_volume(name: &str, create_body: &Value) -> io::Result<()> {
+    let r = client::request("GET", &format!("/volumes/{name}"), None)?;
+    if r.ok() {
+        if r.json()["Labels"][LABEL].is_null() {
+            return Err(io::Error::other(format!(
+                "volume `{name}` exists without Kiri's `{LABEL}` label; remove or rename it first"
+            )));
+        }
+        return Ok(());
+    }
+    if r.status != 404 {
+        return Err(io::Error::other(format!("volume {name}: {}", r.error())));
+    }
+    ok(client::request("POST", "/volumes/create", Some(create_body)))?;
+    Ok(())
+}
+
+fn delete_owned_volume(name: &str) -> io::Result<()> {
+    let r = client::request("GET", &format!("/volumes/{name}"), None)?;
+    if r.status == 404 {
+        return Ok(());
+    }
+    if !r.ok() {
+        return Err(io::Error::other(format!("volume {name}: {}", r.error())));
+    }
+    if r.json()["Labels"][LABEL].is_null() {
+        return Err(io::Error::other(format!(
+            "refusing to delete volume `{name}` without Kiri's `{LABEL}` label"
+        )));
+    }
+    let del = client::request("DELETE", &format!("/volumes/{name}?force=1"), None)?;
+    if !del.ok() && del.status != 404 {
+        return Err(io::Error::other(format!("volume {name} was not deleted: {}", del.error())));
+    }
+    Ok(())
+}
+
+fn wait_for_node_ready(container: &str, k8s_node_name: Option<&str>) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut base_restarts: Option<u64> = None;
+    loop {
+        if let Ok(info) = client::get(&format!("/containers/{container}/json")) {
+            let base = *base_restarts.get_or_insert_with(|| info["RestartCount"].as_u64().unwrap_or(0));
+            let state = &info["State"];
+            let exited = state["Running"].as_bool() == Some(false)
+                || matches!(state["Status"].as_str(), Some("exited" | "dead" | "created"))
+                || info["RestartCount"].as_u64().is_some_and(|cur| cur > base);
+            if exited {
+                let code = state["ExitCode"].as_i64().unwrap_or(1);
+                let _ = client::request("POST", &format!("/containers/{container}/stop"), None);
+                return Err(io::Error::other(format!(
+                    "the node ({container}) exited before becoming ready (exit code {code}); see `docker --context {} logs {container}`",
+                    context()
+                )));
+            }
+        }
+        let ready = match k8s_node_name {
+            Some(node_name) => {
+                let query = r#"jsonpath={.status.conditions[?(@.type=="Ready")].status}"#;
+                matches!(
+                    client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "get", "node", node_name, "-o", query]),
+                    Ok((0, out)) if k8s_nodes::node_condition_ready(&out)
+                )
+            }
+            None => {
+                let query = r#"jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}"#;
+                matches!(
+                    client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "get", "nodes", "-o", query]),
+                    Ok((0, out)) if k8s_nodes::any_node_ready(&out)
+                )
+            }
+        };
+        if ready {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(io::Error::other(format!(
+                "the node ({container}) was not ready after 3 minutes; see `docker --context {} logs {container}`",
+                context()
+            )));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn delete_worker_password_secret(idx: u8) {
+    let secret = k8s_nodes::node_password_secret(idx);
+    let _ = client::exec(
+        NAME,
+        &["timeout", "-s", "KILL", "20", "kubectl", "-n", "kube-system", "delete", "secret", &secret, "--ignore-not-found"],
+    );
+}
+
+fn prune_stale_worker_nodes(target_nodes: u8) {
+    let Ok((0, out)) = client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "get", "nodes", "-o", "json"]) else {
+        return;
+    };
+    let Some(at) = out.find("\n{").map(|i| i + 1).or_else(|| out.starts_with('{').then_some(0)) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&out[at..]) else {
+        return;
+    };
+    for idx in k8s_nodes::stale_worker_indices_in_nodes(&parsed, target_nodes) {
+        let whost = k8s_nodes::worker_hostname(idx);
+        let _ = client::exec(
+            NAME,
+            &["timeout", "-s", "KILL", "20", "kubectl", "delete", "node", &whost, "--ignore-not-found"],
+        );
+        delete_worker_password_secret(idx);
+    }
+}
+
+fn ensure_worker(idx: u8, cfg: &Config, image: &str, recreate_if_stale_running: bool, say: &dyn Fn(&str)) -> io::Result<()> {
+    let wname = k8s_nodes::worker_name(idx);
+    let whost = k8s_nodes::worker_hostname(idx);
+    let want_made = worker_made_with(cfg);
+    let existing = inspect_existing_container(&wname)?;
+    let mut need_create = existing.is_none();
+    if let Some(info) = existing {
+        verify_owned_container(&info, &wname)?;
+        let unpinned = image == DEFAULT_IMAGE && !is_pinned_config(info["Image"].as_str());
+        let stale_cfg = info["Config"]["Labels"][CONFIG_LABEL].as_str() != Some(want_made.as_str());
+        let wrong_net = info["HostConfig"]["NetworkMode"].as_str() != Some(NETWORK_NAME);
+        let running = info["State"]["Running"] == true;
+        if unpinned || wrong_net || (stale_cfg && (!running || recreate_if_stale_running)) {
+            let del_path = k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), &wname)
+                .map_err(io::Error::other)?;
+            say(&format!("recreating worker {wname}…"));
+            ok(client::request("DELETE", &del_path, None))?;
+            delete_worker_password_secret(idx);
+            need_create = true;
+        }
+    }
+    if need_create {
+        let wvol_name = k8s_nodes::worker_volume(idx);
+        let wvol = json!({"Name": wvol_name, "Driver": "local", "Labels": {LABEL: "1", ROLE_LABEL: ROLE_WORKER}});
+        ensure_k8s_volume(&wvol_name, &wvol)?;
+        delete_worker_password_secret(idx);
+        let cmd = k8s_nodes::worker_cmd(idx, &cfg.k3s_args, false);
+        let body = json!({
+            "Image": image,
+            "Cmd": cmd,
+            "Hostname": whost,
+            "Labels": {
+                LABEL: "1",
+                ROLE_LABEL: ROLE_WORKER,
+                CONFIG_LABEL: want_made,
+            },
+            "HostConfig": {
+                "Privileged": true,
+                "NetworkMode": NETWORK_NAME,
+                "Tmpfs": {"/run": "", "/var/run": ""},
+                "Binds": worker_binds(idx),
+                "RestartPolicy": {"Name": "unless-stopped"},
+            },
+        });
+        ok(client::request("POST", &format!("/containers/create?name={wname}"), Some(&body)))?;
+        if image == DEFAULT_IMAGE {
+            let created = client::get(&format!("/containers/{wname}/json"))?;
+            if !is_pinned_config(created["Image"].as_str()) {
+                if verify_owned_container(&created, &wname).is_ok()
+                    && let Ok(del_path) = k8s_nodes::container_delete_path_by_id(created["Id"].as_str(), &wname)
+                {
+                    let _ = client::request("DELETE", &del_path, None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing to start privileged {wname}: container image digest {:?} does not match pinned {DEFAULT_IMAGE}", created["Image"].as_str()),
+                ));
+            }
+        }
+    }
+    let started = client::request("POST", &format!("/containers/{wname}/start"), None)?;
+    if !started.ok() && started.status != 304 {
+        return Err(io::Error::other(format!("{wname}: {}", started.error())));
+    }
+    say(&format!("waiting for worker {whost}…"));
+    wait_for_node_ready(&wname, Some(&whost))
+}
+
+fn preflight_worker_removal(remove_workers: &[u8], force: bool, server_running: bool) -> io::Result<()> {
+    for &idx in remove_workers {
+        let wvol = k8s_nodes::worker_volume(idx);
+        let r = client::request("GET", &format!("/volumes/{wvol}"), None)?;
+        if r.ok() && r.json()["Labels"][LABEL].is_null() {
+            return Err(io::Error::other(format!(
+                "refusing to delete volume `{wvol}` without Kiri's `{LABEL}` label"
+            )));
+        }
+        if !r.ok() && r.status != 404 {
+            return Err(io::Error::other(format!("volume {wvol}: {}", r.error())));
+        }
+    }
+    if force {
+        return Ok(());
+    }
+    if !server_running {
+        return Err(io::Error::other(
+            "cannot verify local PersistentVolumes while Kubernetes is stopped; start the cluster first or confirm removal",
+        ));
+    }
+    let (code, out) = client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "get", "pv", "-o", "json"]).map_err(|e| {
+        io::Error::other(format!("could not check PersistentVolumes before removing workers: {e}"))
+    })?;
+    if code != 0 {
+        return Err(io::Error::other(format!(
+            "could not check PersistentVolumes before removing workers: {}",
+            out.trim().lines().last().unwrap_or("kubectl get pv failed")
+        )));
+    }
+    let at = out.find("\n{").map(|i| i + 1).or_else(|| out.starts_with('{').then_some(0));
+    let Some(parsed) = at.and_then(|i| serde_json::from_str::<Value>(&out[i..]).ok()) else {
+        return Err(io::Error::other("could not parse PersistentVolumes before removing workers"));
+    };
+    let hits = k8s_nodes::check_pinned_pvs_for_workers(&parsed, remove_workers).map_err(|reason| {
+        io::Error::other(format!("could not validate PersistentVolumes before removing workers: {reason}"))
+    })?;
+    if !hits.is_empty() {
+        let detail: Vec<String> = hits
+            .into_iter()
+            .map(|(idx, pvs)| format!("{} ({})", k8s_nodes::worker_hostname(idx), pvs.join(", ")))
+            .collect();
+        return Err(io::Error::other(format!(
+            "worker(s) hold local PersistentVolumes: {}; confirm to delete them with the node(s)",
+            detail.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+fn drain_and_remove_worker(idx: u8, delete_path: &str, force: bool, server_running: bool, say: &dyn Fn(&str)) -> io::Result<()> {
+    let wname = k8s_nodes::worker_name(idx);
+    let whost = k8s_nodes::worker_hostname(idx);
+    if server_running {
+        say(&format!("draining worker {whost}…"));
+        let drain = client::exec(
+            NAME,
+            &[
+                "timeout", "-s", "KILL", "70", "kubectl", "drain", &whost,
+                "--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=60s",
+            ],
+        );
+        match drain {
+            Ok((0, _)) => {}
+            Ok((_, out)) if !force => {
+                let _ = client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "uncordon", &whost]);
+                return Err(io::Error::other(format!(
+                    "could not drain {whost}: {}",
+                    out.trim().lines().last().unwrap_or("drain failed")
+                )));
+            }
+            Err(e) if !force => {
+                let _ = client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "uncordon", &whost]);
+                return Err(io::Error::other(format!("could not drain {whost}: {e}")));
+            }
+            _ => {}
+        }
+        let _ = client::exec(
+            NAME,
+            &["timeout", "-s", "KILL", "20", "kubectl", "delete", "node", &whost, "--ignore-not-found"],
+        );
+        delete_worker_password_secret(idx);
+    }
+    let del_c = client::request("DELETE", delete_path, None)?;
+    if !del_c.ok() && del_c.status != 404 {
+        return Err(io::Error::other(format!("worker container {wname} was not deleted: {}", del_c.error())));
+    }
+    delete_owned_volume(&k8s_nodes::worker_volume(idx))
+}
+
+/// `kiri k8s start`: the node container(s), made if need be, started and
+/// waited for; then the kubeconfig.
+fn start(say: &dyn Fn(&str)) -> io::Result<()> {
+    start_inner(false, say)
+}
+
+fn start_inner(recreate_stale_workers: bool, say: &dyn Fn(&str)) -> io::Result<()> {
+    let t0 = Instant::now();
+    let mut cfg = config();
+    let live_workers = live_worker_indices()?;
+    // `start` never removes existing workers; reconcile against live workers
+    // (protects against drift between Windows' and WSL's k8s.json) without
+    // ever overwriting a malformed `k8s.json`.
+    let plan = k8s_nodes::plan_reconcile(cfg.node_count(), &live_workers, false);
+    if plan.effective_nodes != cfg.node_count() {
+        let mut editable = load_config_for_edit()?;
+        editable.nodes = (plan.effective_nodes > 1).then_some(plan.effective_nodes);
+        save_config(&editable)?;
+        cfg = editable;
+    }
+    let multi = cfg.is_multi_node();
+    let want = cfg.api_port();
+    let repo = IMAGE.0;
+    let tag = cfg.version_tag();
+    let image = format!("{repo}:{tag}");
+
+    if multi {
+        ensure_k8s_network()?;
+        let jvol = json!({"Name": JOIN_VOLUME, "Driver": "local", "Labels": {LABEL: "1"}});
+        ensure_k8s_volume(JOIN_VOLUME, &jvol)?;
+    }
+
+    // A stopped node keeps its port unless something else has taken it since;
+    // then it is made again (its state is in the volume) on a free one.
+    let mut moved_to = None;
+    if let Some(info) = inspect_existing_container(NAME)? {
+        verify_owned_container(&info, NAME)?;
+        if image == DEFAULT_IMAGE && !is_pinned_config(info["Image"].as_str()) {
+            let del_path = k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), NAME)
+                .map_err(io::Error::other)?;
+            say(&format!("recreating the node from the verified {DEFAULT_IMAGE} image…"));
+            ok(client::request("DELETE", &del_path, None))?;
+        } else {
+            let made_label = info["Config"]["Labels"][CONFIG_LABEL].as_str();
+            let want_made = made_with(&cfg);
+            let wrong_net = multi && info["HostConfig"]["NetworkMode"].as_str() != Some(NETWORK_NAME);
+            if info["State"]["Running"] != true || wrong_net {
+                // Settings changed while it was stopped (a node from before the label: its port).
+                let stale = wrong_net
+                    || match made_label {
+                        Some(made) => made != want_made,
+                        None => multi || bound_port(&info) != Some(want),
+                    };
+                if stale {
+                    let del_path = k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), NAME)
+                        .map_err(io::Error::other)?;
+                    say("applying the changed settings (the cluster's state is kept)…");
+                    ok(client::request("DELETE", &del_path, None))?;
+                } else if info["State"]["Running"] != true
+                    && let Some(held) = bound_port(&info).filter(|&p| !port_free(p, cfg.lan))
+                {
+                    let del_path = k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), NAME)
+                        .map_err(io::Error::other)?;
+                    let port = pick_port(want, cfg.lan)?;
+                    say(&format!("port {held} is in use now; moving the API server to {port}…"));
+                    ok(client::request("DELETE", &del_path, None))?;
+                    moved_to = Some(port);
+                }
+            }
+        }
+    }
+    let mut pulled_image = false;
+    if inspect_existing_container(NAME)?.is_none() {
         let port = match moved_to {
             Some(p) => p,
             None => pick_port(want, cfg.lan)?,
@@ -548,30 +1036,40 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
         if port != want {
             say(&format!("port {want} is in use; the API server takes {port}"));
         }
-        let repo = IMAGE.0;
-        let tag = cfg.version_tag();
-        let image = format!("{repo}:{tag}");
         ensure_k3s_image(repo, tag, &image, say)?;
+        pulled_image = true;
+        // Create `kiri-k8s` volume with `dev.kiri.k8s=1` when absent so ownership
+        // is established even if the container is later removed before `delete`.
+        let svol = json!({"Name": VOLUME, "Driver": "local", "Labels": {LABEL: "1"}});
+        ok(client::request("POST", "/volumes/create", Some(&svol)))?;
         let cmd = server_cmd(&cfg);
+        let mut host_cfg = json!({
+            "Privileged": true,
+            "Tmpfs": {"/run": "", "/var/run": ""},
+            "Binds": server_binds(multi),
+            "PortBindings": {"6443/tcp": [{"HostIp": if cfg.lan { "0.0.0.0" } else { "127.0.0.1" }, "HostPort": port.to_string()}]},
+            "RestartPolicy": {"Name": "unless-stopped"},
+        });
+        if multi {
+            host_cfg["NetworkMode"] = json!(NETWORK_NAME);
+        }
         let body = json!({
             "Image": image,
             "Cmd": cmd,
-            "Hostname": "kiri",
-            "Labels": {"dev.kiri.k8s": "1", PORT_LABEL: port.to_string(), CONFIG_LABEL: made_with(&cfg)},
+            "Hostname": SERVER_HOSTNAME,
+            "Labels": {LABEL: "1", ROLE_LABEL: ROLE_SERVER, PORT_LABEL: port.to_string(), CONFIG_LABEL: made_with(&cfg)},
             "ExposedPorts": {"6443/tcp": {}},
-            "HostConfig": {
-                "Privileged": true,
-                "Tmpfs": {"/run": "", "/var/run": ""},
-                "Binds": binds(),
-                "PortBindings": {"6443/tcp": [{"HostIp": if cfg.lan { "0.0.0.0" } else { "127.0.0.1" }, "HostPort": port.to_string()}]},
-                "RestartPolicy": {"Name": "unless-stopped"},
-            },
+            "HostConfig": host_cfg,
         });
         ok(client::request("POST", &format!("/containers/create?name={NAME}"), Some(&body)))?;
         if image == DEFAULT_IMAGE {
             let created = client::get(&format!("/containers/{NAME}/json"))?;
             if !is_pinned_config(created["Image"].as_str()) {
-                let _ = client::request("DELETE", DELETE_NODE_PATH, None);
+                if verify_owned_container(&created, NAME).is_ok()
+                    && let Ok(del_path) = k8s_nodes::container_delete_path_by_id(created["Id"].as_str(), NAME)
+                {
+                    let _ = client::request("DELETE", &del_path, None);
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("refusing to start privileged {NAME}: container image digest {:?} does not match pinned {DEFAULT_IMAGE}", created["Image"].as_str()),
@@ -579,27 +1077,30 @@ fn start(say: &dyn Fn(&str)) -> io::Result<()> {
             }
         }
     }
+    if !multi {
+        cleanup_multinode_shared_resources();
+    }
     let started = client::request("POST", &format!("/containers/{NAME}/start"), None)?;
     if !started.ok() && started.status != 304 {
         return Err(io::Error::other(started.error()));
     }
     say("waiting for the node…");
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        if let Ok((0, out)) = client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "get", "nodes", "--no-headers"])
-            && out.split_whitespace().nth(1) == Some("Ready")
-        {
-            break;
+    wait_for_node_ready(NAME, None)?;
+    prune_stale_worker_nodes(cfg.node_count());
+    if multi {
+        if !pulled_image {
+            ensure_k3s_image(repo, tag, &image, say)?;
         }
-        if Instant::now() > deadline {
-            return Err(io::Error::other(format!("the node was not ready after 3 minutes; see `docker --context {} logs {NAME}`", context())));
+        write_join_token()?;
+        for idx in k8s_nodes::desired_workers(cfg.node_count()) {
+            ensure_worker(idx, &cfg, &image, recreate_stale_workers, say)?;
         }
-        std::thread::sleep(Duration::from_secs(1));
     }
     let port = bound_port(&client::get(&format!("/containers/{NAME}/json"))?).unwrap_or(API_PORT);
     kubeconfig(port, say)?;
     let moved = if port != want { format!(" ({want} was in use)") } else { String::new() };
-    say(&format!("Kubernetes is ready in {:.0} s, API on 127.0.0.1:{port}{moved}: kubectl --context {} get nodes", t0.elapsed().as_secs_f64(), context()));
+    let nodes_note = if multi { format!(" ({} nodes)", cfg.node_count()) } else { String::new() };
+    say(&format!("Kubernetes is ready in {:.0} s{nodes_note}, API on 127.0.0.1:{port}{moved}: kubectl --context {} get nodes", t0.elapsed().as_secs_f64(), context()));
     Ok(())
 }
 
@@ -657,8 +1158,37 @@ fn pull_path(path: &str) -> io::Result<()> {
     }
 }
 
-/// `kiri k8s stop`: the node stops; its state is kept.
+/// `kiri k8s stop`: workers stop in parallel, then the control plane; state is kept.
 fn stop(say: &dyn Fn(&str)) -> io::Result<()> {
+    let workers = live_worker_indices()?;
+    if !workers.is_empty() {
+        let mut errs: Vec<String> = Vec::new();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = workers
+                .iter()
+                .map(|&idx| {
+                    s.spawn(move || {
+                        let wname = k8s_nodes::worker_name(idx);
+                        let r = client::request("POST", &format!("/containers/{wname}/stop"), None)?;
+                        if !r.ok() && r.status != 304 && r.status != 404 {
+                            return Err(io::Error::other(format!("{wname}: {}", r.error())));
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => errs.push(e.to_string()),
+                    Err(_) => errs.push("worker stop thread panicked".into()),
+                }
+            }
+        });
+        if !errs.is_empty() {
+            return Err(io::Error::other(errs.join("; ")));
+        }
+    }
     // Stopped already: Docker's 304, with no body, is done (as Start's is).
     let stopped = client::request("POST", &format!("/containers/{NAME}/stop"), None)?;
     if !stopped.ok() && stopped.status != 304 {
@@ -668,6 +1198,7 @@ fn stop(say: &dyn Fn(&str)) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn delete_engine_state_with(
     mut request: impl FnMut(&str, &str) -> io::Result<client::Response>,
 ) -> io::Result<()> {
@@ -682,9 +1213,111 @@ fn delete_engine_state_with(
     Ok(())
 }
 
-/// `kiri k8s delete`: the node, its volume, the kubeconfig and the context.
+fn delete_cluster_state_with(
+    mut request: impl FnMut(&str, &str) -> io::Result<client::Response>,
+) -> io::Result<()> {
+    let server_resp = request("GET", &format!("/containers/{NAME}/json"))?;
+    let mut server_delete_path: Option<String> = None;
+    if server_resp.ok() {
+        let info = server_resp.json();
+        if info["Config"]["Labels"][LABEL].is_null() {
+            return Err(io::Error::other(format!(
+                "refusing to delete container `{NAME}` without Kiri's `{LABEL}` label; remove or rename it first"
+            )));
+        }
+        server_delete_path = Some(
+            k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), NAME).map_err(io::Error::other)?,
+        );
+    } else if server_resp.status != 404 {
+        return Err(io::Error::other(format!("could not inspect {NAME}: {}", server_resp.error())));
+    }
+    let server_owned = server_delete_path.is_some();
+    let list = request("GET", "/containers/json?all=1")?;
+    if !list.ok() {
+        return Err(io::Error::other(format!("could not list containers: {}", list.error())));
+    }
+    let mut workers: Vec<(u8, String)> = Vec::new();
+    for c in list.json().as_array().into_iter().flatten() {
+        if c["Labels"][LABEL].is_null() {
+            continue;
+        }
+        for name in c["Names"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            if let Some(idx) = k8s_nodes::worker_index(name) {
+                let wname = k8s_nodes::worker_name(idx);
+                let path = k8s_nodes::container_delete_path_by_id(c["Id"].as_str(), &wname)
+                    .map_err(io::Error::other)?;
+                workers.push((idx, path));
+            }
+        }
+    }
+    workers.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    workers.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    for (idx, path) in workers {
+        let wname = k8s_nodes::worker_name(idx);
+        let del = request("DELETE", &path)?;
+        if !del.ok() && del.status != 404 {
+            return Err(io::Error::other(format!("worker container {wname} was not deleted: {}", del.error())));
+        }
+    }
+    if let Some(path) = server_delete_path {
+        let del = request("DELETE", &path)?;
+        if !del.ok() && del.status != 404 {
+            return Err(io::Error::other(format!("control plane {NAME} was not deleted: {}", del.error())));
+        }
+    }
+    let net_resp = request("GET", &format!("/networks/{NETWORK_NAME}"))?;
+    if net_resp.ok() {
+        if !net_resp.json()["Labels"][LABEL].is_null() {
+            let del = request("DELETE", &format!("/networks/{NETWORK_NAME}"))?;
+            if !del.ok() && del.status != 404 {
+                return Err(io::Error::other(format!("Kubernetes network {NETWORK_NAME} was not deleted: {}", del.error())));
+            }
+        }
+    } else if net_resp.status != 404 {
+        return Err(io::Error::other(format!("could not inspect network {NETWORK_NAME}: {}", net_resp.error())));
+    }
+    for idx in (1..MAX_NODES).rev() {
+        let vname = k8s_nodes::worker_volume(idx);
+        let r = request("GET", &format!("/volumes/{vname}"))?;
+        if r.ok() {
+            if !r.json()["Labels"][LABEL].is_null() {
+                let del = request("DELETE", &k8s_nodes::worker_volume_delete_path(idx))?;
+                if !del.ok() && del.status != 404 {
+                    return Err(io::Error::other(format!("Kubernetes worker state (volume {vname}) was not deleted: {}", del.error())));
+                }
+            }
+        } else if r.status != 404 {
+            return Err(io::Error::other(format!("could not inspect volume {vname}: {}", r.error())));
+        }
+    }
+    let vol_resp = request("GET", &format!("/volumes/{VOLUME}"))?;
+    if vol_resp.ok() {
+        if server_owned || !vol_resp.json()["Labels"][LABEL].is_null() {
+            let r = request("DELETE", DELETE_VOLUME_PATH)?;
+            if !r.ok() && r.status != 404 {
+                return Err(io::Error::other(format!("Kubernetes' state (volume {VOLUME}) was not deleted: {}", r.error())));
+            }
+        }
+    } else if vol_resp.status != 404 {
+        return Err(io::Error::other(format!("could not inspect volume {VOLUME}: {}", vol_resp.error())));
+    }
+    let join_resp = request("GET", &format!("/volumes/{JOIN_VOLUME}"))?;
+    if join_resp.ok() {
+        if !join_resp.json()["Labels"][LABEL].is_null() {
+            let del = request("DELETE", &format!("/volumes/{JOIN_VOLUME}?force=1"))?;
+            if !del.ok() && del.status != 404 {
+                return Err(io::Error::other(format!("Kubernetes join volume {JOIN_VOLUME} was not deleted: {}", del.error())));
+            }
+        }
+    } else if join_resp.status != 404 {
+        return Err(io::Error::other(format!("could not inspect volume {JOIN_VOLUME}: {}", join_resp.error())));
+    }
+    Ok(())
+}
+
+/// `kiri k8s delete`: workers, server, network, volumes, kubeconfig and context.
 fn delete_cluster(say: &dyn Fn(&str)) -> io::Result<()> {
-    delete_engine_state_with(|method, path| client::request(method, path, None))?;
+    delete_cluster_state_with(|method, path| client::request(method, path, None))?;
     let _ = std::fs::remove_file(state_dir()?.join("kubeconfig"));
     if let Err(e) = forget() {
         say(&format!("could not remove kubectl context `{}` ({e})", context()));
@@ -694,16 +1327,18 @@ fn delete_cluster(say: &dyn Fn(&str)) -> io::Result<()> {
 }
 
 /// `kiri k8s set`: saves the settings and, if the cluster exists and they
-/// changed, recreates its node with them.
+/// changed, reconciles nodes cleanly.
 fn set(
     lan: bool,
     sans: Vec<String>,
     port: Option<u16>,
     version: Option<Option<String>>,
     k3s_args: Option<Vec<String>>,
+    nodes: Option<u8>,
+    force: bool,
     say: &dyn Fn(&str),
 ) -> io::Result<()> {
-    let mut cfg = config();
+    let mut cfg = load_config_for_edit()?;
     let before = cfg.clone();
     cfg.lan = lan;
     let list: Vec<String> = sans.iter().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).collect();
@@ -733,32 +1368,93 @@ fn set(
         }
         cfg.k3s_args = args;
     }
-    let node = if exists()? { Some(client::get(&format!("/containers/{NAME}/json"))?) } else { None };
+    let nodes_explicit = nodes.is_some();
+    if let Some(n) = nodes {
+        if !(k8s_nodes::MIN_NODES..=k8s_nodes::MAX_NODES).contains(&n) {
+            return Err(io::Error::other(format!("node count must be a number from 1 to {MAX_NODES}, not `{n}`")));
+        }
+        cfg.nodes = (n > 1).then_some(n);
+    }
+    let node = inspect_existing_container(NAME)?;
+    let server_delete_path = match node.as_ref() {
+        Some(info) => {
+            verify_owned_container(info, NAME)?;
+            Some(
+                k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), NAME)
+                    .map_err(io::Error::other)?,
+            )
+        }
+        None => None,
+    };
+    let live_worker_entries = live_workers()?;
+    let live_workers: Vec<u8> = live_worker_entries.iter().map(|(idx, _)| *idx).collect();
     // A port asked for that the node doesn't already hold must be free now.
     let port = cfg.api_port();
     if port != before.api_port() && node.as_ref().and_then(bound_port) != Some(port) && !port_free(port, cfg.lan) {
         return Err(io::Error::other(format!("port {port} is in use on this PC; choose another")));
     }
-    let path = config_path()?;
-    std::fs::create_dir_all(path.parent().expect("has a parent"))?;
-    std::fs::write(&path, serde_json::to_vec(&cfg).map_err(io::Error::other)?)?;
+
+    // Only an explicit `nodes` change authorizes removing live workers;
+    // unrelated Settings changes preserve live workers even if Windows' k8s.json lagged WSL's.
+    let plan = k8s_nodes::plan_reconcile(cfg.node_count(), &live_workers, nodes_explicit);
+    if !nodes_explicit && plan.effective_nodes != cfg.node_count() {
+        cfg.nodes = (plan.effective_nodes > 1).then_some(plan.effective_nodes);
+    }
+    let server_running = node.as_ref().is_some_and(|n| n["State"]["Running"] == true);
+    if !plan.remove_workers.is_empty() {
+        preflight_worker_removal(&plan.remove_workers, force, server_running)?;
+        let mut progress = before.clone();
+        for &idx in &plan.remove_workers {
+            let delete_path = live_worker_entries
+                .iter()
+                .find(|(i, _)| *i == idx)
+                .map(|(_, p)| p.as_str())
+                .ok_or_else(|| io::Error::other(format!("refusing to delete worker {idx}: missing pinned container Id")))?;
+            drain_and_remove_worker(idx, delete_path, force, server_running, say)?;
+            progress.nodes = (idx > 1).then_some(idx);
+            save_config(&progress)?;
+        }
+    }
+
+    save_config(&cfg)?;
     say(&format!(
         "API server on {}:{port}; extra certificate names: {}",
         if cfg.lan { "every interface" } else { "127.0.0.1" },
         if cfg.tls_san.is_empty() { "none".to_owned() } else { cfg.tls_san.join(", ") }
     ));
     let Some(node) = node else { return Ok(()) };
-    if cfg == before {
+    let server_delete_path = server_delete_path.expect("server_delete_path present when node is Some");
+    if cfg == before && plan.remove_workers.is_empty() {
         return Ok(());
     }
-    if node["State"]["Running"] != true {
+    if !server_running {
+        if !cfg.is_multi_node() {
+            let uses_join = node["HostConfig"]["NetworkMode"].as_str() == Some(NETWORK_NAME)
+                || node["HostConfig"]["Binds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .any(|b| b.starts_with(&format!("{JOIN_VOLUME}:")));
+            if uses_join {
+                ok(client::request("DELETE", &server_delete_path, None))?;
+            }
+            cleanup_multinode_shared_resources();
+        }
         // A stopped node is made again with them at its next start.
         say("they apply when the cluster next starts");
         return Ok(());
     }
-    say("recreating the node with them (the cluster's state is kept)…");
-    ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
-    start(say)
+    let want_server_label = made_with(&cfg);
+    let cur_server_label = node["Config"]["Labels"][CONFIG_LABEL].as_str();
+    if cur_server_label != Some(want_server_label.as_str()) {
+        say("recreating the control plane with them (the cluster's state is kept)…");
+        ok(client::request("DELETE", &server_delete_path, None))?;
+    }
+    if !cfg.is_multi_node() {
+        cleanup_multinode_shared_resources();
+    }
+    start_inner(true, say)
 }
 
 /// k3s' own kubeconfig, from the node.
@@ -1053,6 +1749,7 @@ mod tests {
             port: None,
             version: Some("v1.31.4-k3s1".into()),
             k3s_args: vec!["--flannel-backend=none".into(), "--disable-network-policy".into()],
+            nodes: None,
         };
         assert_eq!(cfg.version_tag(), "v1.31.4-k3s1");
         assert_eq!(
@@ -1098,6 +1795,175 @@ mod tests {
                 ("DELETE".into(), "/volumes/kiri-k8s?force=1".into()),
             ]
         );
+
+        let srv_hex = "a".repeat(64);
+        let w1_hex = "b".repeat(64);
+        let mut multi_calls = Vec::new();
+        super::delete_cluster_state_with(|method, path| {
+            multi_calls.push((method.to_owned(), path.to_owned()));
+            let resp = match (method, path) {
+                ("GET", "/containers/json?all=1") => crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!([
+                        {"Id": w1_hex, "Names": ["/kiri-k8s-worker-1"], "Labels": {"dev.kiri.k8s": "1"}},
+                    ]))
+                    .unwrap(),
+                },
+                ("GET", "/containers/kiri-k8s/json") => crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({"Id": srv_hex, "Config": {"Labels": {"dev.kiri.k8s": "1"}}})).unwrap(),
+                },
+                ("GET", "/networks/kiri-k8s" | "/volumes/kiri-k8s-worker-1" | "/volumes/kiri-k8s" | "/volumes/kiri-k8s-join") => {
+                    crate::client::Response {
+                        status: 200,
+                        body: serde_json::to_vec(&serde_json::json!({"Labels": {"dev.kiri.k8s": "1"}})).unwrap(),
+                    }
+                }
+                ("GET", p) if p.starts_with("/volumes/") => crate::client::Response { status: 404, body: Vec::new() },
+                _ => crate::client::Response { status: 204, body: Vec::new() },
+            };
+            Ok(resp)
+        })
+        .unwrap();
+        let deletes: Vec<&str> = multi_calls.iter().filter(|(m, _)| m == "DELETE").map(|(_, p)| p.as_str()).collect();
+        assert_eq!(
+            deletes,
+            vec![
+                format!("/containers/{w1_hex}?force=1&v=1"),
+                format!("/containers/{srv_hex}?force=1&v=1"),
+                "/networks/kiri-k8s".to_owned(),
+                "/volumes/kiri-k8s-worker-1?force=1".to_owned(),
+                "/volumes/kiri-k8s?force=1".to_owned(),
+                "/volumes/kiri-k8s-join?force=1".to_owned(),
+            ]
+        );
+
+        // Absent server + unlabelled `kiri-k8s` volume leaves that volume untouched.
+        let mut absent_deletes = Vec::new();
+        super::delete_cluster_state_with(|method, path| {
+            if method == "DELETE" {
+                absent_deletes.push(path.to_owned());
+                return Ok(crate::client::Response { status: 204, body: Vec::new() });
+            }
+            match path {
+                "/containers/json?all=1" => Ok(crate::client::Response { status: 200, body: b"[]".to_vec() }),
+                "/volumes/kiri-k8s" => Ok(crate::client::Response { status: 200, body: br#"{"Labels":{}}"#.to_vec() }),
+                _ => Ok(crate::client::Response { status: 404, body: Vec::new() }),
+            }
+        })
+        .unwrap();
+        assert!(absent_deletes.is_empty(), "{absent_deletes:?}");
+
+        // Unlabelled `kiri-k8s` server refuses deletion before touching labelled workers.
+        let mut unlab_deletes = Vec::new();
+        let unlab_err = super::delete_cluster_state_with(|method, path| {
+            if method == "DELETE" {
+                unlab_deletes.push(path.to_owned());
+                return Ok(crate::client::Response { status: 204, body: Vec::new() });
+            }
+            match path {
+                "/containers/kiri-k8s/json" => Ok(crate::client::Response {
+                    status: 200,
+                    body: br#"{"Config":{"Labels":{}}}"#.to_vec(),
+                }),
+                "/containers/json?all=1" => Ok(crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!([
+                        {"Id": w1_hex, "Names": ["/kiri-k8s-worker-1"], "Labels": {"dev.kiri.k8s": "1"}},
+                    ]))
+                    .unwrap(),
+                }),
+                _ => Ok(crate::client::Response { status: 404, body: Vec::new() }),
+            }
+        })
+        .unwrap_err();
+        assert!(unlab_err.to_string().contains("dev.kiri.k8s"), "{unlab_err}");
+        assert!(unlab_deletes.is_empty(), "{unlab_deletes:?}");
+
+        // Deletion pins inspected 64-hex container IDs so a mid-delete replacement cannot be removed by name.
+        let mut pinned_deletes = Vec::new();
+        super::delete_cluster_state_with(|method, path| {
+            if method == "DELETE" {
+                pinned_deletes.push(path.to_owned());
+                return Ok(crate::client::Response { status: 204, body: Vec::new() });
+            }
+            match path {
+                "/containers/kiri-k8s/json" => Ok(crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({"Id": srv_hex, "Config": {"Labels": {"dev.kiri.k8s": "1"}}})).unwrap(),
+                }),
+                "/containers/json?all=1" => Ok(crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!([
+                        {"Id": w1_hex, "Names": ["/kiri-k8s-worker-1"], "Labels": {"dev.kiri.k8s": "1"}},
+                    ]))
+                    .unwrap(),
+                }),
+                _ => Ok(crate::client::Response { status: 404, body: Vec::new() }),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            pinned_deletes,
+            vec![format!("/containers/{w1_hex}?force=1&v=1"), format!("/containers/{srv_hex}?force=1&v=1")]
+        );
+
+        // Missing, name-like, short-prefix, or malformed server/worker container IDs fail closed BEFORE any DELETE.
+        for bad_srv in [
+            r#"{"Config":{"Labels":{"dev.kiri.k8s":"1"}}}"#,
+            r#"{"Id":"kiri-k8s","Config":{"Labels":{"dev.kiri.k8s":"1"}}}"#,
+            r#"{"Id":"abc123","Config":{"Labels":{"dev.kiri.k8s":"1"}}}"#,
+        ] {
+            let mut bad_deletes = Vec::new();
+            let bad_err = super::delete_cluster_state_with(|method, path| {
+                if method == "DELETE" {
+                    bad_deletes.push(path.to_owned());
+                }
+                match path {
+                    "/containers/kiri-k8s/json" => Ok(crate::client::Response {
+                        status: 200,
+                        body: bad_srv.as_bytes().to_vec(),
+                    }),
+                    _ => Ok(crate::client::Response { status: 404, body: Vec::new() }),
+                }
+            })
+            .unwrap_err();
+            assert!(bad_err.to_string().contains("Id"), "{bad_srv}: {bad_err}");
+            assert!(bad_deletes.is_empty(), "{bad_deletes:?}");
+        }
+
+        let mut bad_w_deletes = Vec::new();
+        let bad_w_err = super::delete_cluster_state_with(|method, path| {
+            if method == "DELETE" {
+                bad_w_deletes.push(path.to_owned());
+            }
+            match path {
+                "/containers/kiri-k8s/json" => Ok(crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({"Id": srv_hex, "Config": {"Labels": {"dev.kiri.k8s": "1"}}})).unwrap(),
+                }),
+                "/containers/json?all=1" => Ok(crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!([
+                        {"Id": "kiri-k8s-worker-1", "Names": ["/kiri-k8s-worker-1"], "Labels": {"dev.kiri.k8s": "1"}},
+                    ]))
+                    .unwrap(),
+                }),
+                _ => Ok(crate::client::Response { status: 404, body: Vec::new() }),
+            }
+        })
+        .unwrap_err();
+        assert!(bad_w_err.to_string().contains("Id"), "{bad_w_err}");
+        assert!(bad_w_deletes.is_empty(), "{bad_w_deletes:?}");
+
+        // Malformed `k8s.json` is rejected by `load_config_for_edit_from` without overwriting.
+        let dir = std::env::temp_dir().join(format!("kiri-win-k8s-malformed-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bad = dir.join("k8s.json");
+        std::fs::write(&bad, r#"{"lan":true,"port":6445,"tls_san":["#).unwrap();
+        let err = super::load_config_for_edit_from(&bad).unwrap_err();
+        assert!(err.to_string().contains("not valid Kubernetes settings"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3714,7 +3714,10 @@ pub struct Engine {
     stopping_ops: Mutex<HashMap<String, String>>,
     /// Kubernetes LoadBalancer services published on the Mac's localhost:
     /// (port, protocol) → its forward.
-    k8s_lb: Mutex<HashMap<(u16, String), super::ports::Forwards>>,
+    /// Host port forwards for Kubernetes `Service` of type `LoadBalancer`,
+    /// keyed by `(port, proto)` and storing `(target_ip, forwards)` so moving
+    /// an `externalTrafficPolicy: Local` pod between nodes rebinds cleanly.
+    k8s_lb: Mutex<HashMap<(u16, String), ([u8; 4], super::ports::Forwards)>>,
     /// The cluster's pod and service ranges routed to the node, in which VM
     /// (its link's address) and through which node address.
     k8s_routes: Mutex<Option<(usize, [u8; 4])>>,
@@ -4797,7 +4800,9 @@ impl Engine {
     fn vm_restart_candidates(&self) -> Vec<String> {
         let st = self.lock();
         let mut ids: Vec<String> = st.containers.values().filter(|c| recover_after_vm_loss(c)).map(|c| c.id.clone()).collect();
-        ids.sort_by_key(|id| st.containers.get(id).is_some_and(joins_others));
+        ids.sort_by_key(|id| {
+            st.containers.get(id).map_or((false, false), |c| (joins_others(c), is_k8s_worker(c)))
+        });
         ids
     }
 
@@ -4988,14 +4993,17 @@ impl Engine {
         let _ = std::thread::Builder::new().name("kiri-k8s-lb".into()).spawn(move || loop {
             std::thread::sleep(Duration::from_secs(3));
             let Some(engine) = me.upgrade() else { return };
-            let node = engine.lock().containers.values().find(|c| c.status == Status::Running && is_k8s_node(c)).map(|c| (c.id.clone(), c.ip));
+            let node = engine.lock().containers.values().find(|c| c.status == Status::Running && is_k8s_server(c)).map(|c| (c.id.clone(), c.ip));
             let Some((id, Some(ip))) = node else {
                 engine.clear_k8s_lb();
                 continue;
             };
-            if !engine.reconcile_k8s_lb(&id, ip, &mut bound_on) {
+            let Some(mut last_wanted) = engine.query_k8s_lb(&id, ip) else {
                 continue;
-            }
+            };
+            let mut failed_logged = HashSet::new();
+            let mut needs_query = false;
+            let mut needs_retry = !engine.apply_k8s_lb(&last_wanted, &mut bound_on, &mut failed_logged);
             let watch_cfg = ExecConfig {
                 console_size: None,
                 argv: ["kubectl", "get", "svc", "-A", "--watch-only", "--no-headers"].map(String::from).to_vec(),
@@ -5025,7 +5033,13 @@ impl Engine {
                             engine.clear_k8s_lb();
                             break;
                         }
-                        let _ = engine.reconcile_k8s_lb(&id, ip, &mut bound_on);
+                        if let Some(wanted) = engine.query_k8s_lb(&id, ip) {
+                            needs_query = false;
+                            last_wanted = wanted;
+                            needs_retry = !engine.apply_k8s_lb(&last_wanted, &mut bound_on, &mut failed_logged);
+                        } else {
+                            needs_query = true;
+                        }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         let Some(engine) = me.upgrade() else { return };
@@ -5034,9 +5048,19 @@ impl Engine {
                             engine.clear_k8s_lb();
                             break;
                         }
+                        if needs_query {
+                            if let Some(wanted) = engine.query_k8s_lb(&id, ip) {
+                                needs_query = false;
+                                last_wanted = wanted;
+                                needs_retry = !engine.apply_k8s_lb(&last_wanted, &mut bound_on, &mut failed_logged);
+                            }
+                            continue;
+                        }
                         let want_ip = if crate::k8s::config().lan { "0.0.0.0" } else { "127.0.0.1" };
-                        if bound_on != want_ip {
-                            let _ = engine.reconcile_k8s_lb(&id, ip, &mut bound_on);
+                        if bound_on != want_ip || needs_retry {
+                            // Retry failed binds or LAN-mode changes from the cached service list
+                            // without spawning periodic `kubectl` processes (#989).
+                            needs_retry = !engine.apply_k8s_lb(&last_wanted, &mut bound_on, &mut failed_logged);
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -5062,44 +5086,45 @@ impl Engine {
         }
     }
 
-    fn reconcile_k8s_lb(&self, id: &str, ip: [u8; 4], bound_on: &mut String) -> bool {
+    /// Queries the cluster for LoadBalancer services once and allowlists their
+    /// target IPs against running `is_k8s_node` container IPs. Returns `None`
+    /// only when the cluster API cannot be queried/parsed yet.
+    fn query_k8s_lb(&self, id: &str, ip: [u8; 4]) -> Option<Vec<(u16, String, [u8; 4])>> {
         self.route_k8s(ip);
-        let query = r#"jsonpath={range .items[?(@.spec.type=="LoadBalancer")]}{range .spec.ports[*]}{.port}/{.protocol} {end}{end}"#;
-        let Ok((0, out)) = self.exec_capture(id, &["timeout", "-s", "KILL", "20", "kubectl", "get", "svc", "-A", "-o", query]) else {
-            return false;
+        let Ok((0, out)) = self.exec_capture(id, &["timeout", "-s", "KILL", "20", "kubectl", "get", "svc", "-A", "-o", "json"]) else {
+            return None;
         };
-        let wanted: Vec<(u16, String)> = out
-            .split_whitespace()
-            .filter_map(|p| {
-                let (port, proto) = p.split_once('/')?;
-                Some((port.parse().ok()?, proto.to_ascii_lowercase()))
-            })
+        let at = out.find("\n{").map(|i| i + 1).or_else(|| out.starts_with('{').then_some(0));
+        let parsed = at.and_then(|i| serde_json::from_str::<serde_json::Value>(&out[i..]).ok())?;
+        let allowed_node_ips: Vec<[u8; 4]> = self
+            .lock()
+            .containers
+            .values()
+            .filter(|c| c.status == Status::Running && is_k8s_node(c))
+            .filter_map(|c| c.ip)
             .collect();
+        Some(crate::k8s_nodes::parse_lb_services(&parsed, ip, &allowed_node_ips))
+    }
+
+    /// Applies the cached LoadBalancer bindings in-process without spawning
+    /// `kubectl`. Returns `true` when every wanted binding is active; logs each
+    /// failing `(port, proto)` once until it succeeds or disappears.
+    fn apply_k8s_lb(
+        &self,
+        wanted: &[(u16, String, [u8; 4])],
+        bound_on: &mut String,
+        failed_logged: &mut HashSet<(u16, String)>,
+    ) -> bool {
         let Some(vm) = self.awake() else { return false };
         let host_ip = if crate::k8s::config().lan { "0.0.0.0" } else { "127.0.0.1" };
         let mut lb = self.k8s_lb.lock().unwrap_or_else(|e| e.into_inner());
         if vm.is_disconnected() {
             return false;
         }
-        if bound_on != host_ip {
-            lb.clear();
-            *bound_on = host_ip.to_owned();
-        }
-        lb.retain(|k, _| wanted.contains(k));
-        for (port, proto) in wanted {
-            if lb.contains_key(&(port, proto.clone())) {
-                continue;
-            }
-            let b = super::ports::Binding { container_port: port, proto: proto.clone(), host_ip: host_ip.into(), host_port: port };
-            match super::ports::start(vm.clone(), &format!("lb-{port}-{proto}"), &[b], ip, None) {
-                Ok(fw) => {
-                    crate::diag::info!("Kubernetes service published", at = format!("{host_ip}:{port}/{proto}"));
-                    lb.insert((port, proto), fw);
-                }
-                Err(e) => crate::diag::warn!("Kubernetes service port not published", port = format!("{port}/{proto}"), error = e),
-            }
-        }
-        true
+        apply_k8s_lb_with(&mut lb, wanted, host_ip, bound_on, failed_logged, |port, proto, host_ip, target_ip| {
+            let b = super::ports::Binding { container_port: port, proto: proto.to_owned(), host_ip: host_ip.into(), host_port: port };
+            super::ports::start(vm.clone(), &format!("lb-{port}-{proto}"), &[b], target_ip, None)
+        })
     }
 
     /// Routes the cluster's pod and service ranges to the node, so the
@@ -5131,7 +5156,7 @@ impl Engine {
         if !in_k8s_ranges(ip) || port == 0 {
             return Err(Error::BadRequest("not an address in the Kubernetes cluster".into()));
         }
-        let node = self.lock().containers.values().find(|c| c.status == Status::Running && is_k8s_node(c)).and_then(|c| c.ip);
+        let node = self.lock().containers.values().find(|c| c.status == Status::Running && is_k8s_server(c)).and_then(|c| c.ip);
         let Some(node) = node else { return Err(Error::Conflict("Kubernetes isn't running".into())) };
         self.route_k8s(node);
         let vm = self.vm()?;
@@ -6083,7 +6108,9 @@ impl Engine {
                     }
                 }
             }
-            held.sort_by_key(|id| st.containers.get(id).is_some_and(joins_others));
+            held.sort_by_key(|id| {
+                st.containers.get(id).map_or((false, false), |c| (joins_others(c), is_k8s_worker(c)))
+            });
         }
         *self.held_restarts.lock().unwrap_or_else(|e| e.into_inner()) = held;
         // All at once, as for a daemon shutdown, each with its own stop
@@ -6529,7 +6556,9 @@ impl Engine {
             }
             // Containers that join another's network or link to others start
             // after those, as Docker orders them.
-            restart.sort_by_key(|id| st.containers.get(id).is_some_and(joins_others));
+            restart.sort_by_key(|id| {
+                st.containers.get(id).map_or((false, false), |c| (joins_others(c), is_k8s_worker(c)))
+            });
             drop(st);
             // Boot now only when containers restart; otherwise the engine
             // starts asleep (Ready · Sleeping) and the first request boots
@@ -9099,6 +9128,9 @@ impl Engine {
                 if !n.builtin() {
                     flags |= run_flags::DNS_GATEWAY;
                     let name = self.lock().containers.get(&id).map(|c| c.name.clone()).unwrap_or_default();
+                    if is_k8s_node_spec(&name, &spec) {
+                        net6_opts.push(format!("{}=1", kiri_proto::net_opts::DNS_PREFER_GATEWAY));
+                    }
                     dns_names.push(name);
                     dns_names.extend(spec.aliases.iter().cloned());
                     dns_names.push(hostname.clone());
@@ -21197,6 +21229,8 @@ mod exit_forwards_tests {
             assert_eq!(super::k8s_rootfs_rshared_opt(&k8s.name, &k8s.spec), None);
 
             k8s.name = "kiri-k8s".into();
+            assert!(super::is_k8s_server(&k8s));
+            assert!(!super::is_k8s_worker(&k8s));
             assert!(super::is_k8s_node(&k8s));
             assert_eq!(
                 super::k8s_timer_slack_opt(&k8s.name, &k8s.spec).as_deref(),
@@ -21207,7 +21241,64 @@ mod exit_forwards_tests {
                 Some("rootfs_prop\trshared")
             );
 
+            // Privileged labelled workers (kiri-k8s-worker-1..4) are k8s nodes, not servers;
+            // out-of-range or unlabelled names are ignored.
+            for good in ["kiri-k8s-worker-1", "kiri-k8s-worker-4"] {
+                k8s.name = good.into();
+                assert!(!super::is_k8s_server(&k8s));
+                assert!(super::is_k8s_worker(&k8s));
+                assert!(super::is_k8s_node(&k8s));
+                assert!(!super::watches_host_binds(&k8s));
+                assert_eq!(
+                    super::k8s_timer_slack_opt(&k8s.name, &k8s.spec).as_deref(),
+                    Some("timerslack\t10000000")
+                );
+                assert_eq!(
+                    super::k8s_rootfs_rshared_opt(&k8s.name, &k8s.spec).as_deref(),
+                    Some("rootfs_prop\trshared")
+                );
+            }
+            for bad in ["kiri-k8s-worker-0", "kiri-k8s-worker-5", "kiri-k8s-worker-foo"] {
+                k8s.name = bad.into();
+                assert!(!super::is_k8s_server(&k8s));
+                assert!(!super::is_k8s_worker(&k8s));
+                assert!(!super::is_k8s_node(&k8s));
+            }
+            k8s.name = "kiri-k8s-worker-1".into();
+            k8s.spec.labels = serde_json::json!({});
+            assert!(!super::is_k8s_worker(&k8s));
+            assert!(!super::is_k8s_node(&k8s));
+
+            k8s.name = "kiri-k8s".into();
+            k8s.spec.labels = serde_json::json!({"dev.kiri.k8s": "1"});
             st.containers.insert(k8s.id.clone(), k8s);
+        }
+
+        // Cached LoadBalancer bind retry: a taken port returns `false` on each
+        // in-process retry, logs once via `failed_logged`, and binds once free
+        // without needing any extra `kubectl` query.
+        {
+            let mut lb: std::collections::HashMap<(u16, String), ([u8; 4], u32)> = std::collections::HashMap::new();
+            let mut bound_on = String::new();
+            let mut failed_logged = std::collections::HashSet::new();
+            let wanted = vec![(8080, "tcp".to_owned(), [172, 19, 0, 3])];
+            let mut busy = true;
+            assert!(!super::apply_k8s_lb_with(&mut lb, &wanted, "127.0.0.1", &mut bound_on, &mut failed_logged, |_, _, _, _| {
+                if busy { Err("address in use") } else { Ok(1) }
+            }));
+            assert!(failed_logged.contains(&(8080, "tcp".to_owned())));
+            // Second retry while still busy keeps `failed_logged` populated (no duplicate log).
+            assert!(!super::apply_k8s_lb_with(&mut lb, &wanted, "127.0.0.1", &mut bound_on, &mut failed_logged, |_, _, _, _| {
+                if busy { Err("address in use") } else { Ok(1) }
+            }));
+            assert_eq!(failed_logged.len(), 1);
+            // Once port becomes free, retry binds it and clears `failed_logged`.
+            busy = false;
+            assert!(super::apply_k8s_lb_with(&mut lb, &wanted, "127.0.0.1", &mut bound_on, &mut failed_logged, |_, _, _, _| {
+                if busy { Err("address in use") } else { Ok(1) }
+            }));
+            assert!(failed_logged.is_empty());
+            assert_eq!(lb.get(&(8080, "tcp".to_owned())), Some(&([172, 19, 0, 3], 1)));
         }
 
         #[cfg(target_os = "macos")]
@@ -21448,12 +21539,76 @@ mod exit_forwards_tests {
 /// cleanly instead of waking virtual CPUs thousands of times per second (#989).
 const K8S_TIMER_SLACK_NS: u64 = 10_000_000;
 
+fn apply_k8s_lb_with<F, T, E: std::fmt::Display>(
+    lb: &mut HashMap<(u16, String), ([u8; 4], T)>,
+    wanted: &[(u16, String, [u8; 4])],
+    host_ip: &str,
+    bound_on: &mut String,
+    failed_logged: &mut HashSet<(u16, String)>,
+    mut start_port: F,
+) -> bool
+where
+    F: FnMut(u16, &str, &str, [u8; 4]) -> Result<T, E>,
+{
+    if bound_on != host_ip {
+        lb.clear();
+        failed_logged.clear();
+        *bound_on = host_ip.to_owned();
+    }
+    lb.retain(|(p, proto), (cur_ip, _)| {
+        wanted.iter().any(|(wp, wproto, wip)| wp == p && wproto == proto && wip == cur_ip)
+    });
+    failed_logged.retain(|(p, proto)| wanted.iter().any(|(wp, wproto, _)| wp == p && wproto == proto));
+    let mut all_ok = true;
+    for (port, proto, target_ip) in wanted {
+        let key = (*port, proto.clone());
+        if lb.contains_key(&key) {
+            failed_logged.remove(&key);
+            continue;
+        }
+        match start_port(*port, proto, host_ip, *target_ip) {
+            Ok(fw) => {
+                failed_logged.remove(&key);
+                crate::diag::info!(
+                    "Kubernetes service published",
+                    at = format!("{host_ip}:{port}/{proto}"),
+                    target = std::net::Ipv4Addr::from(*target_ip).to_string()
+                );
+                lb.insert(key, (*target_ip, fw));
+            }
+            Err(e) => {
+                all_ok = false;
+                if failed_logged.insert(key) {
+                    crate::diag::warn!("Kubernetes service port not published", port = format!("{port}/{proto}"), error = e);
+                }
+            }
+        }
+    }
+    all_ok
+}
+
+fn is_k8s_server(c: &Container) -> bool {
+    is_k8s_server_spec(&c.name, &c.spec)
+}
+
+fn is_k8s_server_spec(name: &str, spec: &Spec) -> bool {
+    name.trim_start_matches('/') == crate::k8s::NAME && spec.privileged && spec.labels.get("dev.kiri.k8s").is_some()
+}
+
+fn is_k8s_worker(c: &Container) -> bool {
+    is_k8s_worker_spec(&c.name, &c.spec)
+}
+
+fn is_k8s_worker_spec(name: &str, spec: &Spec) -> bool {
+    crate::k8s_nodes::is_worker_name(name) && spec.privileged && spec.labels.get("dev.kiri.k8s").is_some()
+}
+
 fn is_k8s_node(c: &Container) -> bool {
     is_k8s_node_spec(&c.name, &c.spec)
 }
 
 fn is_k8s_node_spec(name: &str, spec: &Spec) -> bool {
-    name == crate::k8s::NAME && spec.privileged && spec.labels.get("dev.kiri.k8s").is_some()
+    is_k8s_server_spec(name, spec) || is_k8s_worker_spec(name, spec)
 }
 
 fn watches_host_binds(c: &Container) -> bool {

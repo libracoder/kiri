@@ -1,8 +1,9 @@
-//! `kiri k8s`: a single-node Kubernetes cluster (k3s) in one privileged
-//! Kiri container, as OrbStack and Docker Desktop offer. Its API server is
-//! on `127.0.0.1:6443` (or the next free port), its state in the `kiri-k8s` volume, and `kubectl`
-//! gets a `kiri` context in its own file (src/kubeconfig.rs), at each start, at the engine's
-//! start while the node runs, and by `kiri k8s status`; `delete` takes it out.
+//! `kiri k8s`: a single- or multi-node Kubernetes cluster (k3s) in privileged
+//! Kiri containers, as OrbStack and Docker Desktop offer. Its API server is
+//! on `127.0.0.1:6443` (or the next free port), its state in the `kiri-k8s`
+//! (and `kiri-k8s-worker-1..4`) volumes, and `kubectl` gets a `kiri` context
+//! in its own file (src/kubeconfig.rs), at each start, at the engine's start
+//! while the node runs, and by `kiri k8s status`; `delete` takes it out.
 
 use std::io;
 use std::path::PathBuf;
@@ -12,6 +13,10 @@ use serde_json::json;
 
 use crate::client;
 use crate::flavor::CONTEXT;
+use crate::k8s_nodes::{
+    self, JOIN_MOUNT, JOIN_VOLUME, LABEL, MAX_NODES, NETWORK_NAME, ROLE_LABEL, ROLE_SERVER, ROLE_WORKER,
+    SERVER_HOSTNAME, SERVER_NAME,
+};
 
 const IMAGE: (&str, &str) = ("rancher/k3s", "v1.37.1-k3s1");
 /// Default k3s image reference (`rancher/k3s:v1.37.1-k3s1`).
@@ -32,6 +37,7 @@ const VOLUME: &str = "kiri-k8s";
 /// Removes `kiri-k8s` along with the three anonymous volumes `rancher/k3s`
 /// declares (`/var/lib/cni`, `/var/lib/kubelet`, `/var/log`), while leaving the
 /// named `kiri-k8s` state volume intact (#1103).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const DELETE_NODE_PATH: &str = "/containers/kiri-k8s?force=1&v=1";
 const DELETE_VOLUME_PATH: &str = "/volumes/kiri-k8s?force=1";
 
@@ -62,6 +68,9 @@ pub(crate) struct Config {
     /// Extra arguments appended to `k3s server`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub k3s_args: Vec<String>,
+    /// Total cluster node count (1 to 5, control plane included; omitted when 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<u8>,
 }
 
 /// The API server's port in the node, and the Mac port it is published on by default.
@@ -75,8 +84,8 @@ const MAX_K3S_ARGS: usize = 64;
 /// Maximum size in bytes of an auto-deployed manifest in `~/.kiri/k8s-manifests`.
 const MAX_MANIFEST_BYTES: u64 = 4 << 20;
 
-const USAGE_SET: &str = "usage: kiri k8s set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]";
-const USAGE_K8S: &str = "usage: kiri k8s start [--use] | stop | status [--json] | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]";
+const USAGE_SET: &str = "usage: kiri k8s set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--nodes N] [--force] [--k3s-arg ARG]… [--clear-k3s-args]";
+const USAGE_K8S: &str = "usage: kiri k8s start [--use] [--nodes N] | stop | status [--json] | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--nodes N] [--force] [--k3s-arg ARG]… [--clear-k3s-args]";
 
 impl Config {
     pub(crate) fn api_port(&self) -> u16 {
@@ -89,6 +98,14 @@ impl Config {
 
     pub(crate) fn image(&self) -> String {
         format!("{}:{}", IMAGE.0, self.version_tag())
+    }
+
+    pub(crate) fn node_count(&self) -> u8 {
+        k8s_nodes::clamp_nodes(self.nodes)
+    }
+
+    pub(crate) fn is_multi_node(&self) -> bool {
+        self.node_count() > 1
     }
 }
 
@@ -204,10 +221,56 @@ pub(crate) fn valid_k3s_arg(arg: &str) -> bool {
         && !arg.chars().any(char::is_control)
 }
 
+/// Parses `kiri k8s start [--use] [--nodes N]`.
+pub(crate) fn parse_start_args(args: &[String]) -> io::Result<(bool, Option<u8>)> {
+    let mut use_context = false;
+    let mut nodes = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let s = a.as_str();
+        if s == "--use" {
+            use_context = true;
+        } else if s == "--nodes" || s.starts_with("--nodes=") {
+            let Some(raw) = s.strip_prefix("--nodes=").or_else(|| it.next().map(String::as_str)) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("--nodes requires a number from 1 to {MAX_NODES}"),
+                ));
+            };
+            let n = k8s_nodes::parse_nodes(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            nodes = Some(n);
+        } else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE_K8S));
+        }
+    }
+    Ok((use_context, nodes))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SetFlags {
+    pub(crate) force: bool,
+    pub(crate) nodes_explicit: bool,
+}
+
 /// Applies `kiri k8s set` CLI flags to `cfg` without mutating `cfg` on error.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply_set_args(cfg: &mut Config, args: &[String]) -> io::Result<()> {
+    apply_set_args_with_flags(cfg, args).map(|_| ())
+}
+
+/// Applies `kiri k8s set` CLI flags to `cfg` and returns whether `--force` was set.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_set_args_with_force(cfg: &mut Config, args: &[String]) -> io::Result<bool> {
+    apply_set_args_with_flags(cfg, args).map(|f| f.force)
+}
+
+/// Applies `kiri k8s set` CLI flags to `cfg` and returns parsed `--force` and
+/// whether `--nodes` was explicitly supplied.
+pub(crate) fn apply_set_args_with_flags(cfg: &mut Config, args: &[String]) -> io::Result<SetFlags> {
     let mut next = cfg.clone();
     let mut custom_args: Option<Vec<String>> = None;
+    let mut force = false;
+    let mut nodes_explicit = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let s = a.as_str();
@@ -249,6 +312,18 @@ pub(crate) fn apply_set_args(cfg: &mut Config, args: &[String]) -> io::Result<()
                     format!("invalid k3s version tag `{raw}`: expected a clean image tag such as `v1.31.4-k3s1`, or `default`"),
                 ));
             }
+        } else if s == "--nodes" || s.starts_with("--nodes=") {
+            let Some(raw) = s.strip_prefix("--nodes=").or_else(|| it.next().map(String::as_str)) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("--nodes requires a number from 1 to {MAX_NODES}"),
+                ));
+            };
+            let n = k8s_nodes::parse_nodes(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            next.nodes = (n > 1).then_some(n);
+            nodes_explicit = true;
+        } else if s == "--force" {
+            force = true;
         } else if s == "--k3s-arg" || s.starts_with("--k3s-arg=") {
             let Some(raw) = s.strip_prefix("--k3s-arg=").or_else(|| it.next().map(String::as_str)) else {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "--k3s-arg requires a k3s server argument"));
@@ -277,7 +352,7 @@ pub(crate) fn apply_set_args(cfg: &mut Config, args: &[String]) -> io::Result<()
         next.k3s_args = args;
     }
     *cfg = next;
-    Ok(())
+    Ok(SetFlags { force, nodes_explicit })
 }
 
 /// Extra kubelet `root-dir` flag passed on Linux ZFS hosts (#607) so kubelet
@@ -322,8 +397,9 @@ pub(crate) fn server_cmd(cfg: &Config) -> Vec<String> {
     server_cmd_for(cfg, false)
 }
 
-/// Builds the `k3s server` command vector, adding `--kubelet-arg=root-dir=…`
-/// on Linux ZFS hosts (#607) unless custom `k3s_args` already configure `root-dir`.
+/// Builds the `k3s server` command vector, adding `--tls-san kiri-k8s` in
+/// multi-node mode and `--kubelet-arg=root-dir=…` on Linux ZFS hosts (#607)
+/// unless custom `k3s_args` already configure `root-dir`.
 pub(crate) fn server_cmd_for(cfg: &Config, zfs: bool) -> Vec<String> {
     let mut cmd: Vec<String> = [
         "server",
@@ -338,6 +414,9 @@ pub(crate) fn server_cmd_for(cfg: &Config, zfs: bool) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec();
+    if cfg.is_multi_node() {
+        cmd.extend(["--tls-san".to_owned(), SERVER_NAME.to_owned()]);
+    }
     for name in cfg.tls_san.iter().filter(|n| valid_san(n)) {
         cmd.extend(["--tls-san".to_owned(), name.clone()]);
     }
@@ -360,13 +439,29 @@ pub(crate) fn format_settings(cfg: &Config) -> String {
         None => format!("{} (default)", IMAGE.1),
     };
     let args = if cfg.k3s_args.is_empty() { "none".to_owned() } else { cfg.k3s_args.join(" ") };
-    format!("API server on {host}:{port}; extra certificate names: {san}; k3s version: {version}; extra k3s args: {args}")
+    let nodes_part = if cfg.is_multi_node() {
+        format!("; nodes: {}", cfg.node_count())
+    } else {
+        String::new()
+    };
+    format!("API server on {host}:{port}; extra certificate names: {san}; k3s version: {version}{nodes_part}; extra k3s args: {args}")
 }
 
 /// Formats the status summary line printed by `kiri k8s status`.
 pub(crate) fn format_status(info: Option<&serde_json::Value>, cfg: &Config) -> String {
+    format_status_with_nodes(info, cfg, None)
+}
+
+pub(crate) fn format_status_with_nodes(
+    info: Option<&serde_json::Value>,
+    cfg: &Config,
+    node_list: Option<&[serde_json::Value]>,
+) -> String {
     let Some(info) = info else {
         let mut out = format!("Kubernetes: not created (kiri k8s start), k3s {}", cfg.version_tag());
+        if cfg.is_multi_node() {
+            out.push_str(&format!(", {} nodes configured", cfg.node_count()));
+        }
         if !cfg.k3s_args.is_empty() {
             out.push_str(&format!(", k3s args: {}", cfg.k3s_args.join(" ")));
         }
@@ -378,6 +473,14 @@ pub(crate) fn format_status(info: Option<&serde_json::Value>, cfg: &Config) -> S
     let moved = if port != want { format!(" ({want} was in use)") } else { String::new() };
     let version = node_version(info, cfg);
     let mut out = format!("Kubernetes: {state}, k3s {version}, API on 127.0.0.1:{port}{moved}");
+    if let Some(list) = node_list
+        && list.len() > 1
+    {
+        let ready = list.iter().filter(|n| n["ready"] == true).count();
+        out.push_str(&format!(", nodes {ready}/{} ready", list.len()));
+    } else if cfg.is_multi_node() {
+        out.push_str(&format!(", nodes 0/{} ready", cfg.node_count()));
+    }
     if !cfg.k3s_args.is_empty() {
         out.push_str(&format!(", k3s args: {}", cfg.k3s_args.join(" ")));
     }
@@ -396,6 +499,15 @@ fn node_version<'a>(info: &'a serde_json::Value, cfg: &'a Config) -> &'a str {
 /// `kiri k8s status --json`: what `format_status` says, as one object. A
 /// cluster not created has `state` null and no `port` yet.
 pub(crate) fn status_json(info: Option<&serde_json::Value>, cfg: &Config) -> serde_json::Value {
+    status_json_with_nodes(info, cfg, Vec::new())
+}
+
+pub(crate) fn status_json_with_nodes(
+    info: Option<&serde_json::Value>,
+    cfg: &Config,
+    node_list: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let nodes = if node_list.is_empty() { cfg.node_count() as usize } else { node_list.len() };
     serde_json::json!({
         "state": info.map(|i| i["State"]["Status"].as_str().unwrap_or("unknown")),
         "version": info.map_or_else(|| cfg.version_tag(), |i| node_version(i, cfg)),
@@ -404,24 +516,65 @@ pub(crate) fn status_json(info: Option<&serde_json::Value>, cfg: &Config) -> ser
         "lan": cfg.lan,
         "tls_san": cfg.tls_san,
         "k3s_args": cfg.k3s_args,
+        "nodes": nodes,
+        "node_list": node_list,
         "context": CONTEXT.get(),
     })
 }
 
-/// `kiri k8s set [--lan on|off] [--tls-san a,b] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]`:
-/// saves the settings and, if the cluster exists and they changed, recreates its node with them.
+/// `kiri k8s set [--lan on|off] [--tls-san a,b] [--port N] [--version TAG|default] [--nodes N] [--force] [--k3s-arg ARG]… [--clear-k3s-args]`:
+/// saves the settings and, if the cluster exists and they changed, reconciles nodes cleanly.
 fn set(args: &[String]) -> io::Result<()> {
     let path = config_path()?;
     let mut cfg = load_config_for_edit(&path)?;
     let before = cfg.clone();
-    apply_set_args(&mut cfg, args)?;
+    let flags = apply_set_args_with_flags(&mut cfg, args)?;
     ensure_daemon()?;
-    let node = if exists()? { Some(client::get(&format!("/containers/{NAME}/json"))?) } else { None };
+    let node = inspect_existing_container(NAME)?;
+    let server_delete_path = match node.as_ref() {
+        Some(info) => {
+            verify_owned_container(info, NAME)?;
+            Some(
+                k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), NAME)
+                    .map_err(io::Error::other)?,
+            )
+        }
+        None => None,
+    };
+    let live_worker_entries = live_workers()?;
+    let live_workers: Vec<u8> = live_worker_entries.iter().map(|(idx, _)| *idx).collect();
     // A port asked for that the node doesn't already hold must be free now.
     let port = cfg.api_port();
     if port != before.api_port() && node.as_ref().and_then(bound_port) != Some(port) && !port_free(port, cfg.lan) {
         return Err(io::Error::other(format!("port {port} is in use on this Mac; choose another")));
     }
+
+    // Only an explicit `--nodes` authorizes removing live workers; unrelated
+    // setting changes (e.g. `--lan on`) preserve live workers even if k8s.json lagged.
+    let plan = k8s_nodes::plan_reconcile(cfg.node_count(), &live_workers, flags.nodes_explicit);
+    if !flags.nodes_explicit && plan.effective_nodes != cfg.node_count() {
+        cfg.nodes = (plan.effective_nodes > 1).then_some(plan.effective_nodes);
+    }
+    let server_running = node.as_ref().is_some_and(|n| n["State"]["Running"] == true);
+
+    // Preflight EVERY targeted worker atomically (PV safety + ownership) before
+    // draining or deleting anything, then persist progress after each removal so
+    // a later drain failure never leaves k8s.json out of sync with live workers.
+    if !plan.remove_workers.is_empty() {
+        preflight_worker_removal(&plan.remove_workers, flags.force, server_running)?;
+        let mut progress = before.clone();
+        for &idx in &plan.remove_workers {
+            let delete_path = live_worker_entries
+                .iter()
+                .find(|(i, _)| *i == idx)
+                .map(|(_, p)| p.as_str())
+                .ok_or_else(|| io::Error::other(format!("refusing to delete worker {idx}: missing pinned container Id")))?;
+            drain_and_remove_worker(idx, delete_path, flags.force, server_running)?;
+            progress.nodes = (idx > 1).then_some(idx);
+            save_config_to(&path, &progress)?;
+        }
+    }
+
     save_config_to(&path, &cfg)?;
     println!("{}", format_settings(&cfg));
     let Some(node) = node else {
@@ -430,17 +583,44 @@ fn set(args: &[String]) -> io::Result<()> {
         }
         return Ok(());
     };
-    if cfg == before {
+    let server_delete_path = server_delete_path.expect("server_delete_path present when node is Some");
+    if cfg == before && plan.remove_workers.is_empty() {
         return Ok(());
     }
-    if node["State"]["Running"] != true {
+    if !server_running {
+        if !cfg.is_multi_node() {
+            // Remove the stopped multi-node server container (state stays in `kiri-k8s`
+            // volume) so `kiri-k8s-join` and `kiri-k8s` network are not held in use.
+            let uses_join = node["HostConfig"]["NetworkMode"].as_str() == Some(NETWORK_NAME)
+                || node["HostConfig"]["Binds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .any(|b| b.starts_with(&format!("{JOIN_VOLUME}:")));
+            if uses_join {
+                ok(client::request("DELETE", &server_delete_path, None))?;
+            }
+            cleanup_multinode_shared_resources();
+        }
         // A stopped node is made again with them at its next start.
         println!("they apply when the cluster next starts");
         return Ok(());
     }
-    println!("recreating the node with them (the cluster's state is kept)…");
-    ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
-    start(false)
+
+    let zfs = daemon_storage_zfs();
+    let want_server_label = made_with_for(&cfg, zfs);
+    let cur_server_label = node["Config"]["Labels"][CONFIG_LABEL].as_str();
+    let need_server_recreate = cur_server_label != Some(want_server_label.as_str());
+
+    if need_server_recreate {
+        println!("recreating the control plane with them (the cluster's state is kept)…");
+        ok(client::request("DELETE", &server_delete_path, None))?;
+    }
+    if !cfg.is_multi_node() {
+        cleanup_multinode_shared_resources();
+    }
+    start_inner(false, None, true)
 }
 
 /// The label that keeps the settings a node was made with.
@@ -455,13 +635,23 @@ fn made_with(cfg: &Config) -> String {
 }
 
 fn made_with_for(cfg: &Config, zfs: bool) -> String {
-    if !zfs && cfg.version.is_none() && cfg.k3s_args.is_empty() {
+    let multi = cfg.is_multi_node();
+    if !multi && !zfs && cfg.version.is_none() && cfg.k3s_args.is_empty() {
         serde_json::to_string(&(cfg.lan, &cfg.tls_san, cfg.api_port(), host_folders())).unwrap_or_default()
-    } else if !zfs {
+    } else if !multi && !zfs {
         serde_json::to_string(&(cfg.lan, &cfg.tls_san, cfg.api_port(), host_folders(), cfg.version_tag(), &cfg.k3s_args)).unwrap_or_default()
-    } else {
+    } else if !multi {
         serde_json::to_string(&(cfg.lan, &cfg.tls_san, cfg.api_port(), host_folders(), cfg.version_tag(), &cfg.k3s_args, "zfs-ext4")).unwrap_or_default()
+    } else if !zfs {
+        serde_json::to_string(&(cfg.lan, &cfg.tls_san, cfg.api_port(), host_folders(), cfg.version_tag(), &cfg.k3s_args, "multi-node")).unwrap_or_default()
+    } else {
+        serde_json::to_string(&(cfg.lan, &cfg.tls_san, cfg.api_port(), host_folders(), cfg.version_tag(), &cfg.k3s_args, "zfs-ext4", "multi-node")).unwrap_or_default()
     }
+}
+
+fn worker_made_with(cfg: &Config, zfs: bool) -> String {
+    let filtered = k8s_nodes::filter_worker_k3s_args(&cfg.k3s_args);
+    serde_json::to_string(&(host_folders(), cfg.version_tag(), filtered, zfs)).unwrap_or_default()
 }
 
 /// The folders of this computer the node sees at their own paths, so a pod's
@@ -484,25 +674,64 @@ fn binds() -> Vec<String> {
 /// The node's binds for the active storage backend: on ZFS, `:nocopy` skips
 /// cloning the container rootfs for initial volume copy-up while `kiri-init`
 /// loop-mounts the sparse `ext4.img` onto `/var/lib/kiri/volumes/kiri-k8s/_data`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn binds_for(zfs: bool) -> Vec<String> {
+    server_binds_for(zfs, false)
+}
+
+fn server_binds_for(zfs: bool, multi_node: bool) -> Vec<String> {
     let vol_bind = if zfs {
         format!("{VOLUME}:/var/lib/rancher/k3s:nocopy")
     } else {
         format!("{VOLUME}:/var/lib/rancher/k3s")
     };
-    std::iter::once(vol_bind).chain(host_folders().into_iter().map(|d| format!("{d}:{d}"))).collect()
+    let mut out = vec![vol_bind];
+    if multi_node {
+        out.push(format!("{JOIN_VOLUME}:{JOIN_MOUNT}"));
+    }
+    out.extend(host_folders().into_iter().map(|d| format!("{d}:{d}")));
+    out
+}
+
+fn worker_binds_for(idx: u8, zfs: bool) -> Vec<String> {
+    let vol = k8s_nodes::worker_volume(idx);
+    let vol_bind = if zfs {
+        format!("{vol}:/var/lib/rancher/k3s:nocopy")
+    } else {
+        format!("{vol}:/var/lib/rancher/k3s")
+    };
+    let mut out = vec![vol_bind, format!("{JOIN_VOLUME}:{JOIN_MOUNT}:ro")];
+    out.extend(host_folders().into_iter().map(|d| format!("{d}:{d}")));
+    out
 }
 
 /// `POST /volumes/create` body for the `kiri-k8s` volume: keeps `DriverOpts`
 /// empty so `kiri-init`'s `volmount::ensure_k8s_ext4` backs `_data` with a
 /// sparse loopback `ext4` image when `/var/lib/kiri/volumes` sits on ZFS (#607).
 pub(crate) fn volume_create_body(zfs: bool) -> serde_json::Value {
-    let labels = if zfs {
-        json!({"dev.kiri.k8s": "1", ZFS_BACKING_LABEL: "ext4-loop"})
-    } else {
-        json!({"dev.kiri.k8s": "1"})
-    };
-    json!({"Name": VOLUME, "Driver": "local", "Labels": labels})
+    named_volume_create_body(VOLUME, zfs, Some(ROLE_SERVER))
+}
+
+fn worker_volume_create_body(idx: u8, zfs: bool) -> serde_json::Value {
+    named_volume_create_body(&k8s_nodes::worker_volume(idx), zfs, Some(ROLE_WORKER))
+}
+
+fn join_volume_create_body() -> serde_json::Value {
+    json!({"Name": JOIN_VOLUME, "Driver": "local", "Labels": {LABEL: "1"}})
+}
+
+fn named_volume_create_body(name: &str, zfs: bool, role: Option<&str>) -> serde_json::Value {
+    let mut labels = serde_json::Map::new();
+    labels.insert(LABEL.into(), json!("1"));
+    if let Some(r) = role
+        && name != VOLUME
+    {
+        labels.insert(ROLE_LABEL.into(), json!(r));
+    }
+    if zfs {
+        labels.insert(ZFS_BACKING_LABEL.into(), json!("ext4-loop"));
+    }
+    json!({"Name": name, "Driver": "local", "Labels": labels})
 }
 
 fn ensure_daemon() -> io::Result<()> {
@@ -542,22 +771,492 @@ pub fn run(args: &[String]) -> io::Result<()> {
 fn run_inner(args: &[String]) -> io::Result<()> {
     let flag = |f: &str| args.iter().any(|a| a == f);
     match args.first().map(String::as_str) {
-        Some("start") => start(flag("--use")),
-        Some("stop") => {
-            ensure_daemon()?;
-            // Stopped already: Docker's 304, with no body, is done (as Start's is).
-            let stopped = client::request("POST", &format!("/containers/{NAME}/stop"), None)?;
-            if !stopped.ok() && stopped.status != 304 {
-                return Err(io::Error::other(stopped.error()));
-            }
-            println!("Kubernetes stopped (its state is kept; `kiri k8s start` resumes it)");
-            Ok(())
+        Some("start") => {
+            let (use_ctx, nodes) = parse_start_args(&args[1..])?;
+            start(use_ctx, nodes)
         }
+        Some("stop") => stop(),
         Some("status") => status(flag("--json")),
         Some("delete") => delete(),
         Some("set") => set(&args[1..]),
         _ => Err(io::Error::other(USAGE_K8S)),
     }
+}
+
+fn stop() -> io::Result<()> {
+    ensure_daemon()?;
+    let workers = live_worker_indices()?;
+    // Stop workers in parallel first, then the control plane.
+    if !workers.is_empty() {
+        let mut errs: Vec<String> = Vec::new();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = workers
+                .iter()
+                .map(|&idx| {
+                    s.spawn(move || {
+                        let wname = k8s_nodes::worker_name(idx);
+                        let r = client::request("POST", &format!("/containers/{wname}/stop"), None)?;
+                        if !r.ok() && r.status != 304 && r.status != 404 {
+                            return Err(io::Error::other(format!("{wname}: {}", r.error())));
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => errs.push(e.to_string()),
+                    Err(_) => errs.push("worker stop thread panicked".into()),
+                }
+            }
+        });
+        if !errs.is_empty() {
+            return Err(io::Error::other(errs.join("; ")));
+        }
+    }
+    // Stopped already: Docker's 304, with no body, is done (as Start's is).
+    let stopped = client::request("POST", &format!("/containers/{NAME}/stop"), None)?;
+    if !stopped.ok() && stopped.status != 304 {
+        return Err(io::Error::other(stopped.error()));
+    }
+    println!("Kubernetes stopped (its state is kept; `kiri k8s start` resumes it)");
+    Ok(())
+}
+
+/// Returns sorted `(worker_idx, pinned_delete_path)` entries for existing
+/// managed worker containers, failing closed if a labelled worker has a
+/// missing or invalid container ID.
+fn live_workers() -> io::Result<Vec<(u8, String)>> {
+    let r = client::request("GET", "/containers/json?all=1", None)?;
+    if !r.ok() {
+        return Err(io::Error::other(r.error()));
+    }
+    let mut out = Vec::new();
+    for c in r.json().as_array().into_iter().flatten() {
+        if c["Labels"][LABEL].is_null() {
+            continue;
+        }
+        for name in c["Names"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            if let Some(idx) = k8s_nodes::worker_index(name) {
+                let wname = k8s_nodes::worker_name(idx);
+                let del_path = k8s_nodes::container_delete_path_by_id(c["Id"].as_str(), &wname)
+                    .map_err(io::Error::other)?;
+                out.push((idx, del_path));
+            }
+        }
+    }
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out.dedup_by(|a, b| a.0 == b.0);
+    Ok(out)
+}
+
+/// Returns sorted worker indices (`1..=4`) for existing managed worker containers.
+fn live_worker_indices() -> io::Result<Vec<u8>> {
+    Ok(live_workers()?.into_iter().map(|(idx, _)| idx).collect())
+}
+
+fn ensure_k8s_network() -> io::Result<()> {
+    let r = client::request("GET", &format!("/networks/{NETWORK_NAME}"), None)?;
+    if r.ok() {
+        if r.json()["Labels"][LABEL].is_null() {
+            return Err(io::Error::other(format!(
+                "a Docker network named `{NETWORK_NAME}` already exists without Kiri's `{LABEL}` label; remove or rename it before starting a multi-node cluster"
+            )));
+        }
+        return Ok(());
+    }
+    if r.status != 404 {
+        return Err(io::Error::other(r.error()));
+    }
+    let body = json!({
+        "Name": NETWORK_NAME,
+        "Driver": "bridge",
+        "Labels": {LABEL: "1"},
+    });
+    ok(client::request("POST", "/networks/create", Some(&body)))?;
+    Ok(())
+}
+
+fn cleanup_multinode_shared_resources() {
+    if let Ok(r) = client::request("GET", &format!("/networks/{NETWORK_NAME}"), None)
+        && r.ok()
+        && !r.json()["Labels"][LABEL].is_null()
+    {
+        let _ = client::request("DELETE", &format!("/networks/{NETWORK_NAME}"), None);
+    }
+    if let Ok(r) = client::request("GET", &format!("/volumes/{JOIN_VOLUME}"), None)
+        && r.ok()
+        && !r.json()["Labels"][LABEL].is_null()
+    {
+        let _ = client::request("DELETE", &format!("/volumes/{JOIN_VOLUME}?force=1"), None);
+    }
+}
+
+/// Copies k3s's node-token from the server into the shared join volume with
+/// mode `0600` so workers can mount it read-only without exposing the token
+/// in `k8s.json`, host files, or `docker inspect`.
+fn write_join_token() -> io::Result<()> {
+    let script = format!(
+        "set -e; umask 077; \
+         for i in $(seq 60); do [ -s /var/lib/rancher/k3s/server/node-token ] && break; sleep 0.5; done; \
+         [ -s /var/lib/rancher/k3s/server/node-token ] || {{ echo 'node-token not ready'; exit 1; }}; \
+         mkdir -p {JOIN_MOUNT}; \
+         cp /var/lib/rancher/k3s/server/node-token {JOIN_MOUNT}/.token.tmp; \
+         chmod 600 {JOIN_MOUNT}/.token.tmp; \
+         mv -f {JOIN_MOUNT}/.token.tmp {JOIN_MOUNT}/token"
+    );
+    let (code, out) = client::exec(NAME, &["sh", "-c", &script])?;
+    if code != 0 {
+        return Err(io::Error::other(format!("could not publish cluster join token: {}", out.trim())));
+    }
+    Ok(())
+}
+
+/// Inspects container `name`, returning `Ok(None)` on 404 and propagating any
+/// other daemon error instead of treating failures as absent.
+fn inspect_existing_container(name: &str) -> io::Result<Option<serde_json::Value>> {
+    let r = client::request("GET", &format!("/containers/{name}/json"), None)?;
+    if r.ok() {
+        Ok(Some(r.json()))
+    } else if r.status == 404 {
+        Ok(None)
+    } else {
+        Err(io::Error::other(format!("{name}: {}", r.error())))
+    }
+}
+
+/// Refuses to adopt, recreate, or delete a container that lacks Kiri's
+/// `dev.kiri.k8s` ownership label.
+fn verify_owned_container(info: &serde_json::Value, name: &str) -> io::Result<()> {
+    if info["Config"]["Labels"][LABEL].is_null() {
+        return Err(io::Error::other(format!(
+            "container `{name}` exists without Kiri's `{LABEL}` label; remove or rename it first"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies ownership of an existing named volume or creates it with Kiri's
+/// labels. Never adopts an existing unlabelled volume.
+pub(crate) fn ensure_k8s_volume_with(
+    name: &str,
+    create_body: &serde_json::Value,
+    mut request: impl FnMut(&str, &str, Option<&serde_json::Value>) -> io::Result<client::Response>,
+) -> io::Result<()> {
+    let r = request("GET", &format!("/volumes/{name}"), None)?;
+    if r.ok() {
+        if r.json()["Labels"][LABEL].is_null() {
+            return Err(io::Error::other(format!(
+                "volume `{name}` exists without Kiri's `{LABEL}` label; remove or rename it first"
+            )));
+        }
+        return Ok(());
+    }
+    if r.status != 404 {
+        return Err(io::Error::other(format!("volume {name}: {}", r.error())));
+    }
+    ok(request("POST", "/volumes/create", Some(create_body)))?;
+    Ok(())
+}
+
+fn ensure_k8s_volume(name: &str, create_body: &serde_json::Value) -> io::Result<()> {
+    ensure_k8s_volume_with(name, create_body, client::request)
+}
+
+/// Removes a Kiri-owned volume after verifying its `dev.kiri.k8s` label,
+/// ignoring 404 and propagating any inspect/delete failure or ownership error.
+pub(crate) fn delete_owned_volume_with(
+    name: &str,
+    mut request: impl FnMut(&str, &str) -> io::Result<client::Response>,
+) -> io::Result<()> {
+    let r = request("GET", &format!("/volumes/{name}"))?;
+    if r.status == 404 {
+        return Ok(());
+    }
+    if !r.ok() {
+        return Err(io::Error::other(format!("volume {name}: {}", r.error())));
+    }
+    if r.json()["Labels"][LABEL].is_null() {
+        return Err(io::Error::other(format!(
+            "refusing to delete volume `{name}` without Kiri's `{LABEL}` label"
+        )));
+    }
+    let del = request("DELETE", &format!("/volumes/{name}?force=1"))?;
+    if !del.ok() && del.status != 404 {
+        return Err(io::Error::other(format!("volume {name} was not deleted: {}", del.error())));
+    }
+    Ok(())
+}
+
+fn wait_for_node_ready(container: &str, k8s_node_name: Option<&str>, initial_restarts: Option<u64>) -> io::Result<()> {
+    let tail_logs = |tty: bool| {
+        client::request(
+            "GET",
+            &format!("/containers/{container}/logs?stdout=1&stderr=1&tail={CRASH_LOG_LINES}"),
+            None,
+        )
+        .ok()
+        .filter(|r| r.ok())
+        .map(|r| decode_log_lines(&r.body, tty, CRASH_LOG_LINES))
+        .unwrap_or_default()
+    };
+    wait_for_container_ready_with(
+        container,
+        initial_restarts,
+        Duration::from_secs(180),
+        Duration::from_secs(1),
+        || client::get(&format!("/containers/{container}/json")),
+        || match k8s_node_name {
+            Some(node_name) => {
+                let query = r#"jsonpath={.status.conditions[?(@.type=="Ready")].status}"#;
+                matches!(
+                    client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "get", "node", node_name, "-o", query]),
+                    Ok((0, out)) if k8s_nodes::node_condition_ready(&out)
+                )
+            }
+            None => {
+                let query = r#"jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}"#;
+                matches!(
+                    client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "get", "nodes", "-o", query]),
+                    Ok((0, out)) if k8s_nodes::any_node_ready(&out)
+                )
+            }
+        },
+        tail_logs,
+        || {
+            let _ = client::request("POST", &format!("/containers/{container}/stop"), None);
+        },
+    )
+}
+
+fn delete_worker_password_secret(idx: u8) {
+    let secret = k8s_nodes::node_password_secret(idx);
+    let _ = client::exec(
+        NAME,
+        &["timeout", "-s", "KILL", "20", "kubectl", "-n", "kube-system", "delete", "secret", &secret, "--ignore-not-found"],
+    );
+}
+
+/// Removes stale `kiri-worker-<idx>` Kubernetes `Node` objects and password
+/// secrets left behind after a forced scale-down while the cluster was stopped.
+fn prune_stale_worker_nodes(target_nodes: u8) {
+    let Ok((0, out)) = client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "get", "nodes", "-o", "json"]) else {
+        return;
+    };
+    let Some(at) = out.find("\n{").map(|i| i + 1).or_else(|| out.starts_with('{').then_some(0)) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&out[at..]) else {
+        return;
+    };
+    for idx in k8s_nodes::stale_worker_indices_in_nodes(&parsed, target_nodes) {
+        let whost = k8s_nodes::worker_hostname(idx);
+        let _ = client::exec(
+            NAME,
+            &["timeout", "-s", "KILL", "20", "kubectl", "delete", "node", &whost, "--ignore-not-found"],
+        );
+        delete_worker_password_secret(idx);
+    }
+}
+
+fn ensure_worker(idx: u8, cfg: &Config, zfs: bool, image: &str, recreate_if_stale_running: bool) -> io::Result<()> {
+    let wname = k8s_nodes::worker_name(idx);
+    let whost = k8s_nodes::worker_hostname(idx);
+    let want_made = worker_made_with(cfg, zfs);
+    let existing = inspect_existing_container(&wname)?;
+    let mut need_create = existing.is_none();
+    if let Some(info) = existing {
+        verify_owned_container(&info, &wname)?;
+        let unpinned = image == DEFAULT_IMAGE && !is_pinned_config(info["Image"].as_str());
+        let stale_cfg = info["Config"]["Labels"][CONFIG_LABEL].as_str() != Some(want_made.as_str());
+        let wrong_net = info["HostConfig"]["NetworkMode"].as_str() != Some(NETWORK_NAME);
+        let running = info["State"]["Running"] == true;
+        if unpinned || wrong_net || (stale_cfg && (!running || recreate_if_stale_running)) {
+            let del_path = k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), &wname)
+                .map_err(io::Error::other)?;
+            println!("recreating worker {wname}…");
+            ok(client::request("DELETE", &del_path, None))?;
+            delete_worker_password_secret(idx);
+            need_create = true;
+        }
+    }
+    if need_create {
+        let wvol = k8s_nodes::worker_volume(idx);
+        ensure_k8s_volume(&wvol, &worker_volume_create_body(idx, zfs))?;
+        delete_worker_password_secret(idx);
+        let cmd = k8s_nodes::worker_cmd(idx, &cfg.k3s_args, zfs);
+        let body = json!({
+            "Image": image,
+            "Cmd": cmd,
+            "Hostname": whost,
+            "Labels": {
+                LABEL: "1",
+                ROLE_LABEL: ROLE_WORKER,
+                CONFIG_LABEL: want_made,
+            },
+            "HostConfig": {
+                "Privileged": true,
+                "NetworkMode": NETWORK_NAME,
+                "Tmpfs": {"/run": "", "/var/run": ""},
+                "Binds": worker_binds_for(idx, zfs),
+                "RestartPolicy": {"Name": "unless-stopped"},
+            },
+        });
+        ok(client::request("POST", &format!("/containers/create?name={wname}"), Some(&body)))?;
+        if image == DEFAULT_IMAGE {
+            let created = client::get(&format!("/containers/{wname}/json"))?;
+            if !is_pinned_config(created["Image"].as_str()) {
+                if verify_owned_container(&created, &wname).is_ok()
+                    && let Ok(del_path) = k8s_nodes::container_delete_path_by_id(created["Id"].as_str(), &wname)
+                {
+                    let _ = client::request("DELETE", &del_path, None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing to start privileged {wname}: container image digest {:?} does not match pinned {DEFAULT_IMAGE}", created["Image"].as_str()),
+                ));
+            }
+        }
+    }
+    let started = client::request("POST", &format!("/containers/{wname}/start"), None)?;
+    if !started.ok() && started.status != 304 {
+        return Err(io::Error::other(format!("{wname}: {}", started.error())));
+    }
+    let initial_restarts = client::get(&format!("/containers/{wname}/json"))
+        .ok()
+        .and_then(|v| v["RestartCount"].as_u64());
+    println!("waiting for worker {whost}…");
+    wait_for_node_ready(&wname, Some(&whost), initial_restarts)
+}
+
+/// Atomically preflights every targeted worker BEFORE any drain or deletion:
+/// verifies volume ownership (never deleting an unlabelled volume) and, unless
+/// `force` is set, fails closed if the cluster is stopped, if `kubectl get pv`
+/// fails or returns invalid JSON, or if any targeted worker holds pinned PVs.
+pub(crate) fn preflight_worker_removal_with(
+    remove_workers: &[u8],
+    force: bool,
+    server_running: bool,
+    mut exec_get_pv: impl FnMut() -> io::Result<(i64, String)>,
+    mut request: impl FnMut(&str, &str) -> io::Result<client::Response>,
+) -> io::Result<()> {
+    for &idx in remove_workers {
+        let wvol = k8s_nodes::worker_volume(idx);
+        let r = request("GET", &format!("/volumes/{wvol}"))?;
+        if r.ok() && r.json()["Labels"][LABEL].is_null() {
+            return Err(io::Error::other(format!(
+                "refusing to delete volume `{wvol}` without Kiri's `{LABEL}` label"
+            )));
+        }
+        if !r.ok() && r.status != 404 {
+            return Err(io::Error::other(format!("volume {wvol}: {}", r.error())));
+        }
+    }
+    if force {
+        return Ok(());
+    }
+    if !server_running {
+        return Err(io::Error::other(
+            "cannot verify local PersistentVolumes while Kubernetes is stopped; start the cluster first or pass --force to remove workers anyway",
+        ));
+    }
+    let (code, out) = exec_get_pv().map_err(|e| {
+        io::Error::other(format!(
+            "could not check PersistentVolumes before removing workers (pass --force to remove anyway): {e}"
+        ))
+    })?;
+    if code != 0 {
+        return Err(io::Error::other(format!(
+            "could not check PersistentVolumes before removing workers (pass --force to remove anyway): {}",
+            out.trim().lines().last().unwrap_or("kubectl get pv failed")
+        )));
+    }
+    let at = out.find("\n{").map(|i| i + 1).or_else(|| out.starts_with('{').then_some(0));
+    let Some(parsed) = at.and_then(|i| serde_json::from_str::<serde_json::Value>(&out[i..]).ok()) else {
+        return Err(io::Error::other(
+            "could not parse PersistentVolumes before removing workers (pass --force to remove anyway)",
+        ));
+    };
+    let hits = k8s_nodes::check_pinned_pvs_for_workers(&parsed, remove_workers).map_err(|reason| {
+        io::Error::other(format!(
+            "could not validate PersistentVolumes before removing workers (pass --force to remove anyway): {reason}"
+        ))
+    })?;
+    if !hits.is_empty() {
+        let detail: Vec<String> = hits
+            .into_iter()
+            .map(|(idx, pvs)| format!("{} ({})", k8s_nodes::worker_hostname(idx), pvs.join(", ")))
+            .collect();
+        return Err(io::Error::other(format!(
+            "worker(s) hold local PersistentVolumes: {}; pass --force to delete them with the node(s)",
+            detail.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+fn preflight_worker_removal(remove_workers: &[u8], force: bool, server_running: bool) -> io::Result<()> {
+    preflight_worker_removal_with(
+        remove_workers,
+        force,
+        server_running,
+        || client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "get", "pv", "-o", "json"]),
+        |method, path| client::request(method, path, None),
+    )
+}
+
+pub(crate) fn drain_and_remove_worker_with(
+    idx: u8,
+    delete_path: &str,
+    force: bool,
+    server_running: bool,
+    mut exec: impl FnMut(&[&str]) -> io::Result<(i64, String)>,
+    mut request: impl FnMut(&str, &str) -> io::Result<client::Response>,
+) -> io::Result<()> {
+    let wname = k8s_nodes::worker_name(idx);
+    let whost = k8s_nodes::worker_hostname(idx);
+    if server_running {
+        println!("draining worker {whost}…");
+        let drain = exec(&[
+            "timeout", "-s", "KILL", "70", "kubectl", "drain", &whost,
+            "--ignore-daemonsets", "--delete-emptydir-data", "--force", "--timeout=60s",
+        ]);
+        match drain {
+            Ok((0, _)) => {}
+            Ok((_, out)) if !force => {
+                let _ = exec(&["timeout", "-s", "KILL", "20", "kubectl", "uncordon", &whost]);
+                return Err(io::Error::other(format!(
+                    "could not drain {whost} (pass --force to remove anyway): {}",
+                    out.trim().lines().last().unwrap_or("drain failed")
+                )));
+            }
+            Err(e) if !force => {
+                let _ = exec(&["timeout", "-s", "KILL", "20", "kubectl", "uncordon", &whost]);
+                return Err(io::Error::other(format!("could not drain {whost} (pass --force to remove anyway): {e}")));
+            }
+            _ => {}
+        }
+        let _ = exec(&["timeout", "-s", "KILL", "20", "kubectl", "delete", "node", &whost, "--ignore-not-found"]);
+        let secret = k8s_nodes::node_password_secret(idx);
+        let _ = exec(&["timeout", "-s", "KILL", "20", "kubectl", "-n", "kube-system", "delete", "secret", &secret, "--ignore-not-found"]);
+    }
+    let del_c = request("DELETE", delete_path)?;
+    if !del_c.ok() && del_c.status != 404 {
+        return Err(io::Error::other(format!("worker container {wname} was not deleted: {}", del_c.error())));
+    }
+    delete_owned_volume_with(&k8s_nodes::worker_volume(idx), request)
+}
+
+fn drain_and_remove_worker(idx: u8, delete_path: &str, force: bool, server_running: bool) -> io::Result<()> {
+    drain_and_remove_worker_with(
+        idx,
+        delete_path,
+        force,
+        server_running,
+        |args| client::exec(NAME, args),
+        |m, p| client::request(m, p, None),
+    )
 }
 
 fn exists() -> io::Result<bool> {
@@ -613,10 +1312,11 @@ pub(crate) fn decode_log_lines(body: &[u8], tty: bool, keep: usize) -> Vec<Strin
     all[all.len().saturating_sub(keep)..].to_vec()
 }
 
-/// Formats an immediate startup crash error with the exit code and last log lines.
-pub(crate) fn format_node_crash_error(exit_code: i64, log_lines: &[String]) -> String {
+/// Formats an immediate startup crash error for `container` with its exit code
+/// and last log lines.
+pub(crate) fn format_container_crash_error(container: &str, exit_code: i64, log_lines: &[String]) -> String {
     let base = format!(
-        "the node ({NAME}) exited before becoming ready (exit code {exit_code}); see `docker --context {CONTEXT} logs {NAME}`"
+        "the node ({container}) exited before becoming ready (exit code {exit_code}); see `docker --context {CONTEXT} logs {container}`"
     );
     if log_lines.is_empty() {
         base
@@ -625,9 +1325,10 @@ pub(crate) fn format_node_crash_error(exit_code: i64, log_lines: &[String]) -> S
     }
 }
 
-/// Polls until `check_kubectl_ready` succeeds, failing fast with the container's
-/// last log lines if `inspect` reports that `kiri-k8s` exited or crash-looped.
-pub(crate) fn wait_for_ready_with(
+/// Polls until `check_kubectl_ready` succeeds, failing fast with `container`'s
+/// last log lines if `inspect` reports that it exited or crash-looped.
+pub(crate) fn wait_for_container_ready_with(
+    container: &str,
     initial_restarts: Option<u64>,
     timeout: Duration,
     poll_interval: Duration,
@@ -645,7 +1346,7 @@ pub(crate) fn wait_for_ready_with(
                 let tty = info["Config"]["Tty"].as_bool().unwrap_or(false);
                 let lines = fetch_tail_logs(tty);
                 on_crash();
-                return Err(io::Error::other(format_node_crash_error(code, &lines)));
+                return Err(io::Error::other(format_container_crash_error(container, code, &lines)));
             }
         }
         if check_kubectl_ready() {
@@ -657,89 +1358,137 @@ pub(crate) fn wait_for_ready_with(
                 let tty = info["Config"]["Tty"].as_bool().unwrap_or(false);
                 let lines = fetch_tail_logs(tty);
                 on_crash();
-                return Err(io::Error::other(format_node_crash_error(code, &lines)));
+                return Err(io::Error::other(format_container_crash_error(container, code, &lines)));
             }
         }
         if Instant::now() > deadline {
             return Err(io::Error::other(format!(
-                "the node was not ready after 3 minutes; see `docker --context {CONTEXT} logs {NAME}`"
+                "the node ({container}) was not ready after 3 minutes; see `docker --context {CONTEXT} logs {container}`"
             )));
         }
         std::thread::sleep(poll_interval);
     }
 }
 
-fn node_tail_logs(tty: bool) -> Vec<String> {
-    client::request(
-        "GET",
-        &format!("/containers/{NAME}/logs?stdout=1&stderr=1&tail={CRASH_LOG_LINES}"),
-        None,
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn wait_for_ready_with(
+    initial_restarts: Option<u64>,
+    timeout: Duration,
+    poll_interval: Duration,
+    inspect: impl FnMut() -> io::Result<serde_json::Value>,
+    check_kubectl_ready: impl FnMut() -> bool,
+    fetch_tail_logs: impl FnMut(bool) -> Vec<String>,
+    on_crash: impl FnMut(),
+) -> io::Result<()> {
+    wait_for_container_ready_with(
+        NAME,
+        initial_restarts,
+        timeout,
+        poll_interval,
+        inspect,
+        check_kubectl_ready,
+        fetch_tail_logs,
+        on_crash,
     )
-    .ok()
-    .filter(|r| r.ok())
-    .map(|r| decode_log_lines(&r.body, tty, CRASH_LOG_LINES))
-    .unwrap_or_default()
 }
 
 fn wait_for_ready(initial_restarts: Option<u64>) -> io::Result<()> {
-    wait_for_ready_with(
-        initial_restarts,
-        Duration::from_secs(180),
-        Duration::from_secs(1),
-        || client::get(&format!("/containers/{NAME}/json")),
-        || {
-            matches!(
-                client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "get", "nodes", "--no-headers"]),
-                Ok((0, out)) if out.split_whitespace().nth(1) == Some("Ready")
-            )
-        },
-        node_tail_logs,
-        || {
-            let _ = client::request("POST", &format!("/containers/{NAME}/stop"), None);
-        },
-    )
+    wait_for_node_ready(NAME, None, initial_restarts)
 }
 
-fn start(use_context: bool) -> io::Result<()> {
+fn start(use_context: bool, requested_nodes: Option<u8>) -> io::Result<()> {
+    start_inner(use_context, requested_nodes, false)
+}
+
+fn start_inner(use_context: bool, requested_nodes: Option<u8>, recreate_stale_workers: bool) -> io::Result<()> {
     ensure_daemon()?;
     let t0 = Instant::now();
-    let cfg = config();
+    let path = config_path()?;
+    let live_workers = live_worker_indices()?;
+    let live_total = live_workers.iter().copied().max().unwrap_or(0).saturating_add(1);
+
+    let cfg = if let Some(n) = requested_nodes {
+        if !live_workers.is_empty() && n < live_total {
+            return Err(io::Error::other(format!(
+                "cluster currently has {live_total} nodes; use `kiri k8s set --nodes {n}` to scale down"
+            )));
+        }
+        let mut c = load_config_for_edit(&path)?;
+        let want_opt = (n > 1).then_some(n);
+        if c.nodes != want_opt {
+            c.nodes = want_opt;
+            save_config_to(&path, &c)?;
+        }
+        c
+    } else {
+        let mut c = load_config_from(&path);
+        // `start` never removes existing workers; if live workers exceed the
+        // saved count (for example Windows' two k8s.json copies), raise and persist it
+        // (refusing to overwrite a malformed k8s.json).
+        let plan = k8s_nodes::plan_reconcile(c.node_count(), &live_workers, false);
+        if plan.effective_nodes != c.node_count() {
+            let mut editable = load_config_for_edit(&path)?;
+            editable.nodes = (plan.effective_nodes > 1).then_some(plan.effective_nodes);
+            save_config_to(&path, &editable)?;
+            c = editable;
+        }
+        c
+    };
+
     let zfs = daemon_storage_zfs();
+    let multi = cfg.is_multi_node();
     let want = cfg.api_port();
+    let repo = IMAGE.0;
+    let tag = cfg.version_tag();
+    let image = cfg.image();
+
+    if multi {
+        ensure_k8s_network()?;
+        ensure_k8s_volume(JOIN_VOLUME, &join_volume_create_body())?;
+    }
+
     // A stopped node keeps its port unless something else has taken it since;
     // then it is made again (its state is in the volume) on a free one.
     let mut moved_to = None;
-    if exists()? {
-        let info = client::get(&format!("/containers/{NAME}/json"))?;
-        let image = cfg.image();
+    if let Some(info) = inspect_existing_container(NAME)? {
+        verify_owned_container(&info, NAME)?;
         if image == DEFAULT_IMAGE && !is_pinned_config(info["Image"].as_str()) {
+            let del_path = k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), NAME)
+                .map_err(io::Error::other)?;
             println!("recreating the node from the verified {DEFAULT_IMAGE} image…");
-            ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
+            ok(client::request("DELETE", &del_path, None))?;
         } else {
             let made_label = info["Config"]["Labels"][CONFIG_LABEL].as_str();
             let want_made = made_with_for(&cfg, zfs);
-            if info["State"]["Running"] != true || (zfs && made_label != Some(want_made.as_str())) {
+            let wrong_net = multi && info["HostConfig"]["NetworkMode"].as_str() != Some(NETWORK_NAME);
+            if info["State"]["Running"] != true || wrong_net || (zfs && made_label != Some(want_made.as_str())) {
                 // Settings changed while it was stopped (a node from before the label: its port),
-                // or a ZFS node made without ext4 loopback + kubelet root-dir support.
-                let stale = match made_label {
-                    Some(made) => made != want_made,
-                    None => zfs || bound_port(&info) != Some(want),
-                };
+                // or transitioning 1 <-> multi-node, or a ZFS node made without ext4 loopback.
+                let stale = wrong_net
+                    || match made_label {
+                        Some(made) => made != want_made,
+                        None => zfs || multi || bound_port(&info) != Some(want),
+                    };
                 if stale {
+                    let del_path = k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), NAME)
+                        .map_err(io::Error::other)?;
                     println!("applying the changed settings (the cluster's state is kept)…");
-                    ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
+                    ok(client::request("DELETE", &del_path, None))?;
                 } else if info["State"]["Running"] != true
                     && let Some(held) = bound_port(&info).filter(|&p| !port_free(p, cfg.lan))
                 {
+                    let del_path = k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), NAME)
+                        .map_err(io::Error::other)?;
                     let port = pick_port(want, cfg.lan)?;
                     println!("port {held} is in use now; moving the API server to {port}…");
-                    ok(client::request("DELETE", DELETE_NODE_PATH, None))?;
+                    ok(client::request("DELETE", &del_path, None))?;
                     moved_to = Some(port);
                 }
             }
         }
     }
-    if !exists()? {
+    let mut pulled_image = false;
+    if inspect_existing_container(NAME)?.is_none() {
         let port = match moved_to {
             Some(p) => p,
             None => pick_port(want, cfg.lan)?,
@@ -747,37 +1496,51 @@ fn start(use_context: bool) -> io::Result<()> {
         if port != want {
             println!("port {want} is in use; the API server takes {port}");
         }
-        let repo = IMAGE.0;
-        let tag = cfg.version_tag();
-        let image = cfg.image();
         ensure_k3s_image(repo, tag, &image)?;
+        pulled_image = true;
         ok(client::request("POST", "/volumes/create", Some(&volume_create_body(zfs))))?;
         let cmd = server_cmd_for(&cfg, zfs);
+        let mut host_cfg = json!({
+            "Privileged": true,
+            "Tmpfs": {"/run": "", "/var/run": ""},
+            "Binds": server_binds_for(zfs, multi),
+            "PortBindings": {"6443/tcp": [{"HostIp": if cfg.lan { "0.0.0.0" } else { "127.0.0.1" }, "HostPort": port.to_string()}]},
+            "RestartPolicy": {"Name": "unless-stopped"},
+        });
+        if multi {
+            host_cfg["NetworkMode"] = json!(NETWORK_NAME);
+        }
         let body = json!({
             "Image": image,
             "Cmd": cmd,
-            "Hostname": "kiri",
-            "Labels": {"dev.kiri.k8s": "1", PORT_LABEL: port.to_string(), CONFIG_LABEL: made_with_for(&cfg, zfs)},
-            "ExposedPorts": {"6443/tcp": {}},
-            "HostConfig": {
-                "Privileged": true,
-                "Tmpfs": {"/run": "", "/var/run": ""},
-                "Binds": binds_for(zfs),
-                "PortBindings": {"6443/tcp": [{"HostIp": if cfg.lan { "0.0.0.0" } else { "127.0.0.1" }, "HostPort": port.to_string()}]},
-                "RestartPolicy": {"Name": "unless-stopped"},
+            "Hostname": SERVER_HOSTNAME,
+            "Labels": {
+                LABEL: "1",
+                ROLE_LABEL: ROLE_SERVER,
+                PORT_LABEL: port.to_string(),
+                CONFIG_LABEL: made_with_for(&cfg, zfs),
             },
+            "ExposedPorts": {"6443/tcp": {}},
+            "HostConfig": host_cfg,
         });
         ok(client::request("POST", &format!("/containers/create?name={NAME}"), Some(&body)))?;
         if image == DEFAULT_IMAGE {
             let created = client::get(&format!("/containers/{NAME}/json"))?;
             if !is_pinned_config(created["Image"].as_str()) {
-                let _ = client::request("DELETE", DELETE_NODE_PATH, None);
+                if verify_owned_container(&created, NAME).is_ok()
+                    && let Ok(del_path) = k8s_nodes::container_delete_path_by_id(created["Id"].as_str(), NAME)
+                {
+                    let _ = client::request("DELETE", &del_path, None);
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("refusing to start privileged {NAME}: container image digest {:?} does not match pinned {DEFAULT_IMAGE}", created["Image"].as_str()),
                 ));
             }
         }
+    }
+    if !multi {
+        cleanup_multinode_shared_resources();
     }
     let started = client::request("POST", &format!("/containers/{NAME}/start"), None)?;
     if !started.ok() && started.status != 304 {
@@ -802,15 +1565,26 @@ fn start(use_context: bool) -> io::Result<()> {
     }
     println!("waiting for the node…");
     wait_for_ready(initial_restarts)?;
+    prune_stale_worker_nodes(cfg.node_count());
     if host_names_written {
         if let Err(e) = restart_coredns() {
             println!("pods may not resolve host.docker.internal until CoreDNS restarts: {e}");
         }
     }
+    if multi {
+        if !pulled_image {
+            ensure_k3s_image(repo, tag, &image)?;
+        }
+        write_join_token()?;
+        for idx in k8s_nodes::desired_workers(cfg.node_count()) {
+            ensure_worker(idx, &cfg, zfs, &image, recreate_stale_workers)?;
+        }
+    }
     let port = bound_port(&client::get(&format!("/containers/{NAME}/json"))?).unwrap_or(API_PORT);
     kubeconfig(use_context, port)?;
     let moved = if port != want { format!(" ({want} was in use)") } else { String::new() };
-    println!("Kubernetes is ready in {:.0} s, API on 127.0.0.1:{port}{moved}: kubectl --context {CONTEXT} get nodes", t0.elapsed().as_secs_f64());
+    let nodes_note = if multi { format!(" ({} nodes)", cfg.node_count()) } else { String::new() };
+    println!("Kubernetes is ready in {:.0} s{nodes_note}, API on 127.0.0.1:{port}{moved}: kubectl --context {CONTEXT} get nodes", t0.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -1133,6 +1907,72 @@ pub(crate) fn forget() {
     }
 }
 
+fn collect_node_list(server_info: &serde_json::Value, cfg: &Config) -> Vec<serde_json::Value> {
+    let mut k8s_nodes_map: std::collections::HashMap<String, (bool, String, bool)> = std::collections::HashMap::new();
+    if server_info["State"]["Status"] == "running"
+        && let Ok((0, out)) = client::exec(NAME, &["timeout", "-s", "KILL", "20", "kubectl", "get", "nodes", "-o", "json"])
+        && let Some(at) = out.find("\n{").map(|i| i + 1).or_else(|| out.starts_with('{').then_some(0))
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&out[at..])
+    {
+        for item in parsed["items"].as_array().into_iter().flatten() {
+            let Some(name) = item["metadata"]["name"].as_str() else { continue };
+            let ready = item["status"]["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["type"] == "Ready" && c["status"] == "True");
+            let version = item["status"]["nodeInfo"]["kubeletVersion"].as_str().unwrap_or_default().to_owned();
+            let is_cp = !item["metadata"]["labels"]["node-role.kubernetes.io/control-plane"].is_null()
+                || !item["metadata"]["labels"]["node-role.kubernetes.io/master"].is_null();
+            k8s_nodes_map.insert(name.to_owned(), (ready, version, is_cp));
+        }
+    }
+    let mut list = Vec::new();
+    let srv_state = server_info["State"]["Status"].as_str().unwrap_or("unknown");
+    let (srv_name, srv_ready, srv_ver) = k8s_nodes_map
+        .get(SERVER_HOSTNAME)
+        .map(|(r, v, _)| (SERVER_HOSTNAME.to_owned(), *r, v.clone()))
+        .or_else(|| {
+            k8s_nodes_map
+                .iter()
+                .find(|(_, (_, _, is_cp))| *is_cp)
+                .map(|(name, (r, v, _))| (name.clone(), *r, v.clone()))
+        })
+        .unwrap_or_else(|| (SERVER_HOSTNAME.to_owned(), false, node_version(server_info, cfg).to_owned()));
+    list.push(json!({
+        "name": srv_name,
+        "container": NAME,
+        "role": "control-plane",
+        "state": srv_state,
+        "ready": srv_ready,
+        "version": srv_ver,
+    }));
+    if let Ok(workers) = live_worker_indices() {
+        for idx in workers {
+            let cname = k8s_nodes::worker_name(idx);
+            let hname = k8s_nodes::worker_hostname(idx);
+            let winfo = client::get(&format!("/containers/{cname}/json")).ok();
+            let wstate = winfo
+                .as_ref()
+                .and_then(|v| v["State"]["Status"].as_str())
+                .unwrap_or("unknown");
+            let (wready, wver) = k8s_nodes_map
+                .get(&hname)
+                .map(|(r, v, _)| (*r, v.clone()))
+                .unwrap_or_else(|| (false, cfg.version_tag().to_owned()));
+            list.push(json!({
+                "name": hname,
+                "container": cname,
+                "role": ROLE_WORKER,
+                "state": wstate,
+                "ready": wready,
+                "version": wver,
+            }));
+        }
+    }
+    list
+}
+
 fn status(json: bool) -> io::Result<()> {
     ensure_daemon()?;
     let cfg = config();
@@ -1142,15 +1982,16 @@ fn status(json: bool) -> io::Result<()> {
     }
     let info = client::get(&format!("/containers/{NAME}/json"))?;
     let state = info["State"]["Status"].as_str().unwrap_or("unknown").to_owned();
+    let node_list = collect_node_list(&info, &cfg);
     if json {
         // The context is put right as below, quietly: the line stays JSON.
         if state == "running" {
             let _ = sync(Duration::ZERO);
         }
-        println!("{}", status_json(Some(&info), &cfg));
+        println!("{}", status_json_with_nodes(Some(&info), &cfg, node_list));
         return Ok(());
     }
-    println!("{}", format_status(Some(&info), &cfg));
+    println!("{}", format_status_with_nodes(Some(&info), &cfg, Some(&node_list)));
     if state == "running" {
         // A context missing or out of date (written by an older Kiri, or not at all) is put right.
         if let Err(e) = sync(Duration::ZERO) {
@@ -1163,6 +2004,7 @@ fn status(json: bool) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn delete_engine_state_with(
     mut request: impl FnMut(&str, &str) -> io::Result<client::Response>,
 ) -> io::Result<()> {
@@ -1177,9 +2019,132 @@ pub(crate) fn delete_engine_state_with(
     Ok(())
 }
 
+/// Removes all Kiri-managed Kubernetes resources in dependency order:
+/// labelled workers -> control plane -> labelled `kiri-k8s` network ->
+/// labelled worker state volumes -> `kiri-k8s` state volume -> labelled
+/// `kiri-k8s-join` volume. Unlabelled resources with colliding names are
+/// left untouched, and inspection/deletion errors are propagated.
+pub(crate) fn delete_cluster_state_with(
+    mut request: impl FnMut(&str, &str) -> io::Result<client::Response>,
+) -> io::Result<()> {
+    // 0. Preflight control-plane ownership and container IDs before ANY
+    // destructive requests so an unlabelled `kiri-k8s` container or missing/
+    // malformed ID fails cleanly without touching workers or falling back to
+    // name-based force deletion.
+    let server_resp = request("GET", &format!("/containers/{NAME}/json"))?;
+    let mut server_delete_path: Option<String> = None;
+    if server_resp.ok() {
+        let info = server_resp.json();
+        if info["Config"]["Labels"][LABEL].is_null() {
+            return Err(io::Error::other(format!(
+                "refusing to delete container `{NAME}` without Kiri's `{LABEL}` label; remove or rename it first"
+            )));
+        }
+        server_delete_path = Some(
+            k8s_nodes::container_delete_path_by_id(info["Id"].as_str(), NAME).map_err(io::Error::other)?,
+        );
+    } else if server_resp.status != 404 {
+        return Err(io::Error::other(format!("could not inspect {NAME}: {}", server_resp.error())));
+    }
+    let server_owned = server_delete_path.is_some();
+
+    // 1. Collect and validate all labelled worker container IDs before deleting any.
+    let list = request("GET", "/containers/json?all=1")?;
+    if !list.ok() {
+        return Err(io::Error::other(format!("could not list containers: {}", list.error())));
+    }
+    let mut workers: Vec<(u8, String)> = Vec::new();
+    for c in list.json().as_array().into_iter().flatten() {
+        if c["Labels"][LABEL].is_null() {
+            continue;
+        }
+        for name in c["Names"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            if let Some(idx) = k8s_nodes::worker_index(name) {
+                let wname = k8s_nodes::worker_name(idx);
+                let path = k8s_nodes::container_delete_path_by_id(c["Id"].as_str(), &wname)
+                    .map_err(io::Error::other)?;
+                workers.push((idx, path));
+            }
+        }
+    }
+    workers.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    workers.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    for (idx, path) in workers {
+        let wname = k8s_nodes::worker_name(idx);
+        let del = request("DELETE", &path)?;
+        if !del.ok() && del.status != 404 {
+            return Err(io::Error::other(format!("worker container {wname} was not deleted: {}", del.error())));
+        }
+    }
+
+    // 2. Delete the verified Kiri-owned control plane container by its inspected ID.
+    if let Some(path) = server_delete_path {
+        let del = request("DELETE", &path)?;
+        if !del.ok() && del.status != 404 {
+            return Err(io::Error::other(format!("control plane {NAME} was not deleted: {}", del.error())));
+        }
+    }
+
+    // 3. Delete the dedicated multi-node network if Kiri owns it.
+    let net_resp = request("GET", &format!("/networks/{NETWORK_NAME}"))?;
+    if net_resp.ok() {
+        if !net_resp.json()["Labels"][LABEL].is_null() {
+            let del = request("DELETE", &format!("/networks/{NETWORK_NAME}"))?;
+            if !del.ok() && del.status != 404 {
+                return Err(io::Error::other(format!("Kubernetes network {NETWORK_NAME} was not deleted: {}", del.error())));
+            }
+        }
+    } else if net_resp.status != 404 {
+        return Err(io::Error::other(format!("could not inspect network {NETWORK_NAME}: {}", net_resp.error())));
+    }
+
+    // 4. Delete labelled worker volumes, the control-plane volume, and the join volume.
+    for idx in (1..MAX_NODES).rev() {
+        let vname = k8s_nodes::worker_volume(idx);
+        let r = request("GET", &format!("/volumes/{vname}"))?;
+        if r.ok() {
+            if !r.json()["Labels"][LABEL].is_null() {
+                let del = request("DELETE", &k8s_nodes::worker_volume_delete_path(idx))?;
+                if !del.ok() && del.status != 404 {
+                    return Err(io::Error::other(format!("Kubernetes worker state (volume {vname}) was not deleted: {}", del.error())));
+                }
+            }
+        } else if r.status != 404 {
+            return Err(io::Error::other(format!("could not inspect volume {vname}: {}", r.error())));
+        }
+    }
+    // Delete `kiri-k8s` volume when a Kiri-owned control-plane container existed
+    // (preserving legacy pre-label single-node volumes) or when the volume itself
+    // carries Kiri's `dev.kiri.k8s` label. Leave an unrelated unlabelled volume
+    // untouched when no Kiri control-plane container existed.
+    let vol_resp = request("GET", &format!("/volumes/{VOLUME}"))?;
+    if vol_resp.ok() {
+        if server_owned || !vol_resp.json()["Labels"][LABEL].is_null() {
+            let r = request("DELETE", DELETE_VOLUME_PATH)?;
+            if !r.ok() && r.status != 404 {
+                return Err(io::Error::other(format!("Kubernetes' state (volume {VOLUME}) was not deleted: {}", r.error())));
+            }
+        }
+    } else if vol_resp.status != 404 {
+        return Err(io::Error::other(format!("could not inspect volume {VOLUME}: {}", vol_resp.error())));
+    }
+    let join_resp = request("GET", &format!("/volumes/{JOIN_VOLUME}"))?;
+    if join_resp.ok() {
+        if !join_resp.json()["Labels"][LABEL].is_null() {
+            let del = request("DELETE", &format!("/volumes/{JOIN_VOLUME}?force=1"))?;
+            if !del.ok() && del.status != 404 {
+                return Err(io::Error::other(format!("Kubernetes join volume {JOIN_VOLUME} was not deleted: {}", del.error())));
+            }
+        }
+    } else if join_resp.status != 404 {
+        return Err(io::Error::other(format!("could not inspect volume {JOIN_VOLUME}: {}", join_resp.error())));
+    }
+    Ok(())
+}
+
 fn delete() -> io::Result<()> {
     ensure_daemon()?;
-    delete_engine_state_with(|method, path| client::request(method, path, None))?;
+    delete_cluster_state_with(|method, path| client::request(method, path, None))?;
     let _ = std::fs::remove_file(home()?.join(crate::flavor::STATE.get()).join("kubeconfig"));
     forget();
     println!("Kubernetes deleted, with its state");
@@ -1714,5 +2679,337 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("volume is in use"), "{err}");
+    }
+
+    #[test]
+    fn multi_node_config_compat_cmd_labels_and_delete_order() {
+        let s = |items: &[&str]| items.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+
+        // Old k8s.json without `nodes` loads as 1 node and keeps byte-identical config label.
+        let legacy: super::Config = serde_json::from_str(r#"{"lan":false,"tls_san":[]}"#).unwrap();
+        assert_eq!(legacy.nodes, None);
+        assert_eq!(legacy.node_count(), 1);
+        assert!(!legacy.is_multi_node());
+        assert_eq!(super::made_with(&legacy), super::made_with(&super::Config::default()));
+        assert!(!super::server_cmd(&legacy).contains(&"kiri-k8s".to_owned()));
+
+        // Multi-node adds `--tls-san kiri-k8s` and keeps identical server config label for 2 vs 3 nodes.
+        let mut c2 = super::Config::default();
+        assert!(!super::apply_set_args_with_force(&mut c2, &s(&["--nodes", "2"])).unwrap());
+        assert_eq!(c2.nodes, Some(2));
+        assert!(super::server_cmd(&c2).windows(2).any(|w| w == ["--tls-san", "kiri-k8s"]));
+        let mut c3 = c2.clone();
+        assert!(super::apply_set_args_with_force(&mut c3, &s(&["--nodes=3", "--force"])).unwrap());
+        assert_eq!(super::made_with(&c2), super::made_with(&c3));
+        assert_ne!(super::made_with(&legacy), super::made_with(&c2));
+
+        // Resetting back to 1 node omits `nodes` from serialized k8s.json.
+        super::apply_set_args(&mut c3, &s(&["--nodes", "1"])).unwrap();
+        assert_eq!(c3.nodes, None);
+        assert!(!serde_json::to_string(&c3).unwrap().contains("nodes"));
+
+        // `parse_start_args` handles `--use` and `--nodes` and rejects out-of-range counts.
+        assert_eq!(super::parse_start_args(&s(&["--use", "--nodes", "3"])).unwrap(), (true, Some(3)));
+        assert_eq!(super::parse_start_args(&s(&["--nodes=5"])).unwrap(), (false, Some(5)));
+        assert!(super::parse_start_args(&s(&["--nodes", "6"])).is_err());
+        assert!(super::parse_start_args(&s(&["--nodes", "0"])).is_err());
+
+        // `delete_cluster_state_with` deletes labelled workers -> server -> network -> worker vols -> server vol -> join vol,
+        // and skips unlabelled colliding containers/networks/volumes.
+        let srv_hex = "a".repeat(64);
+        let w1_hex = "b".repeat(64);
+        let w2_hex = "c".repeat(64);
+        let w3_hex = "d".repeat(64);
+        let mut calls: Vec<(String, String)> = Vec::new();
+        super::delete_cluster_state_with(|method, path| {
+            calls.push((method.to_owned(), path.to_owned()));
+            let resp = match (method, path) {
+                ("GET", "/containers/json?all=1") => crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!([
+                        {"Id": w1_hex, "Names": ["/kiri-k8s-worker-1"], "Labels": {"dev.kiri.k8s": "1"}},
+                        {"Id": w2_hex, "Names": ["/kiri-k8s-worker-2"], "Labels": {"dev.kiri.k8s": "1"}},
+                        {"Id": w3_hex, "Names": ["/kiri-k8s-worker-3"], "Labels": {}},
+                    ]))
+                    .unwrap(),
+                },
+                ("GET", "/containers/kiri-k8s/json") => crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({"Id": srv_hex, "Config": {"Labels": {"dev.kiri.k8s": "1"}}})).unwrap(),
+                },
+                ("GET", "/networks/kiri-k8s") => crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({"Labels": {"dev.kiri.k8s": "1"}})).unwrap(),
+                },
+                ("GET", "/volumes/kiri-k8s-worker-2" | "/volumes/kiri-k8s-worker-1" | "/volumes/kiri-k8s" | "/volumes/kiri-k8s-join") => {
+                    crate::client::Response {
+                        status: 200,
+                        body: serde_json::to_vec(&serde_json::json!({"Labels": {"dev.kiri.k8s": "1"}})).unwrap(),
+                    }
+                }
+                ("GET", "/volumes/kiri-k8s-worker-3") => crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({"Labels": {}})).unwrap(),
+                },
+                ("GET", p) if p.starts_with("/volumes/") => crate::client::Response { status: 404, body: Vec::new() },
+                _ => crate::client::Response { status: 204, body: Vec::new() },
+            };
+            Ok(resp)
+        })
+        .unwrap();
+        let deletes: Vec<&str> = calls.iter().filter(|(m, _)| m == "DELETE").map(|(_, p)| p.as_str()).collect();
+        assert_eq!(
+            deletes,
+            vec![
+                format!("/containers/{w2_hex}?force=1&v=1"),
+                format!("/containers/{w1_hex}?force=1&v=1"),
+                format!("/containers/{srv_hex}?force=1&v=1"),
+                "/networks/kiri-k8s".to_owned(),
+                "/volumes/kiri-k8s-worker-2?force=1".to_owned(),
+                "/volumes/kiri-k8s-worker-1?force=1".to_owned(),
+                "/volumes/kiri-k8s?force=1".to_owned(),
+                "/volumes/kiri-k8s-join?force=1".to_owned(),
+            ]
+        );
+
+        // Unrelated `set` flags must report `nodes_explicit = false` so live workers are never removed.
+        let mut c_lan = super::Config::default();
+        let f_lan = super::apply_set_args_with_flags(&mut c_lan, &s(&["--lan", "on"])).unwrap();
+        assert!(!f_lan.nodes_explicit && !f_lan.force);
+        let plan_keep = crate::k8s_nodes::plan_reconcile(c_lan.node_count(), &[1, 2], f_lan.nodes_explicit);
+        assert!(plan_keep.remove_workers.is_empty());
+        assert_eq!(plan_keep.effective_nodes, 3);
+
+        // Explicit `--nodes` sets `nodes_explicit = true`.
+        let mut c_down = super::Config::default();
+        let f_down = super::apply_set_args_with_flags(&mut c_down, &s(&["--nodes", "1"])).unwrap();
+        assert!(f_down.nodes_explicit && !f_down.force);
+
+        // Preflight fails closed when cluster is stopped without `--force`.
+        let ok_vol = |_: &str, _: &str| {
+            Ok(crate::client::Response {
+                status: 200,
+                body: br#"{"Labels":{"dev.kiri.k8s":"1"}}"#.to_vec(),
+            })
+        };
+        let stopped_err = super::preflight_worker_removal_with(
+            &[2, 1],
+            false,
+            false,
+            || panic!("must not exec kubectl while stopped"),
+            ok_vol,
+        )
+        .unwrap_err();
+        assert!(stopped_err.to_string().contains("stopped"), "{stopped_err}");
+        // Stopped scale-down succeeds with `--force` (still checking volume labels).
+        super::preflight_worker_removal_with(&[2, 1], true, false, || panic!("no exec"), ok_vol).unwrap();
+
+        // Preflight fails closed when `kubectl get pv` fails or returns bad JSON without `--force`.
+        let exec_err = super::preflight_worker_removal_with(
+            &[2, 1],
+            false,
+            true,
+            || Ok((137, "Killed".into())),
+            ok_vol,
+        )
+        .unwrap_err();
+        assert!(exec_err.to_string().contains("PersistentVolumes"), "{exec_err}");
+
+        // Atomic preflight: PV pinned on worker-1 refuses entire 3 -> 1 removal BEFORE any worker is touched.
+        let pv_on_w1 = serde_json::json!({"items": [{
+            "metadata": {"name": "pvc-w1"},
+            "spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [{
+                "matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": ["kiri-worker-1"]}]
+            }]}}}
+        }]});
+        let pv_err = super::preflight_worker_removal_with(
+            &[2, 1],
+            false,
+            true,
+            || Ok((0, pv_on_w1.to_string())),
+            ok_vol,
+        )
+        .unwrap_err();
+        assert!(pv_err.to_string().contains("kiri-worker-1") && pv_err.to_string().contains("pvc-w1"), "{pv_err}");
+
+        // Unlabelled worker volume is refused on BOTH adopt (`ensure_k8s_volume_with`) and delete (`preflight` / `delete_owned_volume_with`).
+        let unlabelled_vol = |_: &str, _: &str| {
+            Ok(crate::client::Response { status: 200, body: br#"{"Labels":{}}"#.to_vec() })
+        };
+        assert!(super::preflight_worker_removal_with(&[1], true, false, || Ok((0, "{}".into())), unlabelled_vol).is_err());
+        assert!(super::delete_owned_volume_with("kiri-k8s-worker-1", unlabelled_vol).is_err());
+        assert!(
+            super::ensure_k8s_volume_with("kiri-k8s-worker-1", &serde_json::json!({}), |_, _, _| {
+                Ok(crate::client::Response { status: 200, body: br#"{"Labels":{}}"#.to_vec() })
+            })
+            .is_err()
+        );
+
+        // Preflight fails closed when `kubectl get pv` returns `{}` or `{"items":null}`.
+        for bad in ["{}", r#"{"items":null}"#] {
+            let err = super::preflight_worker_removal_with(&[1], false, true, || Ok((0, bad.into())), ok_vol).unwrap_err();
+            assert!(err.to_string().contains("items"), "{bad}: {err}");
+        }
+
+        // Unlabelled `kiri-k8s` server container refuses deletion BEFORE deleting any labelled workers or volume.
+        let mut unlab_deletes = Vec::new();
+        let unlab_err = super::delete_cluster_state_with(|method, path| {
+            if method == "DELETE" {
+                unlab_deletes.push(path.to_owned());
+                return Ok(crate::client::Response { status: 204, body: Vec::new() });
+            }
+            match path {
+                "/containers/json?all=1" => Ok(crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!([
+                        {"Names": ["/kiri-k8s-worker-1"], "Labels": {"dev.kiri.k8s": "1"}},
+                    ]))
+                    .unwrap(),
+                }),
+                "/containers/kiri-k8s/json" => Ok(crate::client::Response {
+                    status: 200,
+                    body: br#"{"Config":{"Labels":{}}}"#.to_vec(),
+                }),
+                _ => Ok(crate::client::Response { status: 404, body: Vec::new() }),
+            }
+        })
+        .unwrap_err();
+        assert!(unlab_err.to_string().contains("dev.kiri.k8s"), "{unlab_err}");
+        assert!(unlab_deletes.is_empty(), "unlabelled kiri-k8s must not delete workers, server, or volume: {unlab_deletes:?}");
+
+        // Absent server container + unrelated unlabelled `kiri-k8s` volume leaves that volume untouched.
+        let mut absent_deletes = Vec::new();
+        super::delete_cluster_state_with(|method, path| {
+            if method == "DELETE" {
+                absent_deletes.push(path.to_owned());
+                return Ok(crate::client::Response { status: 204, body: Vec::new() });
+            }
+            match path {
+                "/containers/json?all=1" => Ok(crate::client::Response { status: 200, body: b"[]".to_vec() }),
+                "/volumes/kiri-k8s" => Ok(crate::client::Response { status: 200, body: br#"{"Labels":{}}"#.to_vec() }),
+                _ => Ok(crate::client::Response { status: 404, body: Vec::new() }),
+            }
+        })
+        .unwrap();
+        assert!(absent_deletes.is_empty(), "unrelated unlabelled kiri-k8s volume must not be deleted: {absent_deletes:?}");
+
+        // HTTP 500 during server inspect aborts delete instead of deleting server/volume.
+        let err500 = super::delete_cluster_state_with(|_, path| match path {
+            "/containers/json?all=1" => Ok(crate::client::Response { status: 200, body: b"[]".to_vec() }),
+            "/containers/kiri-k8s/json" => Ok(crate::client::Response { status: 500, body: br#"{"message":"boom"}"#.to_vec() }),
+            _ => panic!("must not continue after 500 inspect: {path}"),
+        })
+        .unwrap_err();
+        assert!(err500.to_string().contains("boom"), "{err500}");
+
+        // Deletion pins the inspected 64-hex container IDs so a mid-delete replacement
+        // named `kiri-k8s` can never be deleted by name without ownership verification.
+        let mut pinned_deletes = Vec::new();
+        super::delete_cluster_state_with(|method, path| {
+            if method == "DELETE" {
+                pinned_deletes.push(path.to_owned());
+                return Ok(crate::client::Response { status: 204, body: Vec::new() });
+            }
+            match path {
+                "/containers/kiri-k8s/json" => Ok(crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({"Id": srv_hex, "Config": {"Labels": {"dev.kiri.k8s": "1"}}})).unwrap(),
+                }),
+                "/containers/json?all=1" => Ok(crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!([
+                        {"Id": w1_hex, "Names": ["/kiri-k8s-worker-1"], "Labels": {"dev.kiri.k8s": "1"}},
+                    ]))
+                    .unwrap(),
+                }),
+                _ => Ok(crate::client::Response { status: 404, body: Vec::new() }),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            pinned_deletes,
+            vec![format!("/containers/{w1_hex}?force=1&v=1"), format!("/containers/{srv_hex}?force=1&v=1")]
+        );
+
+        // Missing, name-like, short-prefix, or malformed server/worker container IDs fail closed BEFORE any DELETE.
+        for bad_srv in [
+            r#"{"Config":{"Labels":{"dev.kiri.k8s":"1"}}}"#,
+            r#"{"Id":"","Config":{"Labels":{"dev.kiri.k8s":"1"}}}"#,
+            r#"{"Id":"kiri-k8s","Config":{"Labels":{"dev.kiri.k8s":"1"}}}"#,
+            r#"{"Id":"abc123","Config":{"Labels":{"dev.kiri.k8s":"1"}}}"#,
+            r#"{"Id":"../escape","Config":{"Labels":{"dev.kiri.k8s":"1"}}}"#,
+        ] {
+            let mut bad_deletes = Vec::new();
+            let err = super::delete_cluster_state_with(|method, path| {
+                if method == "DELETE" {
+                    bad_deletes.push(path.to_owned());
+                }
+                match path {
+                    "/containers/kiri-k8s/json" => Ok(crate::client::Response { status: 200, body: bad_srv.as_bytes().to_vec() }),
+                    _ => Ok(crate::client::Response { status: 404, body: Vec::new() }),
+                }
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("Id"), "{bad_srv}: {err}");
+            assert!(bad_deletes.is_empty(), "{bad_deletes:?}");
+        }
+        let mut bad_w_deletes = Vec::new();
+        let bad_w_err = super::delete_cluster_state_with(|method, path| {
+            if method == "DELETE" {
+                bad_w_deletes.push(path.to_owned());
+            }
+            match path {
+                "/containers/kiri-k8s/json" => Ok(crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({"Id": srv_hex, "Config": {"Labels": {"dev.kiri.k8s": "1"}}})).unwrap(),
+                }),
+                "/containers/json?all=1" => Ok(crate::client::Response {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!([
+                        {"Id": w2_hex, "Names": ["/kiri-k8s-worker-2"], "Labels": {"dev.kiri.k8s": "1"}},
+                        {"Id": "kiri-k8s-worker-1", "Names": ["/kiri-k8s-worker-1"], "Labels": {"dev.kiri.k8s": "1"}},
+                    ]))
+                    .unwrap(),
+                }),
+                _ => Ok(crate::client::Response { status: 404, body: Vec::new() }),
+            }
+        })
+        .unwrap_err();
+        assert!(bad_w_err.to_string().contains("Id"), "{bad_w_err}");
+        assert!(bad_w_deletes.is_empty(), "malformed worker Id must fail before any DELETE: {bad_w_deletes:?}");
+
+        // Scale-down worker removal (`drain_and_remove_worker_with`) deletes ONLY the
+        // pinned 64-hex container ID, never by name, even if a replacement takes the name mid-drain.
+        let mut scale_deletes = Vec::new();
+        let w1_del_path = format!("/containers/{w1_hex}?force=1&v=1");
+        super::drain_and_remove_worker_with(
+            1,
+            &w1_del_path,
+            false,
+            true,
+            |_| Ok((0, String::new())),
+            |method, path| {
+                if method == "DELETE" {
+                    scale_deletes.push(path.to_owned());
+                    return Ok(crate::client::Response { status: 204, body: Vec::new() });
+                }
+                if path == "/volumes/kiri-k8s-worker-1" {
+                    return Ok(crate::client::Response {
+                        status: 200,
+                        body: br#"{"Labels":{"dev.kiri.k8s":"1"}}"#.to_vec(),
+                    });
+                }
+                Ok(crate::client::Response { status: 404, body: Vec::new() })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            scale_deletes,
+            vec![w1_del_path, "/volumes/kiri-k8s-worker-1?force=1".to_owned()]
+        );
+
+        // Worker crash error names the failing worker container, not `kiri-k8s`.
+        let werr = super::format_container_crash_error("kiri-k8s-worker-2", 1, &["boom".into()]);
+        assert!(werr.contains("kiri-k8s-worker-2") && !werr.contains("logs kiri-k8s`"), "{werr}");
     }
 }
