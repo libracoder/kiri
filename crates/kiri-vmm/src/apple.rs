@@ -15,7 +15,7 @@ use std::sync::{Arc, RwLock, TryLockError, Weak, atomic::{AtomicBool, AtomicU8, 
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::runtime::Bool;
@@ -386,7 +386,7 @@ impl VzVm {
     }
 
     fn start_once(cfg: Config) -> io::Result<VzVm> {
-        let queue = DispatchQueue::new("dev.kiri.vm", DispatchQueueAttr::SERIAL);
+        let queue = vm_dispatch_queue();
         let (tx, events) = mpsc::channel();
         let (started_tx, started_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let stop_reason = Arc::new(std::sync::Mutex::new(None));
@@ -711,14 +711,8 @@ impl Connector {
             Ok(Err(e)) => return Err(io::Error::new(io::ErrorKind::ConnectionRefused, e)),
             Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "vsock connect timed out")),
         };
-        // SAFETY: the connection owns a valid descriptor while it is alive;
-        // the duplicate is ours, close-on-exec, and independent of it.
-        let fd = unsafe { libc::fcntl(conn.0.fileDescriptor(), libc::F_DUPFD_CLOEXEC, 0) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fd` is a fresh descriptor that nothing else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: the connection owns a valid descriptor while it is alive.
+        let fd = dup_vsock_fd(unsafe { conn.0.fileDescriptor() })?;
         Ok(VsockStream { fd, vz: Some((conn, owner.queue.clone())), place: None })
     }
 }
@@ -734,6 +728,46 @@ impl Drop for VzVm {
             self.queue.exec_sync(move || drop(inner));
         }
     }
+}
+
+/// Target socket buffer size for `VZVirtioSocketConnection` descriptors on
+/// macOS, matching HVF's `SOCKETPAIR_BUF` (512 KiB, falling back to 256 KiB if
+/// the host kernel rejects the larger size). macOS leaves `AF_UNIX` stream
+/// sockets at 8 KiB by default, which limits host-to-guest VZ vsock streams
+/// such as `host.docker.internal` responses and `docker exec -i` stdin.
+const VZ_VSOCK_BUFS: [libc::c_int; 2] = [512 * 1024, 256 * 1024];
+
+fn vm_dispatch_queue() -> DispatchRetained<DispatchQueue> {
+    let attr = DispatchQueueAttr::with_qos_class(
+        DispatchQueueAttr::SERIAL,
+        DispatchQoS::UserInitiated,
+        0,
+    );
+    DispatchQueue::new("dev.kiri.vm", Some(&attr))
+}
+
+fn dup_vsock_fd(raw_fd: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: `raw_fd` is a live descriptor owned by `VZVirtioSocketConnection`.
+    let fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh close-on-exec descriptor that nothing else owns.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let one: libc::c_int = 1;
+    let int_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: best-effort socket tuning on the freshly duplicated socket fd.
+    unsafe {
+        let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&one as *const libc::c_int).cast(), int_len);
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            for sz in VZ_VSOCK_BUFS {
+                if libc::setsockopt(fd, libc::SOL_SOCKET, opt, (&sz as *const libc::c_int).cast(), int_len) == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(owned)
 }
 
 fn describe(e: &NSError) -> String {
@@ -1228,12 +1262,9 @@ define_class!(
                 return Bool::NO;
             };
             // SAFETY: the connection owns a valid descriptor while it is alive.
-            let fd = unsafe { libc::fcntl(conn.fileDescriptor(), libc::F_DUPFD_CLOEXEC, 0) };
-            if fd < 0 {
+            let Ok(fd) = dup_vsock_fd(unsafe { conn.fileDescriptor() }) else {
                 return Bool::NO;
-            }
-            // SAFETY: `fd` is a fresh descriptor that nothing else owns.
-            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            };
             let stream = VsockStream { fd, vz: Some((OnQueue(conn.retain()), self.ivars().queue.clone())), place: Some(place) };
             (self.ivars().handler)(stream);
             Bool::YES
@@ -1289,14 +1320,10 @@ impl ListenerDelegate {
             if !connections.is_empty() {
                 return false;
             }
-            // SAFETY: the connection owns a valid descriptor while it is alive;
-            // the duplicate gives the caller its own close-on-exec reference.
-            let fd = unsafe { libc::fcntl(conn.fileDescriptor(), libc::F_DUPFD_CLOEXEC, 0) };
-            if fd < 0 {
+            // SAFETY: the connection owns a valid descriptor while it is alive.
+            let Ok(owned) = dup_vsock_fd(unsafe { conn.fileDescriptor() }) else {
                 return false;
-            }
-            // SAFETY: `fd` is a fresh descriptor that nothing else owns.
-            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            };
             connections.push(conn.retain());
             self.ivars().events.send(Event::GuestConnected(owned)).is_ok()
         }
@@ -1396,5 +1423,54 @@ mod tests {
         // Nested virtualization reason follows explicit HVF state.
         assert!(nested_virtualization_reason_for(true).contains("Hypervisor.framework"));
         assert!(nested_virtualization_reason_for(false).contains("Apple M3"));
+    }
+
+    #[test]
+    fn vz_vsock_fd_raises_socket_buffers_and_sets_nosigpipe() {
+        use std::os::fd::AsRawFd;
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` has room for 2 file descriptors.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        // SAFETY: socketpair succeeded.
+        let (a, _b) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let dup = dup_vsock_fd(a.as_raw_fd()).unwrap();
+        let getsock = |opt: libc::c_int| -> libc::c_int {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: valid owned socket descriptor and out-buffer.
+            let rc = unsafe { libc::getsockopt(dup.as_raw_fd(), libc::SOL_SOCKET, opt, (&mut val as *mut libc::c_int).cast(), &mut len) };
+            assert_eq!(rc, 0);
+            val
+        };
+        let mut probe_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let preferred = VZ_VSOCK_BUFS[0];
+        let mut expected_min = VZ_VSOCK_BUFS[1];
+        // SAFETY: probe whether this macOS kernel accepts the preferred 512 KiB size.
+        if unsafe { libc::setsockopt(_b.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&preferred as *const libc::c_int).cast(), probe_len) } == 0 {
+            let mut got: libc::c_int = 0;
+            // SAFETY: valid owned socket descriptor and out-buffer.
+            if unsafe { libc::getsockopt(_b.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&mut got as *mut libc::c_int).cast(), &mut probe_len) } == 0 && got >= preferred {
+                expected_min = preferred;
+            }
+        }
+        assert!(getsock(libc::SO_SNDBUF) >= expected_min, "SO_SNDBUF was {} (expected >= {expected_min})", getsock(libc::SO_SNDBUF));
+        assert!(getsock(libc::SO_RCVBUF) >= expected_min, "SO_RCVBUF was {} (expected >= {expected_min})", getsock(libc::SO_RCVBUF));
+        assert_ne!(getsock(libc::SO_NOSIGPIPE), 0, "SO_NOSIGPIPE must be set");
+    }
+
+    #[test]
+    fn vz_vm_dispatch_queue_uses_user_initiated_qos() {
+        let q = vm_dispatch_queue();
+        // SAFETY: passing null for the optional relative-priority out pointer.
+        assert_eq!(unsafe { q.qos_class(std::ptr::null_mut()) }, DispatchQoS::UserInitiated);
+        let (tx, rx) = mpsc::sync_channel(1);
+        q.exec_async(move || {
+            let _ = tx.send(crate::qos::class_here());
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(crate::qos::FAST),
+            "VM dispatch queue must dispatch callbacks at USER_INITIATED QoS"
+        );
     }
 }

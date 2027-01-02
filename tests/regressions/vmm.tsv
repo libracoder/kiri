@@ -3,6 +3,8 @@
 crates/kiri-vmm/src/apple.rs::guest_connections_are_capped_per_port_and_in_all	#1564	Virtualization.framework guest vsock connections had no limit, so guest root could use up the daemon's descriptors
 crates/kiri-vmm/src/apple.rs::hvf_backend_helpers_report_consistent_capabilities	#1439	rosetta_installed() returned true under HVF, breaking BuildKit qemu-x86_64 and causing amd64 exec format errors
 crates/kiri-vmm/src/apple.rs::hvf_preference_honors_env_over_config	#1439	HVF VMM preference must honor KIRI_VMM env override over vm.json vmm configuration in both directions
+crates/kiri-vmm/src/apple.rs::vz_vm_dispatch_queue_uses_user_initiated_qos	#1774	Virtualization.framework VM dispatch queue ran at default QoS instead of USER_INITIATED, delaying vsock callbacks under host contention
+crates/kiri-vmm/src/apple.rs::vz_vsock_fd_raises_socket_buffers_and_sets_nosigpipe	#1774	Virtualization.framework vsock sockets stayed at macOS's 8 KiB AF_UNIX default instead of 512 KiB with SO_NOSIGPIPE, limiting host-to-guest VZ vsock throughput
 crates/kiri-vmm/src/hvf/blk.rs::virtio_blk_coalesced_multi_descriptor_write_and_read_roundtrip	#1652	HVF VirtioBlk issued one pread or pwrite syscall per 4 KiB descriptor instead of coalescing multi-descriptor requests up to 1 MiB
 crates/kiri-vmm/src/hvf/blk.rs::virtio_blk_discard_validates_bounds_and_handles_split_descriptors	#1439	HVF VirtioBlk discard skipped capacity bounds checks and failed to decode 16-byte segments split across descriptors
 crates/kiri-vmm/src/hvf/blk.rs::virtio_blk_rejects_oversized_requests_without_allocating	#1439	GHSA-gwx9-57fp-w9m9: HVF virtio-blk allocated per-descriptor buffers bounded only by disk capacity instead of capping and chunking requests
