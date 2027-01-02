@@ -11651,11 +11651,15 @@ impl Engine {
         *stopping = stopping.wrapping_add(1);
         self.thaw_for_signal(&id);
         let cancelled = by_user && self.mark_stopped(&id);
-        if !self.is_running(&id) {
+        // The run this stop signals, read in one look with its status: its
+        // exit (or removal) ends the wait, and only it gets the SIGKILL. Read
+        // any later, an exit in between would already be counted, and a
+        // start that follows would look like the same run.
+        let Some(run) = self.lock().containers.get(&id).filter(|c| c.status == Status::Running).map(|c| c.exits) else {
             // A start this stop ended is something it stopped: 204, not
             // "already stopped" (304).
             return Ok(cancelled || ended_start);
-        }
+        };
         self.note_stopping_op(&[id.as_str()]);
         self.emit_container("kill", &id, &[("signal", (libc::SIGTERM).to_string())]);
         let sig = self.lock().containers.get(&id).and_then(|c| c.spec.stop_signal).unwrap_or(libc::SIGTERM as u32);
@@ -11665,22 +11669,37 @@ impl Engine {
             self.clear_stopping_op(&id);
             return Err(e.into());
         }
+        let same_run = |st: &State| st.containers.get(&id).is_some_and(|c| c.status == Status::Running && c.exits == run);
+        // Like Docker, the grace period is waited out without the
+        // container's lock: a `kill` or `rm -f` sent meanwhile acts at once
+        // instead of queueing behind this stop (#1719).
+        drop(stopping);
         let deadline = std::time::Instant::now() + timeout;
         let mut st = self.lock();
-        while st.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
+        while same_run(&st) {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 drop(st);
-                // Never boots a VM: a lost one has already ended it.
-                if let Some(vm) = self.awake_container_link(&id) {
-                    vm.kill(&id, libc::SIGKILL as u32)?;
+                {
+                    // Taken again for the SIGKILL, as `kill` takes it: no
+                    // start can begin a new run between the check and it.
+                    let _killing = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                    if !same_run(&self.lock()) {
+                        drop(_killing);
+                        self.emit_container("stop", &id, &[]);
+                        return Ok(true);
+                    }
+                    // Never boots a VM: a lost one has already ended it.
+                    if let Some(vm) = self.awake_container_link(&id) {
+                        vm.kill(&id, libc::SIGKILL as u32)?;
+                    }
                 }
                 // Docker's stop response means the process has exited, even
                 // with t=0. Wait for its exit (or auto-removal) to be recorded,
                 // as long as `kill` does: the exit may never be reported.
                 let killed = std::time::Instant::now() + Duration::from_secs(10);
                 let mut exited = self.lock();
-                while exited.containers.get(&id).is_some_and(|c| c.status == Status::Running) {
+                while same_run(&exited) {
                     let left = killed.saturating_duration_since(std::time::Instant::now());
                     if left.is_zero() {
                         return Err(Error::Io(io::Error::other(format!("cannot stop container: {}: it did not exit after SIGKILL", &id[..12]))));
@@ -14807,6 +14826,84 @@ mod vm_recovery_tests {
                 _ => assert_eq!(st.containers[&id].status, Status::Exited, "{op}: no longer running"),
             }
         }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stop waiting out its grace period does not hold the container's
+    /// lifecycle lock (#1719): a `kill` or `rm -f` sent meanwhile acts at
+    /// once, and the stop answers as soon as that ends the process. Before,
+    /// both waited for the whole grace period. The process is modelled: it
+    /// ignores SIGTERM and exits on the SIGKILL that `kill` sends.
+    #[test]
+    fn kill_during_a_pending_stop_acts_at_once() {
+        let dir = std::env::temp_dir().join(format!("kiri-kill-during-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
+        // No real VM: the thread below stands in for the guest.
+        engine.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        let image = Image { mirror: None,
+            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
+            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
+        };
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sh", "-c", "trap '' TERM; sleep 600"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+        })).unwrap();
+        let id = engine.create(Some("ignores-term".into()), spec, &image).unwrap();
+        {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Running;
+            c.pid = 42;
+        }
+        let (_, events) = engine.subscribe();
+        let process = {
+            let (engine, id) = (engine.clone(), id.clone());
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                loop {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    let e = events.recv_timeout(left).expect("no SIGKILL reached the process");
+                    if e["Actor"]["ID"] == id.as_str() && e["Action"] == "kill" && e["Actor"]["Attributes"]["signal"] == (libc::SIGKILL).to_string() {
+                        break;
+                    }
+                }
+                let mut st = engine.lock();
+                let c = st.containers.get_mut(&id).unwrap();
+                c.status = Status::Exited;
+                c.exit_code = 137;
+                c.exits += 1;
+                drop(st);
+                engine.changed.notify_all();
+            })
+        };
+        let grace = Duration::from_secs(10);
+        let t = std::time::Instant::now();
+        let stop = {
+            let (engine, id) = (engine.clone(), id.clone());
+            std::thread::spawn(move || {
+                let r = engine.stop(&id, grace).map_err(|e| format!("{e:?}"));
+                (r, std::time::Instant::now())
+            })
+        };
+        // The stop has sent its signal and is waiting.
+        while !engine.with(&id, |c| c.stopped_by_user).unwrap() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(engine.lifecycle(&id).unwrap().try_lock().is_ok(), "a pending stop must not hold the lifecycle lock");
+        let killing = std::time::Instant::now();
+        engine.kill(&id, libc::SIGKILL as u32).unwrap();
+        let killed = killing.elapsed();
+        let (stopped, stop_answered) = stop.join().unwrap();
+        process.join().unwrap();
+        assert!(killed < Duration::from_secs(2), "kill waited behind the pending stop: {killed:?}");
+        assert_eq!(stopped, Ok(true));
+        assert!(stop_answered - t < grace / 2, "the stop answers once the kill ends the process: {:?}", stop_answered - t);
+        assert_eq!(engine.with(&id, |c| (c.status, c.exit_code)).unwrap(), (Status::Exited, 137));
+        // And `rm -f` of the stopped container goes through, as after any stop.
+        engine.remove(&id, true, false).unwrap();
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
