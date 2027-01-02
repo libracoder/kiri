@@ -13,6 +13,9 @@ export class Host {
   #out;
   #seq = 0;
   #queued = [];
+  #pending = new Map();
+  #reading = null;
+  #closed = false;
 
   constructor(input = process.stdin, output = process.stdout) {
     const rl = readline.createInterface({ input, crlfDelay: Infinity });
@@ -28,24 +31,44 @@ export class Host {
     return this.#queued.shift();
   }
 
-  async _nextLine() {
-    return this.#iter.next();
+  get _closed() {
+    return this.#closed;
+  }
+
+  // Reads and routes one line. Concurrent callers share the one read, so no
+  // reply is taken by a call it was not for.
+  _read() {
+    this.#reading ??= this.#iter.next().then((next) => {
+      this.#reading = null;
+      if (next.done) {
+        this.#closed = true;
+        return;
+      }
+      let msg;
+      try { msg = JSON.parse(next.value); } catch { return; }
+      const waiting = this.#pending.get(msg?.call);
+      if (waiting) {
+        this.#pending.delete(msg.call);
+        waiting(msg);
+      } else if (typeof msg?.job === "string") {
+        this.#queued.push(msg);
+      }
+    });
+    return this.#reading;
   }
 
   async call(op, args = {}) {
     const id = `c${++this.#seq}`;
+    let reply;
+    this.#pending.set(id, (msg) => { reply = msg; });
     this._send({ call: id, op, args });
-    while (true) {
-      const next = await this.#iter.next();
-      if (next.done) throw new Error("Kiri daemon closed stdin");
-      const msg = JSON.parse(next.value);
-      if (msg.call === id) {
-        if (typeof msg.refused === "string") throw new RefusedError(msg.refused);
-        if (typeof msg.error === "string") throw new Error(msg.error);
-        return msg.result ?? null;
-      }
-      if (typeof msg.job === "string") this.#queued.push(msg);
+    while (!reply) {
+      if (this.#closed) throw new Error("Kiri daemon closed stdin");
+      await this._read();
     }
+    if (typeof reply.refused === "string") throw new RefusedError(reply.refused);
+    if (typeof reply.error === "string") throw new Error(reply.error);
+    return reply.result ?? null;
   }
 
   setStatus(text, tone = "neutral", lines = [], buttons = []) {
@@ -89,11 +112,8 @@ export async function run(handler, { input = process.stdin, output = process.std
   while (true) {
     let queued;
     while ((queued = host._shiftQueued())) await dispatch(queued);
-    const next = await host._nextLine();
-    if (next.done) break;
-    let msg;
-    try { msg = JSON.parse(next.value); } catch { continue; }
-    if (typeof msg.job === "string") await dispatch(msg);
+    if (host._closed) break;
+    await host._read();
   }
 }
 
