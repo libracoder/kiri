@@ -1477,6 +1477,11 @@ pub fn run(args: &[String]) -> io::Result<()> {
         }
         return Err(io::Error::other(format!("unexpected argument {extra:?}\n{USAGE}")));
     }
+    if matches!(args[0].as_str(), "list" | "ls")
+        && let Some(extra) = args[1..].iter().find(|a| *a != "--json")
+    {
+        return Err(io::Error::other(format!("unexpected argument {extra:?}\n{USAGE}")));
+    }
     if !client::alive() {
         return Err(io::Error::other("kiri daemon is not running: open Kiri.app or run `kiri daemon`"));
     }
@@ -5802,6 +5807,15 @@ mod tests {
         }
         // Invalid flags fail before checking if the daemon is running.
         assert!(run(&s(&["create", "dev", "--disto", "alpine"])).unwrap_err().to_string().contains("unknown option \"--disto\""));
+    }
+
+    #[test]
+    fn list_refuses_arguments_it_does_not_know() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        for (args, extra) in [(&["list", "--jsn"][..], "--jsn"), (&["list", "dev"], "dev"), (&["ls", "--json", "dev"], "dev")] {
+            let e = run(&s(args)).unwrap_err().to_string();
+            assert!(e.starts_with(&format!("unexpected argument {extra:?}")), "{args:?}: {e}");
+        }
     }
 
     #[test]
