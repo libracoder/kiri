@@ -244,35 +244,65 @@ fn millis(t: SystemTime) -> String {
 pub fn write(level: Level, msg: &str, fields: &[(&str, String)]) {
     let time = now();
     let part = part();
-    let with_op;
-    let fields = match op() {
-        Some(op) if !fields.iter().any(|(k, _)| *k == "op") => {
-            with_op = fields.iter().cloned().chain([("op", op)]).collect::<Vec<_>>();
-            &with_op[..]
-        }
-        _ => fields,
-    };
-    let _ = append(part, &json_line(&time, level, part, msg, fields));
-    let mut text = format!("{time} {:<5} {}", level.name().to_ascii_uppercase(), redact::patterns(msg));
-    for (k, v) in fields {
-        let _ = write!(text, " {k}={}", redact::patterns(v));
+    let mirror = ECHO.load(Ordering::Relaxed) >= 0;
+    let (line, text) = event_lines(&time, level, part, msg, fields, op(), mirror);
+    let _ = append(part, &line);
+    if let Some(text) = text {
+        echo(&text);
     }
-    echo(&text);
 }
 
-/// One log line, `time`, `level`, `part`, `msg` then `fields`, in that order.
-pub fn json_line(time: &str, level: Level, part: Part, msg: &str, fields: &[(&str, String)]) -> String {
-    let q = |s: &str| serde_json::Value::from(redact::patterns(s)).to_string();
-    let mut line = format!(r#"{{"time":"{time}","level":"{}","part":"{}","msg":{}"#, level.name(), part.name(), q(msg));
-    if !fields.is_empty() {
+/// Redact each value once, before it goes to either output. Only the JSON
+/// log needs quoting, and only processes that captured stderr need text.
+fn event_lines(
+    time: &str,
+    level: Level,
+    part: Part,
+    msg: &str,
+    fields: &[(&str, String)],
+    scoped_op: Option<String>,
+    mirror: bool,
+) -> (String, Option<String>) {
+    use serde_json::Value;
+
+    let msg = redact::patterns(msg);
+    let mut text = mirror.then(|| format!("{time} {:<5} {msg}", level.name().to_ascii_uppercase()));
+    let mut line = format!(
+        r#"{{"time":"{time}","level":"{}","part":"{}","msg":{}"#,
+        level.name(),
+        part.name(),
+        Value::from(msg)
+    );
+    let op_field = scoped_op
+        .filter(|_| !fields.iter().any(|(k, _)| *k == "op"))
+        .map(|id| ("op", id));
+    if !fields.is_empty() || op_field.is_some() {
         line.push_str(r#","fields":{"#);
-        for (i, (k, v)) in fields.iter().enumerate() {
-            let _ = write!(line, "{}{}:{}", if i == 0 { "" } else { "," }, serde_json::Value::from(*k), q(v));
+        for (i, (key, value)) in fields.iter().chain(&op_field).enumerate() {
+            let value = redact::field(key, value);
+            if let Some(text) = &mut text {
+                let _ = write!(text, " {key}={value}");
+            }
+            if i > 0 {
+                line.push(',');
+            }
+            let _ = write!(line, "{}:{}", Value::from(*key), Value::from(value));
         }
         line.push('}');
     }
     line.push('}');
-    line
+    (line, text)
+}
+
+/// One log line, `time`, `level`, `part`, `msg` then `fields`, in that order.
+pub fn json_line(
+    time: &str,
+    level: Level,
+    part: Part,
+    msg: &str,
+    fields: &[(&str, String)],
+) -> String {
+    event_lines(time, level, part, msg, fields, None, false).0
 }
 
 /// A log over this moves aside.
@@ -709,6 +739,73 @@ mod tests {
         let line = json_line("t", Level::Error, Part::Cli, "login failed: Authorization: Bearer abcdefgh12345678", &[("url", "https://x/?token=s3cr3tvalue&a=1".into())]);
         assert!(!line.contains("abcdefgh12345678") && !line.contains("s3cr3tvalue"), "{line}");
         assert!(line.contains("a=1"));
+    }
+
+    #[test]
+    fn structured_secrets_are_redacted_in_both_outputs() {
+        for (key, value) in [
+            ("access_token", "opaque"),
+            ("DB_PASSWORD", "two words"),
+            ("auth", "opaque"),
+            ("Proxy-Authorization", "Basic opaque"),
+            ("proxy_authorization", "Basic opaque"),
+        ] {
+            let fields = [(key, value.to_owned())];
+            let (line, text) =
+                event_lines("t", Level::Info, Part::Cli, "login", &fields, None, true);
+            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(event["fields"][key], "[redacted]", "{key}");
+            assert_eq!(text.unwrap(), format!("t INFO  login {key}=[redacted]"));
+        }
+    }
+
+    #[test]
+    fn pull_auth_labels_keep_their_log_format() {
+        for (label, expected) in [
+            ("anonymous", "anonymous"),
+            ("auth:0123456789ab", "auth:[redacted]"),
+        ] {
+            let fields = [("auth", label.to_owned())];
+            let (line, text) =
+                event_lines("t", Level::Info, Part::Daemon, "pull", &fields, None, true);
+            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(event["fields"], serde_json::json!({"auth": expected}));
+            assert_eq!(text.unwrap(), format!("t INFO  pull auth={expected}"));
+        }
+    }
+
+    #[test]
+    fn json_line_only_serializes_the_supplied_fields() {
+        let _scope = enter_op("pull-0001".into());
+        let line = json_line("t", Level::Info, Part::Cli, "pull", &[]);
+        assert_eq!(
+            line,
+            r#"{"time":"t","level":"info","part":"cli","msg":"pull"}"#
+        );
+    }
+
+    #[test]
+    fn mirrored_events_share_redactions_and_keep_the_explicit_op() {
+        let _scope = enter_op("pull-0001".into());
+        let fields = [("url", "url?token=abc".into()), ("op", "pull-0002".into())];
+        let msg = "pull \"web\"";
+        let render =
+            |mirror| event_lines("t", Level::Warn, Part::Daemon, msg, &fields, op(), mirror);
+        let (line, text) = render(true);
+        assert_eq!(
+            text.unwrap(),
+            r#"t WARN  pull "web" url=url?token=[redacted] op=pull-0002"#
+        );
+        assert_eq!(
+            line,
+            concat!(
+                r#"{"time":"t","level":"warn","part":"daemon","msg":"pull \"web\"","#,
+                r#""fields":{"url":"url?token=[redacted]","op":"pull-0002"}}"#
+            )
+        );
+        assert_eq!(render(false), (line, None));
+        let (_, text) = event_lines("t", Level::Info, Part::Cli, "pull", &[], op(), true);
+        assert_eq!(text.unwrap(), "t INFO  pull op=pull-0001");
     }
 
     #[test]
