@@ -48,6 +48,19 @@ impl Redactor {
     }
 }
 
+/// A structured log value may say nothing about what it contains. Check
+/// its key before looking for secrets in the value itself.
+pub(super) fn field(key: &str, value: &str) -> String {
+    match (key, value) {
+        // Preserve the two labels in image pull logs without copying any
+        // part of a credential or its digest into the output.
+        ("auth", "anonymous") => "anonymous".to_owned(),
+        ("auth", label) if label.starts_with("auth:") => format!("auth:{MARK}"),
+        _ if sensitive(key) => MARK.to_owned(),
+        _ => patterns(value),
+    }
+}
+
 /// The patterns alone (no home, no known secrets): cheap enough for every
 /// log line.
 pub fn patterns(s: &str) -> String {
@@ -74,8 +87,10 @@ fn is_word(b: u8) -> bool {
 /// `client_secret`, `API-KEY`, `PGPASS`, docker's `auth`, `identitytoken`…
 fn sensitive(key: &str) -> bool {
     let k = key.trim_start_matches('-').to_ascii_lowercase().replace(['-', '.'], "_");
-    matches!(k.as_str(), "auth" | "authorization" | "pass" | "pgpass")
-        || k.ends_with("_pass")
+    matches!(
+        k.as_str(),
+        "auth" | "authorization" | "proxy_authorization" | "pass" | "pgpass"
+    ) || k.ends_with("_pass")
         || ["token", "password", "passwd", "passphrase", "secret", "apikey", "api_key", "access_key", "private_key", "credential", "crashreporterkey", "cookie", "session"].iter().any(|w| k.contains(w))
 }
 
