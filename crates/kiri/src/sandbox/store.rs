@@ -1199,11 +1199,8 @@ fn copy_dir_fd_nofollow(src_dir_fd: &OwnedFd, cur_dst: &Path, inside_git: bool) 
 pub fn export(name: &str, file: &Path) -> io::Result<()> {
     let s = load(name)?;
     let root = snapshots_dir()?;
-    let out = OpenOptions::new().create(true).write(true).truncate(true).open(file)?;
-    let mut builder = tar::Builder::new(out);
-    builder.sparse(false);
     let json_path = root.join(format!("{name}.json"));
-    builder.append_path_with_name(&json_path, format!("{name}.json"))?;
+    let mut layers = Vec::with_capacity(s.layers.len());
     for d in &s.layers {
         let p = blob_path(d)?;
         if !p.is_file() {
@@ -1212,11 +1209,36 @@ pub fn export(name: &str, file: &Path) -> io::Result<()> {
                 format!("snapshot {name} is missing its layer {d}"),
             ));
         }
-        let rel = format!("blobs/{}", p.file_name().unwrap().to_string_lossy());
-        builder.append_path_with_name(&p, rel)?;
+        layers.push(p);
     }
-    builder.finish()?;
-    Ok(())
+    write_replacing(file, |out| {
+        let mut builder = tar::Builder::new(out);
+        builder.sparse(false);
+        builder.append_path_with_name(&json_path, format!("{name}.json"))?;
+        for p in &layers {
+            let rel = format!("blobs/{}", p.file_name().unwrap_or_default().to_string_lossy());
+            builder.append_path_with_name(p, rel)?;
+        }
+        builder.finish()
+    })
+}
+
+/// Writes `file` through a sibling temporary that replaces it only once
+/// `write` succeeded, so an earlier file survives a failure. A pipe or a
+/// device is written to directly.
+fn write_replacing(file: &Path, write: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
+    if std::fs::metadata(file).is_ok_and(|m| !m.is_file()) {
+        return write(&OpenOptions::new().write(true).open(file)?);
+    }
+    let mut tmp = file.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let out = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let res = write(&out).and_then(|()| std::fs::rename(&tmp, file));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Unpacks a file made by `export` using pure-Rust confined extraction; `name`
@@ -1874,5 +1896,28 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_write_keeps_the_earlier_file() {
+        let dir = std::env::temp_dir().join(format!("kiri-write-replacing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("backup.tar");
+        std::fs::write(&f, b"good old backup").unwrap();
+        let r = write_replacing(&f, |mut out| {
+            out.write_all(b"partial")?;
+            Err(io::Error::other("layer missing"))
+        });
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), b"good old backup");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary is left");
+        write_replacing(&f, |mut out| out.write_all(b"new")).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

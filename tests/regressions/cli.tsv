@@ -108,6 +108,7 @@ crates/kiri/src/run.rs::parse_publish_and_network_flags	#1238	kiri raw run hardc
 crates/kiri/src/run.rs::pick_raw_bridge_chooses_valid_name_and_avoids_colliding_subnets	#1238	kiri raw run lacked isolated bridge allocation that avoids colliding host IPv4 subnets
 crates/kiri/src/run.rs::port_forwarder_relays_tcp_and_stops_cleanly	#1238	kiri raw run lacked host TCP port forwarding into the standalone guest and clean listener teardown
 crates/kiri/src/sandbox/pool.rs::pool_claim_and_refill_never_cross_isolation_backends	#1731	kiri box pool claim and refill must never hand a warm linux-namespace sandbox to a microvm request or vice versa
+crates/kiri/src/sandbox/store.rs::a_failed_write_keeps_the_earlier_file	#1763	snapshot export truncated the destination before checking layer files, so a failed export destroyed the earlier backup at that path
 crates/kiri/src/scan.rs::an_advisory_opens_with_the_platforms_opener	#1108	the Security tab advisory link ran /usr/bin/open on Linux instead of xdg-open with the user's restored XDG_CACHE_HOME, so the click did nothing
 crates/kiri/src/scan.rs::layout_and_scan_reconstruct_evicted_layer_and_preserve_layer_attribution	#1217	kiri scan could not assemble temporary OCI layouts for evicted layers via PackLayer or remap Grype layerID entries back to original diff_ids
 crates/kiri/src/setup.rs::agent_builds_its_plist_from_the_one_on_disk	#1055	Setting the login step up again rewrote the LaunchAgent without reading the existing one, so a person's Off was undone
