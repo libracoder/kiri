@@ -2253,5 +2253,11 @@
   "Reconnect": "Rilidhu",
   "Container domains": "Domenet e kontejnerëve",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Fike për të ndalur ruterat HTTP dhe HTTPS dhe për t'i lënë portat {http} dhe {https} të lira për aplikacione të tjera.",
-  "Off: ports {http} and {https} are free for other apps.": "Fikur: portat {http} dhe {https} janë të lira për aplikacione të tjera."
+  "Off: ports {http} and {https} are free for other apps.": "Fikur: portat {http} dhe {https} janë të lira për aplikacione të tjera.",
+  "VM backend": "Motori i VM",
+  "Auto": "Auto",
+  "Set by {var}. Applies on restart.": "Caktuar nga {var}. Zbatohet pas rinisjes.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework kërkon Apple Silicon dhe macOS 15 ose më të ri. Po përdoret Apple Virtualization.framework.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Auto përdor Hypervisor.framework (I/O dhe rrjet më i shpejtë; QEMU për x86-64). Zgjidhni VZ për Apple Rosetta (e nevojshme për SQL Server) ose virtualizim të ndërthurur. Zbatohet pas rinisjes.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "I padisponueshëm me Hypervisor.framework. Zgjidhni Auto ose VZ për të aktivizuar {dev}."
 }

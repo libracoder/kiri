@@ -2253,5 +2253,11 @@
   "Reconnect": "మళ్లీ కనెక్ట్ చేయండి",
   "Container domains": "కంటైనర్ డొమైన్‌లు",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "HTTP మరియు HTTPS రూటర్‌లను ఆపి, ఇతర యాప్‌ల కోసం {http} మరియు {https} పోర్ట్‌లను ఖాళీగా ఉంచడానికి ఆఫ్ చేయండి.",
-  "Off: ports {http} and {https} are free for other apps.": "ఆఫ్: {http} మరియు {https} పోర్ట్‌లు ఇతర యాప్‌లకు ఖాళీగా ఉన్నాయి."
+  "Off: ports {http} and {https} are free for other apps.": "ఆఫ్: {http} మరియు {https} పోర్ట్‌లు ఇతర యాప్‌లకు ఖాళీగా ఉన్నాయి.",
+  "VM backend": "VM బ్యాకెండ్",
+  "Auto": "ఆటో",
+  "Set by {var}. Applies on restart.": "{var} ద్వారా సెట్ చేయబడింది. రీస్టార్ట్ తర్వాత వర్తిస్తుంది.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework కు Apple Silicon మరియు macOS 15 లేదా కొత్తది అవసరం. Apple Virtualization.framework ఉపయోగించబడుతోంది.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "ఆటో, Hypervisor.framework ను ఉపయోగిస్తుంది (వేగవంతమైన I/O మరియు నెట్‌వర్కింగ్; x86-64 కోసం QEMU). Apple Rosetta (SQL Server కు అవసరం) లేదా నెస్టెడ్ వర్చువలైజేషన్ కోసం VZ ఎంచుకోండి. రీస్టార్ట్ తర్వాత వర్తిస్తుంది.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Hypervisor.framework తో అందుబాటులో లేదు. {dev} ప్రారంభించడానికి ఆటో లేదా VZ ఎంచుకోండి."
 }

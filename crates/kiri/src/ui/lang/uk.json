@@ -2253,5 +2253,11 @@
   "Reconnect": "Перепідключити",
   "Container domains": "Домени контейнерів",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Вимкніть, щоб зупинити маршрутизатори HTTP і HTTPS та залишити порти {http} і {https} вільними для інших програм.",
-  "Off: ports {http} and {https} are free for other apps.": "Вимкнено: порти {http} і {https} вільні для інших програм."
+  "Off: ports {http} and {https} are free for other apps.": "Вимкнено: порти {http} і {https} вільні для інших програм.",
+  "VM backend": "Бекенд ВМ",
+  "Auto": "Авто",
+  "Set by {var}. Applies on restart.": "Задано через {var}. Застосовується після перезапуску.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework потребує Apple Silicon та macOS 15 або новішої версії. Використовується Apple Virtualization.framework.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Авто використовує Hypervisor.framework (найшвидші I/O та мережа; QEMU для x86-64). Виберіть VZ для Apple Rosetta (потрібен для SQL Server) або вкладеної віртуалізації. Застосовується після перезапуску.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Недоступно з Hypervisor.framework. Виберіть Авто або VZ, щоб увімкнути {dev}."
 }

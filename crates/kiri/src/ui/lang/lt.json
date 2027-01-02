@@ -2253,5 +2253,11 @@
   "Reconnect": "Prisijungti iš naujo",
   "Container domains": "Konteinerių domenai",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Išjunkite, kad sustabdytumėte HTTP ir HTTPS maršrutizatorius ir atlaisvintumėte prievadus {http} bei {https} kitoms programoms.",
-  "Off: ports {http} and {https} are free for other apps.": "Išjungta: prievadai {http} ir {https} laisvi kitoms programoms."
+  "Off: ports {http} and {https} are free for other apps.": "Išjungta: prievadai {http} ir {https} laisvi kitoms programoms.",
+  "VM backend": "VM variklis",
+  "Auto": "Auto",
+  "Set by {var}. Applies on restart.": "Nustatyta per {var}. Pritaikoma paleidus iš naujo.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework reikalauja Apple Silicon ir macOS 15 ar naujesnės versijos. Naudojama Apple Virtualization.framework.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Auto naudoja Hypervisor.framework (greičiausias I/O ir tinklas; QEMU x86-64). Pasirinkite VZ, jei reikia Apple Rosetta (būtina SQL Server) arba įdėtosios virtualizacijos. Pritaikoma paleidus iš naujo.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Nepasiekiama naudojant Hypervisor.framework. Pasirinkite Auto arba VZ, kad įjungtumėte {dev}."
 }

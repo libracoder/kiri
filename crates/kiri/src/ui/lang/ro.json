@@ -2253,5 +2253,11 @@
   "Reconnect": "Reconectare",
   "Container domains": "Domenii containere",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Dezactivează pentru a opri ruterele HTTP și HTTPS și a lăsa porturile {http} și {https} libere pentru alte aplicații.",
-  "Off: ports {http} and {https} are free for other apps.": "Dezactivat: porturile {http} și {https} sunt libere pentru alte aplicații."
+  "Off: ports {http} and {https} are free for other apps.": "Dezactivat: porturile {http} și {https} sunt libere pentru alte aplicații.",
+  "VM backend": "Motor VM",
+  "Auto": "Auto",
+  "Set by {var}. Applies on restart.": "Setat de {var}. Se aplică la repornire.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework necesită Apple Silicon și macOS 15 sau mai nou. Se folosește Apple Virtualization.framework.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Auto folosește Hypervisor.framework (cel mai rapid I/O și rețea; QEMU pentru x86-64). Alege VZ pentru Apple Rosetta (necesar pentru SQL Server) sau virtualizare imbricată. Se aplică la repornire.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Indisponibil cu Hypervisor.framework. Alege Auto sau VZ pentru a activa {dev}."
 }

@@ -2253,5 +2253,11 @@
   "Reconnect": "Znovu připojit",
   "Container domains": "Domény kontejnerů",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Vypnutím zastavíte směrovače HTTP a HTTPS a uvolníte porty {http} a {https} pro ostatní aplikace.",
-  "Off: ports {http} and {https} are free for other apps.": "Vypnuto: porty {http} a {https} jsou volné pro ostatní aplikace."
+  "Off: ports {http} and {https} are free for other apps.": "Vypnuto: porty {http} a {https} jsou volné pro ostatní aplikace.",
+  "VM backend": "Backend VM",
+  "Auto": "Auto",
+  "Set by {var}. Applies on restart.": "Nastaveno přes {var}. Projeví se po restartu.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework vyžaduje Apple Silicon a macOS 15 nebo novější. Používá se Apple Virtualization.framework.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Auto používá Hypervisor.framework (nejrychlejší I/O a síť; QEMU pro x86-64). Zvolte VZ pro Apple Rosetta (vyžadováno pro SQL Server) nebo vnořenou virtualizaci. Projeví se po restartu.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Nedostupné s Hypervisor.framework. Pro povolení {dev} zvolte Auto nebo VZ."
 }

@@ -2253,5 +2253,11 @@
   "Reconnect": "إعادة الاتصال",
   "Container domains": "نطاقات الحاويات",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "أوقفه لإيقاف موجّهات HTTP وHTTPS وترك المنفذين {http} و{https} متاحين للتطبيقات الأخرى.",
-  "Off: ports {http} and {https} are free for other apps.": "متوقف: المنفذان {http} و{https} متاحان للتطبيقات الأخرى."
+  "Off: ports {http} and {https} are free for other apps.": "متوقف: المنفذان {http} و{https} متاحان للتطبيقات الأخرى.",
+  "VM backend": "محرك الجهاز الافتراضي",
+  "Auto": "تلقائي",
+  "Set by {var}. Applies on restart.": "مضبوط بواسطة {var}. يُطبَّق عند إعادة التشغيل.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "يتطلب Hypervisor.framework معالج Apple Silicon ونظام macOS 15 أو أحدث. يتم استخدام Apple Virtualization.framework.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "يستخدم تلقائي محرك Hypervisor.framework (أسرع إدخال/إخراج وشبكة؛ QEMU لـ x86-64). اختر VZ لـ Apple Rosetta (مطلوب لـ SQL Server) أو المحاكاة الافتراضية المتداخلة. يُطبَّق عند إعادة التشغيل.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "غير متاح مع Hypervisor.framework. اختر تلقائي أو VZ لتفعيل {dev}."
 }

@@ -486,6 +486,11 @@ pub fn rosetta_installed() -> bool {
 }
 
 /// On Linux/WSL2, containers use the host kernel's `/dev/kvm` directly.
+pub fn nested_virtualization_hw_supported() -> bool {
+    nested_virtualization_supported()
+}
+
+/// On Linux/WSL2, containers use the host kernel's `/dev/kvm` directly.
 pub fn nested_virtualization_supported_for(_vmm: Option<&str>) -> bool {
     nested_virtualization_supported()
 }

@@ -2253,5 +2253,11 @@
   "Reconnect": "Újracsatlakozás",
   "Container domains": "Konténerdomainek",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Kapcsold ki a HTTP és HTTPS útválasztók leállításához, hogy a(z) {http} és {https} portok szabadok maradjanak más alkalmazásoknak.",
-  "Off: ports {http} and {https} are free for other apps.": "Kikapcsolva: a(z) {http} és {https} portok szabadok más alkalmazásoknak."
+  "Off: ports {http} and {https} are free for other apps.": "Kikapcsolva: a(z) {http} és {https} portok szabadok más alkalmazásoknak.",
+  "VM backend": "VM-motor",
+  "Auto": "Auto",
+  "Set by {var}. Applies on restart.": "A(z) {var} állítja be. Újraindításkor lép életbe.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "A Hypervisor.framework Apple Silicon chipet és macOS 15 vagy újabb rendszert igényel. Az Apple Virtualization.framework van használatban.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Az Auto a Hypervisor.frameworkot használja (leggyorsabb I/O és hálózat; QEMU x86-64-hez). Válassza a VZ-t az Apple Rosettához (SQL Serverhez szükséges) vagy beágyazott virtualizációhoz. Újraindításkor lép életbe.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Hypervisor.framework mellett nem érhető el. Válassza az Auto vagy a VZ opciót a(z) {dev} engedélyezéséhez."
 }

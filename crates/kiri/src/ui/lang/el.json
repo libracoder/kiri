@@ -2253,5 +2253,11 @@
   "Reconnect": "Επανασύνδεση",
   "Container domains": "Τομείς κοντέινερ",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Απενεργοποιήστε το για να σταματήσετε τους δρομολογητές HTTP και HTTPS και να αφήσετε ελεύθερες τις θύρες {http} και {https} για άλλες εφαρμογές.",
-  "Off: ports {http} and {https} are free for other apps.": "Ανενεργό: οι θύρες {http} και {https} είναι ελεύθερες για άλλες εφαρμογές."
+  "Off: ports {http} and {https} are free for other apps.": "Ανενεργό: οι θύρες {http} και {https} είναι ελεύθερες για άλλες εφαρμογές.",
+  "VM backend": "Μηχανή VM",
+  "Auto": "Αυτόμ.",
+  "Set by {var}. Applies on restart.": "Ορίζεται από {var}. Εφαρμόζεται κατά την επανεκκίνηση.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Το Hypervisor.framework απαιτεί Apple Silicon και macOS 15 ή νεότερο. Χρησιμοποιείται το Apple Virtualization.framework.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Το Αυτόμ. χρησιμοποιεί Hypervisor.framework (ταχύτερο I/O και δίκτυο; QEMU για x86-64). Επιλέξτε VZ για Apple Rosetta (απαιτείται από το SQL Server) ή ένθετη εικονικοποίηση. Εφαρμόζεται κατά την επανεκκίνηση.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Μη διαθέσιμο με Hypervisor.framework. Επιλέξτε Αυτόμ. ή VZ για να ενεργοποιήσετε το {dev}."
 }

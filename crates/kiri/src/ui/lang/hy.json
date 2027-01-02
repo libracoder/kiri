@@ -2253,5 +2253,11 @@
   "Reconnect": "Կրկին միանալ",
   "Container domains": "Կոնտեյներների դոմեններ",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Անջատեք՝ HTTP և HTTPS երթուղիչները կանգնեցնելու և {http} ու {https} պորտերը այլ ծրագրերի համար ազատ թողնելու համար։",
-  "Off: ports {http} and {https} are free for other apps.": "Անջատված է. {http} և {https} պորտերը ազատ են այլ ծրագրերի համար։"
+  "Off: ports {http} and {https} are free for other apps.": "Անջատված է. {http} և {https} պորտերը ազատ են այլ ծրագրերի համար։",
+  "VM backend": "VM շարժիչ",
+  "Auto": "Ավտո",
+  "Set by {var}. Applies on restart.": "Սահմանված է {var}-ով։ Կիրառվում է վերագործարկման ժամանակ։",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework-ը պահանջում է Apple Silicon և macOS 15 կամ ավելի նոր։ Օգտագործվում է Apple Virtualization.framework։",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Ավտո-ն օգտագործում է Hypervisor.framework (ամենաարագ I/O և ցանց; QEMU x86-64-ի համար)։ Ընտրեք VZ Apple Rosetta-ի (պահանջվում է SQL Server-ի համար) կամ ներդրված վիրտուալիզացիայի համար։ Կիրառվում է վերագործարկման ժամանակ։",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Անհասանելի է Hypervisor.framework-ի հետ։ {dev}-ը միացնելու համար ընտրեք Ավտո կամ VZ։"
 }

@@ -2253,5 +2253,11 @@
   "Reconnect": "Znova poveži",
   "Container domains": "Domene vsebnikov",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Izklopite, da ustavite usmerjevalnika HTTP in HTTPS ter sprostite vrati {http} in {https} za druge aplikacije.",
-  "Off: ports {http} and {https} are free for other apps.": "Izklopljeno: vrati {http} in {https} sta prosti za druge aplikacije."
+  "Off: ports {http} and {https} are free for other apps.": "Izklopljeno: vrati {http} in {https} sta prosti za druge aplikacije.",
+  "VM backend": "Zaledje VM",
+  "Auto": "Samod.",
+  "Set by {var}. Applies on restart.": "Nastavljeno prek {var}. Velja ob ponovnem zagonu.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework zahteva Apple Silicon in macOS 15 ali novejši. Uporablja se Apple Virtualization.framework.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Samod. uporablja Hypervisor.framework (najhitrejši I/O in omrežje; QEMU za x86-64). Izberite VZ za Apple Rosetta (potrebno za SQL Server) ali ugnezdeno virtualizacijo. Velja ob ponovnem zagonu.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Ni na voljo s Hypervisor.framework. Izberite Samod. ali VZ za omogočanje {dev}."
 }

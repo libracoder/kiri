@@ -2253,5 +2253,11 @@
   "Reconnect": "እንደገና አገናኝ",
   "Container domains": "የኮንቴይነር ዶሜኖች",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "የHTTP እና HTTPS ራውተሮችን ለማቆም እና ወደቦች {http} እና {https} ለሌሎች መተግበሪያዎች ነፃ ለማድረግ ያጥፉት።",
-  "Off: ports {http} and {https} are free for other apps.": "ጠፍቷል: ወደቦች {http} እና {https} ለሌሎች መተግበሪያዎች ነፃ ናቸው።"
+  "Off: ports {http} and {https} are free for other apps.": "ጠፍቷል: ወደቦች {http} እና {https} ለሌሎች መተግበሪያዎች ነፃ ናቸው።",
+  "VM backend": "የVM ጀርባ ሞተር",
+  "Auto": "ራስ-ሰር",
+  "Set by {var}. Applies on restart.": "በ{var} ተቀናብሯል። ዳግም ሲጀመር ይተገበራል።",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework Apple Silicon እና macOS 15 ወይም አዲስ ይፈልጋል። Apple Virtualization.framework እየተጠቀመ ነው።",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "ራስ-ሰር Hypervisor.framework ይጠቀማል (ፈጣን I/O እና አውታረ መረብ፤ ለx86-64 QEMU)። ለApple Rosetta (ለSQL Server የሚያስፈልግ) ወይም የተደራረበ ቨርቹዋላይዜሽን VZ ይምረጡ። ዳግም ሲጀመር ይተገበራል።",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "ከHypervisor.framework ጋር አይገኝም። {dev}ን ለማንቃት ራስ-ሰር ወይም VZ ይምረጡ።"
 }

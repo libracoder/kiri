@@ -2164,6 +2164,8 @@ fn run_uninstall() {
 /// Reads (or saves, then reads) the VM's CPUs and memory for Settings.
 fn resources(save: Option<serde_json::Value>) {
     let saved = save.map(|body| client::request("POST", "/kiri/resources", Some(&body)));
+    #[cfg(target_os = "macos")]
+    let saved_ok = matches!(&saved, Some(Ok(r)) if r.ok());
     let now = client::get("/kiri/resources");
     match saved {
         // While the engine is on (awake or resting), the toast offers to restart it now.
@@ -2185,6 +2187,10 @@ fn resources(save: Option<serde_json::Value>) {
             emit(v.to_string());
         }
         Err(e) => emit(serde_json::json!({"type": "resources", "error": e.to_string()}).to_string()),
+    }
+    #[cfg(target_os = "macos")]
+    if saved_ok {
+        vm_net(None);
     }
 }
 

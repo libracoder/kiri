@@ -2253,5 +2253,11 @@
   "Reconnect": "Yhdistä uudelleen",
   "Container domains": "Konttien verkkotunnukset",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Poista käytöstä pysäyttääksesi HTTP- ja HTTPS-reitittimet ja jättääksesi portit {http} ja {https} vapaiksi muille sovelluksille.",
-  "Off: ports {http} and {https} are free for other apps.": "Pois päältä: portit {http} ja {https} ovat vapaina muille sovelluksille."
+  "Off: ports {http} and {https} are free for other apps.": "Pois päältä: portit {http} ja {https} ovat vapaina muille sovelluksille.",
+  "VM backend": "VM-taustaosa",
+  "Auto": "Auto",
+  "Set by {var}. Applies on restart.": "Asetettu muuttujalla {var}. Tulee voimaan uudelleenkäynnistyksessä.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework vaatii Apple Siliconin ja macOS 15:n tai uudemman. Käytetään Apple Virtualization.frameworkia.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Auto käyttää Hypervisor.frameworkia (nopein I/O ja verkko; QEMU x86-64:lle). Valitse VZ Apple Rosettalle (SQL Serverin vaatima) tai sisäkkäiselle virtualisoinnille. Tulee voimaan uudelleenkäynnistyksessä.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Ei käytettävissä Hypervisor.frameworkin kanssa. Valitse Auto tai VZ ottaaksesi {dev} käyttöön."
 }

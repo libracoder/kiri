@@ -2253,5 +2253,11 @@
   "Reconnect": "Połącz ponownie",
   "Container domains": "Domeny kontenerów",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "Wyłącz, aby zatrzymać routery HTTP i HTTPS oraz zwolnić porty {http} i {https} dla innych aplikacji.",
-  "Off: ports {http} and {https} are free for other apps.": "Wyłączono: porty {http} i {https} są wolne dla innych aplikacji."
+  "Off: ports {http} and {https} are free for other apps.": "Wyłączono: porty {http} i {https} są wolne dla innych aplikacji.",
+  "VM backend": "Silnik VM",
+  "Auto": "Auto",
+  "Set by {var}. Applies on restart.": "Ustawione przez {var}. Zastosowane po restarcie.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework wymaga Apple Silicon i macOS 15 lub nowszego. Używany jest Apple Virtualization.framework.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Auto używa Hypervisor.framework (najszybsze I/O i sieć; QEMU dla x86-64). Wybierz VZ dla Apple Rosetta (wymagane przez SQL Server) lub zagnieżdżonej wirtualizacji. Zastosowane po restarcie.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Niedostępne z Hypervisor.framework. Wybierz Auto lub VZ, aby włączyć {dev}."
 }

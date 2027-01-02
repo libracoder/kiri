@@ -2253,5 +2253,11 @@
   "Reconnect": "다시 연결",
   "Container domains": "컨테이너 도메인",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "끄면 HTTP 및 HTTPS 라우터를 중지하고 {http} 및 {https} 포트를 다른 앱이 쓸 수 있게 비워 둡니다.",
-  "Off: ports {http} and {https} are free for other apps.": "꺼짐: {http} 및 {https} 포트가 다른 앱을 위해 비어 있습니다."
+  "Off: ports {http} and {https} are free for other apps.": "꺼짐: {http} 및 {https} 포트가 다른 앱을 위해 비어 있습니다.",
+  "VM backend": "VM 백엔드",
+  "Auto": "자동",
+  "Set by {var}. Applies on restart.": "{var}에서 설정됨. 재시작 시 적용됩니다.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework에는 Apple Silicon 및 macOS 15 이상이 필요합니다. Apple Virtualization.framework를 사용 중입니다.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "자동은 Hypervisor.framework를 사용합니다(가장 빠른 I/O 및 네트워킹, x86-64는 QEMU). Apple Rosetta(SQL Server에 필요) 또는 중첩 가상화가 필요하면 VZ를 선택하세요. 재시작 시 적용됩니다.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Hypervisor.framework에서는 사용할 수 없습니다. {dev}을(를) 사용하려면 자동 또는 VZ를 선택하세요."
 }

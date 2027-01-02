@@ -808,11 +808,13 @@ pub fn nested_virtualization() -> bool {
 }
 
 /// Whether this host supports nested virtualization for the VM.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn nested_virtualization_supported() -> bool {
     kiri_vmm::nested_virtualization_supported()
 }
 
 /// Explanation when nested virtualization is unsupported on this host.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn nested_virtualization_unsupported_reason() -> &'static str {
     kiri_vmm::nested_virtualization_unsupported_reason()
 }

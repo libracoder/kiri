@@ -971,11 +971,13 @@ fn info_with_daemon_warnings(engine: &Engine, daemon_warnings: Vec<String>) -> V
             v["KiriFastCoresEnv"] = json!(env_fast);
         }
         v["KiriFastCores"] = json!(awake && engine.fast_cores());
+        let (vmm_cfg, nested_configured) = super::engine::vm_vmm_and_nested_snapshot();
+        let nested_supported = kiri_vmm::nested_virtualization_supported_for(vmm_cfg);
         v["KiriNestedVirtualization"] = json!(engine.nested_virtualization());
-        v["KiriNestedVirtualizationConfigured"] = json!(super::engine::nested_virtualization());
-        v["KiriNestedVirtualizationSupported"] = json!(super::engine::nested_virtualization_supported());
-        if !super::engine::nested_virtualization_supported() {
-            v["KiriNestedVirtualizationReason"] = json!(super::engine::nested_virtualization_unsupported_reason());
+        v["KiriNestedVirtualizationConfigured"] = json!(nested_configured);
+        v["KiriNestedVirtualizationSupported"] = json!(nested_supported);
+        if !nested_supported {
+            v["KiriNestedVirtualizationReason"] = json!(kiri_vmm::nested_virtualization_unsupported_reason_for(vmm_cfg));
         }
     }
     v
@@ -1825,21 +1827,33 @@ fn resources(engine: &Engine) -> Value {
         overridden,
         disk,
     );
-    // Swap is a macOS VM setting; nested virtualization is configurable on
-    // macOS and reported read-only from host /dev/kvm on Linux and WSL2 (#1437).
+    // Swap and VM backend are macOS VM settings; nested virtualization is
+    // configurable on macOS and reported read-only from host /dev/kvm on
+    // Linux and WSL2 (#1437).
     #[cfg(target_os = "macos")]
     {
         engine.sync_vmm_if_asleep();
         swap_payload(&mut v, e::vm_swap_mib(), engine.swap_mib());
+        let vmm_env = e::vmm_env();
+        let (vmm_cfg, nested_configured) = e::vm_vmm_and_nested_snapshot();
+        let vmm_setting = vmm_env.or(vmm_cfg).unwrap_or("auto");
+        let hvf_supported = kiri_vmm::hvf_supported();
+        let nested_supported = kiri_vmm::nested_virtualization_supported_for(vmm_cfg);
+        let nested_reason = kiri_vmm::nested_virtualization_unsupported_reason_for(vmm_cfg);
+        let nested_hw_supported = kiri_vmm::nested_virtualization_hw_supported();
+        let active_nested = nested_configured && nested_supported;
+        let effective_vmm = kiri_vmm::resolve_vmm_backend(vmm_env.or(vmm_cfg), hvf_supported, active_nested);
+        vmm_payload(&mut v, vmm_setting, effective_vmm, engine.vmm_backend(), hvf_supported, vmm_env.is_some());
         nested_virtualization_payload(
             &mut v,
-            e::nested_virtualization(),
+            nested_configured,
             engine.nested_virtualization(),
-            e::nested_virtualization_supported(),
-            e::nested_virtualization_unsupported_reason(),
+            nested_supported,
+            nested_reason,
             e::nested_virtualization_env().is_some(),
             false,
         );
+        v["nested_virtualization_hw_supported"] = json!(nested_hw_supported);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1855,10 +1869,23 @@ fn resources(engine: &Engine) -> Value {
 }
 
 /// The swap the VM boots with next, what it has now, and the most it may have.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn swap_payload(v: &mut Value, swap_mib: u64, running_swap_mib: u64) {
     v["swap_mib"] = json!(swap_mib);
     v["running_swap_mib"] = json!(running_swap_mib);
     v["max_swap_mib"] = json!(super::engine::MAX_SWAP_MIB);
+}
+
+/// macOS VM backend (`auto`, `hvf`, or `vz`) state for Settings -> Resources.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn vmm_payload(v: &mut Value, configured: &str, effective: &str, running: &str, hvf_supported: bool, env_override: bool) {
+    v["vmm"] = json!(configured);
+    v["effective_vmm"] = json!(effective);
+    v["running_vmm"] = json!(running);
+    v["vmm_hvf_supported"] = json!(hvf_supported);
+    if env_override {
+        v["vmm_env"] = json!(true);
+    }
 }
 
 /// Nested virtualization (`/dev/kvm`) state for Settings -> Resources (#1437).
@@ -2087,7 +2114,9 @@ fn set_resources(req: &Request, engine: &Engine) -> Result<(), Error> {
     engine.sync_vmm_if_asleep();
     let path = e::resources_path().ok_or_else(|| Error::Io(io::Error::other("HOME is not set")))?;
     let current_disk = cfg!(target_os = "macos").then(crate::guest::disk::current_gb);
-    let nested_virt_supported = cfg!(target_os = "macos").then(e::nested_virtualization_supported);
+    let vmm_hvf_supported = cfg!(target_os = "macos").then(kiri_vmm::hvf_supported);
+    let vmm_env = cfg!(target_os = "macos").then(e::vmm_env).flatten();
+    let nested_virt_hw_supported = cfg!(target_os = "macos").then(kiri_vmm::nested_virtualization_hw_supported);
     save_resources(
         &req.body,
         &path,
@@ -2096,8 +2125,12 @@ fn set_resources(req: &Request, engine: &Engine) -> Result<(), Error> {
         current_disk,
         e::vm_disk_gb_config(),
         e::vm_shared_nat_config(),
-        nested_virt_supported,
-    )
+        vmm_hvf_supported,
+        vmm_env,
+        nested_virt_hw_supported,
+    )?;
+    engine.sync_vmm_if_asleep();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2109,7 +2142,9 @@ fn save_resources(
     current_disk_gb: Option<u64>,
     existing_disk_gb: Option<u64>,
     existing_shared_nat: Option<bool>,
-    nested_virt_supported: Option<bool>,
+    vmm_hvf_supported: Option<bool>,
+    vmm_env: Option<&str>,
+    nested_virt_hw_supported: Option<bool>,
 ) -> Result<(), Error> {
     let body: Value = serde_json::from_slice(raw_body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
     let cpus = body["cpus"].as_u64().filter(|c| (1..=max_cpus).contains(c)).ok_or_else(|| Error::BadRequest(format!("cpus must be 1 to {max_cpus}")))?;
@@ -2151,13 +2186,32 @@ fn save_resources(
         let enabled = val.as_bool().ok_or_else(|| Error::BadRequest("userspace_nat must be a boolean".into()))?;
         out["userspace_nat"] = json!(enabled);
     }
+    // Left out, the saved VM backend stays (#1769).
+    if let Some(val) = body.get("vmm").filter(|v| !v.is_null()) {
+        let Some(hvf_supported) = vmm_hvf_supported else {
+            return Err(Error::BadRequest("VM backend is only configurable on macOS".into()));
+        };
+        let raw = val.as_str().ok_or_else(|| Error::BadRequest("vmm must be auto, hvf, or vz".into()))?;
+        let backend = super::engine::parse_vmm_setting(raw).ok_or_else(|| Error::BadRequest("vmm must be auto, hvf, or vz".into()))?;
+        if backend == "hvf" && !hvf_supported {
+            return Err(Error::BadRequest(
+                "Hypervisor.framework backend is not supported on this Mac (requires Apple Silicon and macOS 15 or newer)".into(),
+            ));
+        }
+        out["vmm"] = json!(backend);
+    }
     if let Some(val) = body.get("nested_virtualization").filter(|v| !v.is_null()) {
         let enabled = val.as_bool().ok_or_else(|| Error::BadRequest("nested_virtualization must be a boolean".into()))?;
-        if enabled && nested_virt_supported == Some(false) {
-            return Err(Error::BadRequest(format!(
-                "nested virtualization is not supported on this Mac ({})",
-                super::engine::nested_virtualization_unsupported_reason()
-            )));
+        let candidate_vmm = out["vmm"].as_str().and_then(super::engine::parse_vmm_setting);
+        let effective_vmm_pref = vmm_env.or(candidate_vmm);
+        let hvf_blocks_nested = effective_vmm_pref == Some("hvf") && vmm_hvf_supported == Some(true);
+        if enabled && (nested_virt_hw_supported == Some(false) || hvf_blocks_nested) {
+            let reason = if hvf_blocks_nested && nested_virt_hw_supported == Some(true) {
+                "requires Virtualization.framework; set VM backend to auto or vz"
+            } else {
+                kiri_vmm::nested_virtualization_unsupported_reason_for(effective_vmm_pref)
+            };
+            return Err(Error::BadRequest(format!("nested virtualization is not supported on this Mac ({reason})")));
         }
         out["nested_virtualization"] = json!(enabled);
     }
@@ -13096,20 +13150,20 @@ mod resources_disk_tests {
 
         // Save CPUs, memory and disk_gb; verify vm.json contents.
         let body = json!({"cpus": 4, "memory_mib": 8192, "disk_gb": 128}).to_string();
-        save_resources(body.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)).unwrap();
+        save_resources(body.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)).unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved, json!({"cpus": 4, "memory_mib": 8192, "disk_gb": 128}));
 
         // Omitting disk_gb preserves the existing disk_gb in vm.json, and omitting
         // shared_nat preserves an existing shared_nat flag in vm.json.
         let body2 = json!({"cpus": 6, "memory_mib": 4096}).to_string();
-        save_resources(body2.as_bytes(), &path, 12, 32768, Some(64), saved["disk_gb"].as_u64(), Some(false), Some(true)).unwrap();
+        save_resources(body2.as_bytes(), &path, 12, 32768, Some(64), saved["disk_gb"].as_u64(), Some(false), Some(true), None, Some(true)).unwrap();
         let saved2: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved2, json!({"cpus": 6, "memory_mib": 4096, "disk_gb": 128, "shared_nat": false}));
 
         // Explicitly updating shared_nat works and non-boolean values are rejected with 400.
         let body3 = json!({"cpus": 6, "memory_mib": 4096, "shared_nat": true}).to_string();
-        save_resources(body3.as_bytes(), &path, 12, 32768, Some(64), Some(128), Some(false), Some(true)).unwrap();
+        save_resources(body3.as_bytes(), &path, 12, 32768, Some(64), Some(128), Some(false), Some(true), None, Some(true)).unwrap();
         let saved3: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved3, json!({"cpus": 6, "memory_mib": 4096, "disk_gb": 128, "shared_nat": true}));
 
@@ -13120,7 +13174,7 @@ mod resources_disk_tests {
         )
         .unwrap();
         let body4 = json!({"cpus": 8, "memory_mib": 8192}).to_string();
-        save_resources(body4.as_bytes(), &path, 12, 32768, Some(64), Some(128), Some(true), Some(true)).unwrap();
+        save_resources(body4.as_bytes(), &path, 12, 32768, Some(64), Some(128), Some(true), Some(true), None, Some(true)).unwrap();
         let saved4: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
             saved4,
@@ -13128,7 +13182,7 @@ mod resources_disk_tests {
         );
 
         let bad_nat = json!({"cpus": 4, "memory_mib": 8192, "shared_nat": "off"}).to_string();
-        match save_resources(bad_nat.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)) {
+        match save_resources(bad_nat.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)) {
             Err(Error::BadRequest(msg)) => assert!(msg.contains("shared_nat must be a boolean"), "{msg}"),
             other => panic!("expected BadRequest for non-bool shared_nat, got {other:?}"),
         }
@@ -13136,28 +13190,28 @@ mod resources_disk_tests {
         // Nested virtualization (#1437): rejected when unsupported on macOS,
         // rejected on non-boolean, persisted and preserved when supported.
         let bad_nested = json!({"cpus": 4, "memory_mib": 8192, "nested_virtualization": "on"}).to_string();
-        match save_resources(bad_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)) {
+        match save_resources(bad_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)) {
             Err(Error::BadRequest(msg)) => assert!(msg.contains("nested_virtualization must be a boolean"), "{msg}"),
             other => panic!("expected BadRequest for non-bool nested_virtualization, got {other:?}"),
         }
         let enable_nested = json!({"cpus": 4, "memory_mib": 8192, "nested_virtualization": true}).to_string();
-        match save_resources(enable_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(false)) {
+        match save_resources(enable_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(false)) {
             Err(Error::BadRequest(msg)) => assert!(msg.contains("not supported on this Mac"), "{msg}"),
             other => panic!("expected BadRequest for unsupported Mac, got {other:?}"),
         }
         let disable_nested = json!({"cpus": 4, "memory_mib": 8192, "nested_virtualization": false}).to_string();
-        save_resources(disable_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(false)).unwrap();
-        save_resources(enable_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)).unwrap();
+        save_resources(disable_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(false)).unwrap();
+        save_resources(enable_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)).unwrap();
         let saved_nested: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved_nested["nested_virtualization"], true);
         // Omitting nested_virtualization keeps the saved value in vm.json.
-        save_resources(body4.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)).unwrap();
+        save_resources(body4.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)).unwrap();
         let saved_nested2: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved_nested2["nested_virtualization"], true);
 
         // Shrinking below current data.img size (128 GiB) is rejected with 400.
         let shrink = json!({"cpus": 4, "memory_mib": 8192, "disk_gb": 96}).to_string();
-        match save_resources(shrink.as_bytes(), &path, 12, 32768, Some(128), Some(128), None, Some(true)) {
+        match save_resources(shrink.as_bytes(), &path, 12, 32768, Some(128), Some(128), None, Some(true), None, Some(true)) {
             Err(Error::BadRequest(msg)) => assert!(msg.contains("disk_gb must be 128 to 1024"), "{msg}"),
             other => panic!("expected BadRequest for shrink, got {other:?}"),
         }
@@ -13165,7 +13219,7 @@ mod resources_disk_tests {
         // Below 64 GiB template floor, zero, negative, and oversized values are rejected.
         for bad in [json!(0), json!(32), json!(-1), json!(2048), json!("128")] {
             let raw = json!({"cpus": 4, "memory_mib": 8192, "disk_gb": bad}).to_string();
-            match save_resources(raw.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true)) {
+            match save_resources(raw.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)) {
                 Err(Error::BadRequest(msg)) => assert!(msg.contains("disk_gb must be"), "{msg}"),
                 other => panic!("expected BadRequest for {bad}, got {other:?}"),
             }
@@ -13426,7 +13480,7 @@ mod resources_disk_tests {
         let dir = std::env::temp_dir().join(format!("kiri-res-swap-{}", std::process::id()));
         let path = dir.join("vm.json");
         let _ = std::fs::remove_dir_all(&dir);
-        let save = |body: Value| save_resources(body.to_string().as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true));
+        let save = |body: Value| save_resources(body.to_string().as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true));
         let saved = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
 
         save(json!({"cpus": 4, "memory_mib": 8192, "swap_mib": 2048})).unwrap();
@@ -14920,7 +14974,7 @@ mod ps_port_filter_tests {
         }
 
         let before = kiri_image::jsonfile::syncs_here();
-        super::save_resources(br#"{"cpus":4,"memory_mib":4096}"#, &path, 8, 16384, None, None, None, None).unwrap();
+        super::save_resources(br#"{"cpus":4,"memory_mib":4096}"#, &path, 8, 16384, None, None, None, None, None, None).unwrap();
         assert!(kiri_image::jsonfile::syncs_here() > before, "vm.json save must sync via jsonfile::replace");
         assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
         assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_file(), "destination symlink must be replaced");
@@ -14932,6 +14986,110 @@ mod ps_port_filter_tests {
             use std::os::unix::fs::PermissionsExt as _;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_resources_vmm_backend_and_payload() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-vmm-resources-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        let path = dir.join("vm.json");
+
+        // Save VZ, HVF, and Auto (case-insensitive) on a supported Apple Silicon Mac.
+        for (input, expected) in [("vz", "vz"), ("HVF", "hvf"), ("auto", "auto")] {
+            let body = json!({"cpus": 4, "memory_mib": 8192, "vmm": input}).to_string();
+            super::save_resources(body.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)).unwrap();
+            let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["vmm"], expected);
+        }
+
+        // Omitting vmm preserves the previously saved backend.
+        let set_vz = json!({"cpus": 4, "memory_mib": 8192, "vmm": "vz"}).to_string();
+        super::save_resources(set_vz.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)).unwrap();
+        let omit_vmm = json!({"cpus": 6, "memory_mib": 8192}).to_string();
+        super::save_resources(omit_vmm.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)).unwrap();
+        let kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(kept["vmm"], "vz");
+        assert_eq!(kept["cpus"], 6);
+
+        // Invalid values, non-macOS, and HVF on unsupported Macs are rejected with 400.
+        for bad in [json!("qemu"), json!(""), json!(true), json!(123)] {
+            let raw = json!({"cpus": 4, "memory_mib": 8192, "vmm": bad}).to_string();
+            match super::save_resources(raw.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)) {
+                Err(super::Error::BadRequest(msg)) => assert!(msg.contains("vmm must be auto, hvf, or vz"), "{msg}"),
+                other => panic!("expected BadRequest for vmm={bad}, got {other:?}"),
+            }
+        }
+        match super::save_resources(set_vz.as_bytes(), &path, 12, 32768, None, None, None, None, None, None) {
+            Err(super::Error::BadRequest(msg)) => assert!(msg.contains("only configurable on macOS"), "{msg}"),
+            other => panic!("expected BadRequest on non-macOS, got {other:?}"),
+        }
+        let set_hvf = json!({"cpus": 4, "memory_mib": 8192, "vmm": "hvf"}).to_string();
+        match super::save_resources(set_hvf.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(false), None, Some(false)) {
+            Err(super::Error::BadRequest(msg)) => assert!(msg.contains("Hypervisor.framework backend is not supported"), "{msg}"),
+            other => panic!("expected BadRequest for hvf on unsupported Mac, got {other:?}"),
+        }
+
+        // Pinning HVF refuses nested_virtualization=true in the same save or subsequent save,
+        // while switching from HVF to VZ + nested_virtualization=true succeeds in a single save.
+        let hvf_and_nested = json!({"cpus": 4, "memory_mib": 8192, "vmm": "hvf", "nested_virtualization": true}).to_string();
+        match super::save_resources(hvf_and_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)) {
+            Err(super::Error::BadRequest(msg)) => assert!(msg.contains("requires Virtualization.framework"), "{msg}"),
+            other => panic!("expected BadRequest for hvf + nested, got {other:?}"),
+        }
+        super::save_resources(set_hvf.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)).unwrap();
+        let nested_only = json!({"cpus": 4, "memory_mib": 8192, "nested_virtualization": true}).to_string();
+        match super::save_resources(nested_only.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)) {
+            Err(super::Error::BadRequest(msg)) => assert!(msg.contains("requires Virtualization.framework"), "{msg}"),
+            other => panic!("expected BadRequest for nested while pinned to hvf, got {other:?}"),
+        }
+        // KIRI_VMM=vz or auto overrides saved "vmm": "hvf" so nested virtualization succeeds.
+        for env_vmm in ["vz", "auto"] {
+            super::save_resources(set_hvf.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)).unwrap();
+            super::save_resources(nested_only.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), Some(env_vmm), Some(true)).unwrap();
+            let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["nested_virtualization"], true);
+        }
+        // KIRI_VMM=hvf blocks nested virtualization even when saved backend is vz.
+        super::save_resources(set_vz.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)).unwrap();
+        match super::save_resources(nested_only.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), Some("hvf"), Some(true)) {
+            Err(super::Error::BadRequest(msg)) => assert!(msg.contains("requires Virtualization.framework"), "{msg}"),
+            other => panic!("expected BadRequest for nested under KIRI_VMM=hvf, got {other:?}"),
+        }
+        // Switching from pinned HVF to VZ + nested_virtualization=true in a single save succeeds.
+        super::save_resources(set_hvf.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)).unwrap();
+        let vz_and_nested = json!({"cpus": 4, "memory_mib": 8192, "vmm": "vz", "nested_virtualization": true}).to_string();
+        super::save_resources(vz_and_nested.as_bytes(), &path, 12, 32768, Some(64), None, None, Some(true), None, Some(true)).unwrap();
+        let switched: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(switched["vmm"], "vz");
+        assert_eq!(switched["nested_virtualization"], true);
+
+        // Switching from pinned HVF to auto + nested resolves effective_vmm to vz without
+        // mutating or depending on process-global VMM_STATE.
+        #[cfg(target_os = "macos")]
+        {
+            if super::super::engine::vmm_env().is_none() {
+                assert_eq!(kiri_vmm::nested_virtualization_supported_for(Some("auto")), kiri_vmm::nested_virtualization_hw_supported());
+                assert_eq!(kiri_vmm::nested_virtualization_supported_for(Some("vz")), kiri_vmm::nested_virtualization_hw_supported());
+                if kiri_vmm::hvf_supported() {
+                    assert!(!kiri_vmm::nested_virtualization_supported_for(Some("hvf")));
+                }
+            }
+        }
+        assert_eq!(kiri_vmm::resolve_vmm_backend(Some("auto"), true, true), "vz");
+        assert_eq!(kiri_vmm::resolve_vmm_backend(Some("auto"), true, false), "hvf");
+
+        // Payload helper emits expected fields with and without env override.
+        let mut p = json!({});
+        super::vmm_payload(&mut p, "vz", "vz", "hvf", true, false);
+        assert_eq!(p, json!({"vmm": "vz", "effective_vmm": "vz", "running_vmm": "hvf", "vmm_hvf_supported": true}));
+        let mut p_env = json!({});
+        super::vmm_payload(&mut p_env, "hvf", "hvf", "hvf", true, true);
+        assert_eq!(p_env, json!({"vmm": "hvf", "effective_vmm": "hvf", "running_vmm": "hvf", "vmm_hvf_supported": true, "vmm_env": true}));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

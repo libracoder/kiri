@@ -2253,5 +2253,11 @@
   "Reconnect": "เชื่อมต่อใหม่",
   "Container domains": "โดเมนของคอนเทนเนอร์",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "ปิดเพื่อหยุดเราเตอร์ HTTP และ HTTPS และปล่อยพอร์ต {http} และ {https} ให้แอปอื่นใช้งาน",
-  "Off: ports {http} and {https} are free for other apps.": "ปิดอยู่: พอร์ต {http} และ {https} ว่างสำหรับแอปอื่น"
+  "Off: ports {http} and {https} are free for other apps.": "ปิดอยู่: พอร์ต {http} และ {https} ว่างสำหรับแอปอื่น",
+  "VM backend": "แบ็กเอนด์ VM",
+  "Auto": "อัตโนมัติ",
+  "Set by {var}. Applies on restart.": "กำหนดโดย {var} มีผลเมื่อรีสตาร์ต",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework ต้องใช้ Apple Silicon และ macOS 15 ขึ้นไป กำลังใช้ Apple Virtualization.framework",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "อัตโนมัติ ใช้ Hypervisor.framework (I/O และเครือข่ายเร็วที่สุด; QEMU สำหรับ x86-64) เลือก VZ สำหรับ Apple Rosetta (จำเป็นสำหรับ SQL Server) หรือการจำลองซ้อน มีผลเมื่อรีสตาร์ต",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "ใช้งานไม่ได้กับ Hypervisor.framework เลือก อัตโนมัติ หรือ VZ เพื่อเปิดใช้ {dev}"
 }

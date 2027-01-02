@@ -2253,5 +2253,11 @@
   "Reconnect": "重新连接",
   "Container domains": "容器域名",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "关闭以停止 HTTP 和 HTTPS 路由器，并将端口 {http} 和 {https} 留给其他应用使用。",
-  "Off: ports {http} and {https} are free for other apps.": "已关闭：端口 {http} 和 {https} 已释放给其他应用。"
+  "Off: ports {http} and {https} are free for other apps.": "已关闭：端口 {http} 和 {https} 已释放给其他应用。",
+  "VM backend": "VM 后端",
+  "Auto": "自动",
+  "Set by {var}. Applies on restart.": "由 {var} 设置。重启后生效。",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework 需要 Apple Silicon 和 macOS 15 或更高版本。当前使用 Apple Virtualization.framework。",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "自动模式使用 Hypervisor.framework（最快的 I/O 和网络；x86-64 使用 QEMU）。需要 Apple Rosetta（SQL Server 必需）或嵌套虚拟化时请选择 VZ。重启后生效。",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Hypervisor.framework 下不可用。请选择自动或 VZ 以启用 {dev}。"
 }

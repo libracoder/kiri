@@ -894,6 +894,26 @@ pub fn rosetta_installed() -> bool {
     false
 }
 
+/// Whether this Mac's hardware and macOS version support Virtualization.framework
+/// nested virtualization (`/dev/kvm`), independent of any `KIRI_VMM` setting.
+pub fn nested_virtualization_hw_supported() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use objc2::ClassType;
+        // SAFETY: `respondsToSelector:` and `isNestedVirtualizationSupported`
+        // are class methods with no side effects.
+        unsafe {
+            let cls = VZGenericPlatformConfiguration::class();
+            let has_sel: bool = msg_send![cls, respondsToSelector: objc2::sel!(isNestedVirtualizationSupported)];
+            has_sel && VZGenericPlatformConfiguration::isNestedVirtualizationSupported()
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
 /// Whether Apple's Virtualization.framework supports nested virtualization
 /// (`/dev/kvm` inside the Linux guest) on this Mac (Apple M3+ and macOS 15+)
 /// for an explicit candidate `vmm` preference without mutating global state.
@@ -904,14 +924,7 @@ pub fn nested_virtualization_supported_for(vmm: Option<&str>) -> bool {
         if hvf_explicit_for(env.as_deref(), encode_vmm_cfg(vmm)) && crate::hvf::is_supported() {
             return false;
         }
-        use objc2::ClassType;
-        // SAFETY: `respondsToSelector:` and `isNestedVirtualizationSupported`
-        // are class methods with no side effects.
-        unsafe {
-            let cls = VZGenericPlatformConfiguration::class();
-            let has_sel: bool = msg_send![cls, respondsToSelector: objc2::sel!(isNestedVirtualizationSupported)];
-            has_sel && VZGenericPlatformConfiguration::isNestedVirtualizationSupported()
-        }
+        nested_virtualization_hw_supported()
     }
     #[cfg(not(target_arch = "aarch64"))]
     {

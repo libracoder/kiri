@@ -2253,5 +2253,11 @@
   "Reconnect": "மீண்டும் இணை",
   "Container domains": "கன்டெய்னர் டொமைன்கள்",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "HTTP மற்றும் HTTPS ரவுட்டர்களை நிறுத்தி, பிற செயலிகளுக்காக {http} மற்றும் {https} போர்ட்களை விடுவிக்க இதை அணைக்கவும்.",
-  "Off: ports {http} and {https} are free for other apps.": "அணைக்கப்பட்டது: {http} மற்றும் {https} போர்ட்கள் பிற செயலிகளுக்காக காலியாக உள்ளன."
+  "Off: ports {http} and {https} are free for other apps.": "அணைக்கப்பட்டது: {http} மற்றும் {https} போர்ட்கள் பிற செயலிகளுக்காக காலியாக உள்ளன.",
+  "VM backend": "VM பின்தளம்",
+  "Auto": "தானாக",
+  "Set by {var}. Applies on restart.": "{var} மூலம் அமைக்கப்பட்டது. மறுதொடக்கத்தில் பொருந்தும்.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework க்கு Apple Silicon மற்றும் macOS 15 அல்லது அதற்குப் பிந்தையது தேவை. Apple Virtualization.framework பயன்படுத்தப்படுகிறது.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "தானாக, Hypervisor.framework ஐப் பயன்படுத்துகிறது (வேகமான I/O மற்றும் பிணையம்; x86-64 க்கு QEMU). Apple Rosetta (SQL Server க்கு அவசியம்) அல்லது உள்ளமைக்கப்பட்ட மெய்நிகராக்கத்திற்கு VZ ஐத் தேர்ந்தெடுக்கவும். மறுதொடக்கத்தில் பொருந்தும்.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Hypervisor.framework உடன் கிடைக்காது. {dev} ஐ இயக்க தானாக அல்லது VZ ஐத் தேர்ந்தெடுக்கவும்."
 }

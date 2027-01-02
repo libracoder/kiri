@@ -6276,7 +6276,9 @@ const rangeFill = (v, min, max) => {
   const f = max > min ? (v - min) / (max - min) : 0;
   return `calc(13px + (100% - 26px) * ${f.toFixed(4)})`;
 };
-const resChanged = () => ui.res && (ui.resDraft.cpus !== ui.res.cpus || ui.resDraft.memory_mib !== ui.res.memory_mib || (ui.res.disk_gb != null && ui.resDraft.disk_gb !== ui.res.disk_gb) || (ui.res.swap_mib != null && ui.resDraft.swap_mib !== ui.res.swap_mib) || (ui.res.nested_virtualization != null && !ui.res.nested_virtualization_readonly && !!ui.resDraft.nested_virtualization !== !!ui.res.nested_virtualization));
+const resVmmBlocksNested = () => !!(ui.res && ui.res.vmm != null && ui.res.vmm_hvf_supported !== false && (ui.resDraft.vmm ?? ui.res.vmm) === "hvf");
+const resNestedHwOk = (r = ui.res) => !!(r && (r.nested_virtualization_hw_supported ?? (r.nested_virtualization_supported !== false)));
+const resChanged = () => ui.res && (ui.resDraft.cpus !== ui.res.cpus || ui.resDraft.memory_mib !== ui.res.memory_mib || (ui.res.disk_gb != null && ui.resDraft.disk_gb !== ui.res.disk_gb) || (ui.res.swap_mib != null && ui.resDraft.swap_mib !== ui.res.swap_mib) || (ui.res.vmm != null && !ui.res.vmm_env && ui.resDraft.vmm !== ui.res.vmm) || (ui.res.nested_virtualization != null && !ui.res.nested_virtualization_readonly && !ui.res.nested_virtualization_env && resNestedHwOk() && !resVmmBlocksNested() && !!ui.resDraft.nested_virtualization !== !!ui.res.nested_virtualization));
 /* Settings › Resources: the engine's on/off, the same switch as the card. */
 function enginePane() {
   const { shown } = engineShown(), off = shown === "stopped";
@@ -6304,10 +6306,21 @@ function resourcesPane() {
   const hasSwap = r.swap_mib != null;
   const maxSwap = r.max_swap_mib ?? 16384;
   const swapVal = hasSwap ? Math.min(d.swap_mib ?? r.swap_mib, maxSwap) : 0;
+  const hasVmm = r.vmm != null;
+  const vmmEnv = !!r.vmm_env;
+  const hvfSupported = r.vmm_hvf_supported !== false;
+  const vmmVal = vmmEnv ? r.vmm : (d.vmm ?? r.vmm);
+  const vmmDesc = vmmEnv
+    ? tr("Set by {var}. Applies on restart.", { var: '<span class="mono">KIRI_VMM</span>' })
+    : !hvfSupported
+      ? tr("Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.")
+      : tr("Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.");
   const hasNested = r.nested_virtualization != null;
   const nestedReadonly = !!r.nested_virtualization_readonly;
-  const nestedSupported = r.nested_virtualization_supported !== false;
-  const nestedOn = nestedReadonly ? !!r.nested_virtualization : !!(d.nested_virtualization ?? r.nested_virtualization);
+  const nestedHwSupported = r.nested_virtualization_hw_supported ?? (r.nested_virtualization_supported !== false);
+  const nestedBlockedByHvf = hasVmm && hvfSupported && vmmVal === "hvf";
+  const nestedSupported = nestedReadonly ? (r.nested_virtualization_supported !== false) : (nestedHwSupported && !nestedBlockedByHvf);
+  const nestedOn = nestedReadonly ? !!r.nested_virtualization : (nestedBlockedByHvf ? false : !!(d.nested_virtualization ?? r.nested_virtualization));
   const nestedDisabled = nestedReadonly || !nestedSupported || !!r.nested_virtualization_env;
   const nestedDesc = nestedReadonly
     ? (nestedSupported
@@ -6317,12 +6330,15 @@ function resourcesPane() {
       : (WIN
         ? tr("Enable {opt} in {file} and restart WSL to expose {dev}.", { opt: '<span class="mono">nestedVirtualization=true</span>', file: '<span class="mono">.wslconfig</span>', dev: '<span class="mono">/dev/kvm</span>' })
         : tr("Unavailable on this host ({dev} not found).", { dev: '<span class="mono">/dev/kvm</span>' })))
-    : !nestedSupported
-      ? tr("Unavailable on this Mac ({reason}).", { reason: esc(r.nested_virtualization_reason || "requires Apple M3 or newer and macOS 15 or newer") })
-      : r.nested_virtualization_env
-        ? tr("Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.", { var: '<span class="mono">KIRI_NESTED_VIRTUALIZATION</span>', dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' })
-        : tr("Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.", { dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' });
-  const diff = r.running_cpus !== r.cpus || Math.abs(r.running_memory_mib - r.memory_mib) > 64 || (hasDisk && r.running_disk_gb != null && r.running_disk_gb !== r.disk_gb) || (hasSwap && r.running_swap_mib != null && r.running_swap_mib !== r.swap_mib) || (hasNested && !nestedReadonly && nestedSupported && r.running_nested_virtualization != null && !!r.running_nested_virtualization !== !!r.nested_virtualization);
+    : nestedBlockedByHvf && nestedHwSupported
+      ? tr("Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.", { dev: '<span class="mono">/dev/kvm</span>' })
+      : !nestedSupported
+        ? tr("Unavailable on this Mac ({reason}).", { reason: esc((hasVmm && !nestedBlockedByHvf && !nestedHwSupported) ? "requires Apple M3 or newer and macOS 15 or newer" : (r.nested_virtualization_reason || "requires Apple M3 or newer and macOS 15 or newer")) })
+        : r.nested_virtualization_env
+          ? tr("Set by {var}. Exposes {dev} to containers started with {flag}. Applies on restart.", { var: '<span class="mono">KIRI_NESTED_VIRTUALIZATION</span>', dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' })
+          : tr("Expose {dev} inside the Linux VM so containers (Firecracker, QEMU) can run hardware-accelerated VMs with {flag}. Boots the VM at EL2 with modest overhead. Applies on restart.", { dev: '<span class="mono">/dev/kvm</span>', flag: '<span class="mono">--device /dev/kvm</span>' });
+  const savedNestedSupported = r.nested_virtualization_supported !== false;
+  const diff = r.running_cpus !== r.cpus || Math.abs(r.running_memory_mib - r.memory_mib) > 64 || (hasDisk && r.running_disk_gb != null && r.running_disk_gb !== r.disk_gb) || (hasSwap && r.running_swap_mib != null && r.running_swap_mib !== r.swap_mib) || (hasVmm && r.running_vmm != null && r.effective_vmm != null && r.running_vmm !== r.effective_vmm) || (hasNested && !nestedReadonly && savedNestedSupported && r.running_nested_virtualization != null && !!r.running_nested_virtualization !== !!r.nested_virtualization);
   if (r.awake && !diff) ui.resSaved = false;
   const pending = (r.awake || engineShown().on) && (diff || (!r.awake && ui.resSaved));
   return `<div class="pane"><h3>${tr("Resources")}</h3>
@@ -6334,6 +6350,8 @@ function resourcesPane() {
       <div class="range"><input type="range" id="res-swap" min="0" max="${maxSwap}" step="512" value="${swapVal}" aria-label="${tr("Swap")}" style="--fill:${rangeFill(swapVal, 0, maxSwap)}"><span class="num" id="res-swap-v">${swapText(swapVal)}</span></div></div>` : ""}
     ${hasDisk ? `<div class="pref"><span class="t">${tr("Disk image size")}</span><span class="d">${tr("The most the VM disk may grow to. Space is used on {os} only as data is written, and unused space can be reclaimed in {storage}. Applies on restart.", { os: OS, storage: `<button class="linkbtn" data-stgoto>${tr("Settings → Storage")}</button>` })}</span>
       <div class="range"><input type="range" id="res-disk" min="${minDisk}" max="${maxDisk}" step="${diskStep}" value="${diskVal}" aria-label="${tr("Disk image size")}" style="--fill:${rangeFill(diskVal, minDisk, maxDisk)}"><span class="num" id="res-disk-v">${diskGb(diskVal)}</span></div></div>` : ""}
+    ${hasVmm ? `<div class="pref"><span class="t">${tr("VM backend")}</span><span class="d">${vmmDesc}</span>
+      <div class="seg" role="group" aria-label="${tr("VM backend")}"><button data-resvmm="auto" aria-pressed="${vmmVal === "auto"}"${vmmEnv ? " disabled" : ""}>${tr("Auto")}</button><button data-resvmm="hvf" aria-pressed="${vmmVal === "hvf"}"${vmmEnv || !hvfSupported ? " disabled" : ""}>HVF</button><button data-resvmm="vz" aria-pressed="${vmmVal === "vz"}"${vmmEnv ? " disabled" : ""}>VZ</button></div></div>` : ""}
     ${hasNested ? `<div class="pref"><span class="t">${tr("Nested virtualization")}</span><span class="d">${nestedDesc}</span>
       ${offOn("data-resnested", nestedOn, tr("Nested virtualization"), { disabled: nestedDisabled })}</div>` : ""}
     ${r.overridden ? `<p class="muted">${hasDisk ? tr("KIRI_CPUS, KIRI_MEMORY_MIB or KIRI_DISK_GB is set for the daemon, and it takes precedence over these.") : tr("KIRI_CPUS or KIRI_MEMORY_MIB is set for the daemon, and it takes precedence over these.")}</p>` : ""}
@@ -12543,7 +12561,7 @@ window.kiri = {
         if (ui.view === "settings") render();
         break;
       }
-      case "resources": ui.res = e; if (e.watch_bind_mounts != null && prefs.watchBindMounts == null) prefs.watchBindMounts = !!e.watch_bind_mounts; ui.resDraft = { cpus: e.cpus, memory_mib: e.memory_mib, ...(e.disk_gb != null ? { disk_gb: e.disk_gb } : {}), ...(e.swap_mib != null ? { swap_mib: e.swap_mib } : {}), ...(e.nested_virtualization != null && !e.nested_virtualization_readonly ? { nested_virtualization: !!e.nested_virtualization } : {}) }; if (ui.view === "settings") render(); break;
+      case "resources": ui.res = e; if (e.watch_bind_mounts != null && prefs.watchBindMounts == null) prefs.watchBindMounts = !!e.watch_bind_mounts; ui.resDraft = { cpus: e.cpus, memory_mib: e.memory_mib, ...(e.disk_gb != null ? { disk_gb: e.disk_gb } : {}), ...(e.swap_mib != null ? { swap_mib: e.swap_mib } : {}), ...(e.vmm != null && !e.vmm_env ? { vmm: e.vmm } : {}), ...(e.nested_virtualization != null && !e.nested_virtualization_readonly && !e.nested_virtualization_env && resNestedHwOk(e) ? { nested_virtualization: !!e.nested_virtualization } : {}) }; if (ui.view === "settings") render(); break;
       case "storage": {
         const wasUnavail = ui.storage?.state === "unavailable";
         ui.storage = e;
@@ -12875,10 +12893,28 @@ $("ws-split").addEventListener("click", (ev) => {
     if (on !== (ui.rports.enabled !== false)) { ui.rpSavePending++; ui.rpSaveGen = ++ui.rpGen; send("setrouterports", { value: { enabled: on } }); }
   }
   else if ((el = t("[data-saverp]")) && ui.rports && !ui.rports.error) { ui.rpSavePending++; ui.rpSaveGen = ++ui.rpGen; send("setrouterports", { value: { http: +(ui.rpDraft.http ?? ui.rports.http.port), https: +(ui.rpDraft.https ?? ui.rports.https.port) } }); }
-  else if ((el = t("[data-saveres]"))) { if (engineShown().on) ui.resSaved = true; send("setresources", { value: ui.resDraft }); render(); }
+  else if ((el = t("[data-saveres]"))) {
+    if (engineShown().on) ui.resSaved = true;
+    const payload = { ...ui.resDraft };
+    if (ui.res?.vmm != null && payload.vmm === ui.res.vmm) delete payload.vmm;
+    if (resVmmBlocksNested() && "nested_virtualization" in payload) {
+      if (payload.vmm === "hvf" && !ui.res?.nested_virtualization_env && !ui.res?.vmm_env) payload.nested_virtualization = false;
+      else delete payload.nested_virtualization;
+    }
+    send("setresources", { value: payload });
+    render();
+  }
+  else if ((el = t("[data-resvmm]"))) {
+    const v = el.dataset.resvmm;
+    if (ui.res && !ui.res.vmm_env && (v !== "hvf" || ui.res.vmm_hvf_supported !== false) && ui.resDraft.vmm !== v) {
+      ui.resDraft.vmm = v;
+      render();
+    }
+  }
   else if ((el = t("[data-resnested]"))) {
     const on = el.dataset.resnested === "1";
-    if (ui.res && !ui.res.nested_virtualization_readonly && ui.res.nested_virtualization_supported !== false && !ui.res.nested_virtualization_env && !!ui.resDraft.nested_virtualization !== on) {
+    const hwOk = ui.res && (ui.res.nested_virtualization_hw_supported ?? (ui.res.nested_virtualization_supported !== false));
+    if (ui.res && !ui.res.nested_virtualization_readonly && hwOk && !resVmmBlocksNested() && !ui.res.nested_virtualization_env && !!ui.resDraft.nested_virtualization !== on) {
       ui.resDraft.nested_virtualization = on;
       render();
     }

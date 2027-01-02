@@ -2253,5 +2253,11 @@
   "Reconnect": "Қайта қосылу",
   "Container domains": "Контейнер домендері",
   "Turn off to stop the HTTP and HTTPS routers and leave ports {http} and {https} free for other apps.": "HTTP және HTTPS бағыттауыштарын тоқтатып, {http} және {https} порттарын басқа қолданбалар үшін бос қалдыру үшін өшіріңіз.",
-  "Off: ports {http} and {https} are free for other apps.": "Өшірулі: {http} және {https} порттары басқа қолданбалар үшін бос."
+  "Off: ports {http} and {https} are free for other apps.": "Өшірулі: {http} және {https} порттары басқа қолданбалар үшін бос.",
+  "VM backend": "VM қозғалтқышы",
+  "Auto": "Авто",
+  "Set by {var}. Applies on restart.": "{var} арқылы орнатылған. Қайта іске қосқанда қолданылады.",
+  "Hypervisor.framework requires Apple Silicon and macOS 15 or newer. Using Apple Virtualization.framework.": "Hypervisor.framework үшін Apple Silicon және macOS 15 немесе одан жаңа нұсқа қажет. Apple Virtualization.framework пайдаланылуда.",
+  "Auto uses Hypervisor.framework (fastest I/O and networking; QEMU for x86-64). Choose VZ for Apple Rosetta (required by SQL Server) or nested virtualization. Applies on restart.": "Авто Hypervisor.framework пайдаланады (ең жылдам I/O және желі; x86-64 үшін QEMU). Apple Rosetta (SQL Server үшін қажет) немесе кірістірілген виртуализация үшін VZ таңдаңыз. Қайта іске қосқанда қолданылады.",
+  "Unavailable with Hypervisor.framework. Choose Auto or VZ to enable {dev}.": "Hypervisor.framework кезінде қолжетімсіз. {dev} қосу үшін Авто немесе VZ таңдаңыз."
 }
