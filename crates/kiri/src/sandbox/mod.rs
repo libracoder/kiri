@@ -174,12 +174,18 @@ fn find(key: &str) -> io::Result<(PathBuf, BoxInfo)> {
     if let Some(b) = boxes.iter().find(|(_, i)| i.name == key || i.id == key) {
         return Ok(b.clone());
     }
-    let mut hits = boxes.into_iter().filter(|(_, i)| i.id.starts_with(key));
+    let mut hits = boxes.into_iter().filter(|(_, i)| id_prefix_matches(&i.id, key));
     match (hits.next(), hits.next()) {
         (Some(b), None) => Ok(b),
         (Some(_), Some(_)) => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("more than one box starts with {key}; give more of the id"))),
         _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("no box {key}"))),
     }
+}
+
+/// Whether `key` abbreviates `id`. An empty key names nothing: `rm "$UNSET"`
+/// must not pick the only box there is.
+fn id_prefix_matches(id: &str, key: &str) -> bool {
+    !key.is_empty() && id.starts_with(key)
 }
 
 /// The box's control socket, or a plain error if it isn't running.
@@ -2044,5 +2050,16 @@ mod tests {
         assert!(!create_opt(it_bad.next().unwrap(), &mut it_bad, &mut o).unwrap());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_key_names_no_box() {
+        assert!(!id_prefix_matches("0b3afbf482f4", ""));
+        assert!(id_prefix_matches("0b3afbf482f4", "0b3"));
     }
 }
